@@ -64,7 +64,13 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key(victory_shader::SOURCE_HASH, ENCODING, limit)
+        // (rx580) wave32 programs run in halves of 64-lane waves on hosts
+        // without 32-lane waves: such translations are another build's.
+        let halves = victory_shader::emit::wave32_halves_now();
+        if halves {
+            tracing::info!("shader cache: wave32 programs in halves of 64-lane waves");
+        }
+        key(victory_shader::SOURCE_HASH, ENCODING, limit ^ u32::from(halves) << 31)
     })
 }
 

@@ -243,6 +243,31 @@ pub use shader::{
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// (rx580) The host device's narrowest wave (`WaveLaneCountMin`), 0 while
+/// unknown. A host whose waves are all 64 lanes (GCN: Polaris, Vega) refuses
+/// `WaveSize(32)`, so a wave32 program that needs the console's lanes runs
+/// as `WaveSize(64)` with each host wave holding two console waves, one per
+/// 32-lane half ("halves").
+static HOST_WAVE_MIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the translator the host's narrowest wave; set before the first
+/// translation (`victory-gpu` does when it makes the device).
+pub fn set_host_wave_min(lanes: u32) {
+    HOST_WAVE_MIN.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether wave32 programs that need console lanes run in halves of 64-lane
+/// waves: the host has no 32-lane waves, or `VICTORY_WAVE32_HALVES=1`.
+pub fn wave32_halves_now() -> bool {
+    wave32_halves()
+}
+
+/// [`wave32_halves_now`] inside the crate.
+pub(crate) fn wave32_halves() -> bool {
+    HOST_WAVE_MIN.load(std::sync::atomic::Ordering::Relaxed) > 32
+        || std::env::var("VICTORY_WAVE32_HALVES").is_ok_and(|v| v == "1")
+}
+
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///

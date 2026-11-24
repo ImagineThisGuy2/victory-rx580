@@ -191,6 +191,27 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        {
+            // (rx580) the narrowest wave: a 64-lane-only GPU (GCN) refuses
+            // WaveSize(32), so the translator runs such programs in halves
+            let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            if device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    (&raw mut o1).cast(),
+                    size_of_val(&o1) as u32,
+                )
+                .is_ok()
+            {
+                victory_shader::emit::set_host_wave_min(o1.WaveLaneCountMin);
+                tracing::info!(
+                    min = o1.WaveLaneCountMin,
+                    max = o1.WaveLaneCountMax,
+                    halves = o1.WaveLaneCountMin > 32,
+                    "host wave lanes"
+                );
+            }
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
