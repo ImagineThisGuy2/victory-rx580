@@ -198,6 +198,7 @@ fn build(
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        mesh_as_compute: false,
         view_marks: false,
     })
     .expect("lower");

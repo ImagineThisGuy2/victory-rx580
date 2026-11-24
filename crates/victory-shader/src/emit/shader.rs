@@ -27,6 +27,11 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Where the title-memory page table is bound: `t0` (a raw root SRV) in
 /// this space (see `emit` "Title memory").
 pub const MEMORY_SPACE: u32 = 2;
+/// Where a mesh program run as compute writes its output: raw UAVs `u0`
+/// (vertex outputs), `u1` (triangle indices) and `u2` (per-primitive
+/// outputs) in this space, and where the vertex shader that draws it reads
+/// them back (`t0`-`t2`). (rx580: space 3, since [`MEMORY_SPACE`] took 2.)
+pub const MESH_OUT_SPACE: u32 = 3;
 /// Heap indices are clamped below these (views, samplers): the host's heaps
 /// are at least this large, the slots past their own null (`emit`, "Heap
 /// indices").
@@ -100,6 +105,15 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// The mesh program is emitted as a compute shader that writes its
+    /// outputs to the [`MESH_OUT_SPACE`] UAVs (hosts without mesh shaders).
+    pub mesh_as_compute: bool,
+    /// Handles of the [`MESH_OUT_SPACE`] UAVs, by register.
+    mesh_out: [Option<V>; 3],
+    /// Handles of `t0`-`t2` in [`MESH_OUT_SPACE`], by register: what a mesh
+    /// program run as compute wrote to `u0`-`u2`, read by the vertex shader
+    /// that draws it.
+    mesh_in: [Option<V>; 3],
     /// A geometry shader taking triangles and emitting triangle strips of
     /// at most this many vertices (`rect`).
     pub gs: Option<u32>,
@@ -187,6 +201,9 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_as_compute: false,
+            mesh_out: [None; 3],
+            mesh_in: [None; 3],
             gs: None,
             user_data: 0,
             samplers: 0,
@@ -361,6 +378,56 @@ impl Shader {
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
+        h
+    }
+
+    /// The handle of mesh output UAV `u<register>` in [`MESH_OUT_SPACE`] (a
+    /// raw buffer), made in the entry block.
+    pub fn mesh_out_handle(&mut self, register: u8) -> V {
+        if let Some(h) = self.mesh_out[usize::from(register)] {
+            return h;
+        }
+        let r = self.m.i32(u32::from(register));
+        let bind = [r, r, self.m.i32(MESH_OUT_SPACE), self.m.i8(1)]; // UAV
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.mesh_out[usize::from(register)] = Some(h);
+        h
+    }
+
+    /// The handle of `t<register>` in [`MESH_OUT_SPACE`] (a raw buffer: what
+    /// the mesh program wrote to `u<register>`), made in the entry block.
+    pub fn mesh_in_handle(&mut self, register: u8) -> V {
+        if let Some(h) = self.mesh_in[usize::from(register)] {
+            return h;
+        }
+        let r = self.m.i32(u32::from(register));
+        let bind = [r, r, self.m.i32(MESH_OUT_SPACE), self.m.i8(0)]; // SRV
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.mesh_in[usize::from(register)] = Some(h);
         h
     }
 
@@ -570,6 +637,14 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        // Run as compute, a mesh program is a compute shader with no
+        // signatures: its outputs went to the mesh output UAVs.
+        if self.mesh_as_compute {
+            self.mesh = None;
+            self.inputs.clear();
+            self.outputs.clear();
+            self.prims.clear();
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The flags of what lowering made, as the module writes it: what only
@@ -587,8 +662,10 @@ impl Shader {
         // of vertex, geometry and mesh programs), as DXC counts them: UAV
         // ranges declared below, not UAVs indexed from the heap.
         let compute = self.threads.is_some() && self.mesh.is_none() && self.gs.is_none();
-        let declared_uavs =
-            !self.root_uavs.is_empty() || self.memory_dirty.is_some() || self.view_writes.is_some();
+        let declared_uavs = !self.root_uavs.is_empty()
+            || self.memory_dirty.is_some()
+            || self.view_writes.is_some()
+            || self.mesh_out.iter().any(Option::is_some);
         if declared_uavs && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }
@@ -608,6 +685,8 @@ impl Shader {
             || self.view_addresses.is_some()
             || self.view_marks.is_some()
             || self.view_writes.is_some()
+            || self.mesh_out.iter().any(Option::is_some)
+            || self.mesh_in.iter().any(Option::is_some)
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -666,6 +745,7 @@ impl Shader {
                 || self.memory.is_some()
                 || self.view_addresses.is_some()
                 || self.view_marks.is_some()
+                || self.mesh_in.iter().any(Option::is_some)
             {
                 let ty = self
                     .m
@@ -680,6 +760,7 @@ impl Shader {
                     .chain(self.memory.map(|_| (MEMORY_SPACE, 0)))
                     .chain(self.view_addresses.map(|_| (MEMORY_SPACE, 1)))
                     .chain(self.view_marks.map(|_| (MEMORY_SPACE, VIEW_MARKS)))
+                    .chain((0..3u32).filter(|&r| self.mesh_in[r as usize].is_some()).map(|r| (MESH_OUT_SPACE, r)))
                     .collect();
                 for (n, (space, slot)) in all.into_iter().enumerate() {
                     let ops = vec![
@@ -719,6 +800,7 @@ impl Shader {
                     .map(|&(slot, _)| (ROOT_CBV_SPACE, u32::from(slot)))
                     .chain(self.memory_dirty.map(|_| (MEMORY_SPACE, 0)))
                     .chain(self.view_writes.map(|_| (MEMORY_SPACE, VIEW_WRITES)))
+                    .chain((0..3u32).filter(|&r| self.mesh_out[r as usize].is_some()).map(|r| (MESH_OUT_SPACE, r)))
                     .collect();
                 for (n, (space, slot)) in all.into_iter().enumerate() {
                     let ops = vec![

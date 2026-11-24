@@ -81,6 +81,9 @@ pub(crate) struct Parts<'a> {
     pub mesh_stride: u32,
     /// Writes through buffer views mark their pages (`emit`, "Write marks").
     pub view_marks: bool,
+    /// Mesh: emit a compute shader that writes the outputs to the mesh
+    /// output UAVs ([`super::MeshLayout`]) instead of a mesh shader.
+    pub mesh_as_compute: bool,
 }
 
 enum Stop {
@@ -110,6 +113,10 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+/// Mesh output UAV registers (in [`super::shader::MESH_OUT_SPACE`]).
+const MESH_VERTICES: u8 = 0;
+const MESH_INDICES: u8 = 1;
+const MESH_PRIMITIVES: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Numeric {
@@ -591,6 +598,7 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            s.mesh_as_compute = x.mesh_as_compute;
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -2853,22 +2861,99 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if !self.s.mesh_as_compute {
+            self.s
+                .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         let flat = self.mesh_thread();
-        let guard = (threads > mesh.max_primitives).then(|| self.s.m.cmp(e, pred::IULT, flat, p));
-        let at = self.begin_guarded(guard);
         let z = self.s.m.i32(0);
-        self.s.op(
-            self.cur,
-            "emitIndices",
-            Attr::NoUnwind,
-            void,
-            169,
-            &[flat, z, z, z],
-        );
-        self.end_guarded(at, &[]);
+        // Every primitive of the declared count starts culled, also those
+        // past the lanes (a count of 256 with 128 lanes): lane n culls
+        // primitives n, n + lanes, ... The host draws all it was promised,
+        // and one never written has whatever indices its memory held: long
+        // triangles over the whole target, each pixel of them shaded. Run
+        // as compute, the culled records go to the index buffer.
+        let passes = mesh.max_primitives.div_ceil(threads.max(1));
+        for pass in 0..passes {
+            let index = if pass == 0 {
+                flat
+            } else {
+                let past = self.s.m.i32(pass * threads);
+                self.s.m.bin(self.cur, Bin::Add, flat, past)
+            };
+            let guard = ((pass + 1) * threads > mesh.max_primitives)
+                .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
+            let at = self.begin_guarded(guard);
+            if self.s.mesh_as_compute {
+                self.mesh_out_store(MESH_INDICES, index, &[z, z, z]);
+            } else {
+                self.s.op(
+                    self.cur,
+                    "emitIndices",
+                    Attr::NoUnwind,
+                    void,
+                    169,
+                    &[index, z, z, z],
+                );
+            }
+            self.end_guarded(at, &[]);
+        }
         Ok(())
+    }
+
+    /// Mesh run as compute: stores `vals` (consecutive dwords) for vertex or
+    /// primitive `slot` of this group in mesh output UAV `out`, at dword
+    /// `dword` of its record. See [`super::MeshLayout`] for the layout.
+    fn mesh_out_store_at(&mut self, out: u8, slot: V, dword: u32, vals: &[V]) {
+        let mesh = self.s.mesh.expect("mesh");
+        let (per_group, record) = match out {
+            MESH_VERTICES => (mesh.max_vertices, 4 * self.s.outputs.len() as u32),
+            MESH_INDICES => (mesh.max_primitives, 3),
+            _ => (mesh.max_primitives, 4 * self.s.prims.len() as u32),
+        };
+        // (rx580) A slot past the declared maximum (a lane past the counts)
+        // is dropped, as a mesh shader's output past its maximum is: run as
+        // compute, its store would land in the next group's records or past
+        // the region, in memory the card may not have (a page fault on GCN).
+        let lanes = self.s.threads.map_or(u32::MAX, |t| t[0]);
+        let guard = (per_group < lanes).then(|| {
+            let c = self.cur;
+            let n = self.s.m.i32(per_group);
+            self.s.m.cmp(c, pred::IULT, slot, n)
+        });
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let g = self.mesh_group_id();
+        let n = self.s.m.i32(per_group);
+        let first = self.s.m.bin(c, Bin::Mul, g, n);
+        let index = self.s.m.bin(c, Bin::Add, first, slot);
+        let rec = self.s.m.i32(record * 4);
+        let base = self.s.m.bin(c, Bin::Mul, index, rec);
+        let within = self.s.m.i32(dword * 4);
+        let off = self.s.m.bin(c, Bin::Add, base, within);
+        let h = self.s.mesh_out_handle(out);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mut args = vec![h, off, iu];
+        args.extend(vals);
+        args.resize(3 + 4, iu);
+        args.push(self.s.m.i8((1u8 << vals.len()) - 1));
+        args.push(self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s
+            .op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+        self.end_guarded(at, &[]);
+    }
+
+    fn mesh_out_store(&mut self, out: u8, slot: V, vals: &[V]) {
+        self.mesh_out_store_at(out, slot, 0, vals);
+    }
+
+    /// Mesh run as compute: the group's number (its id in x).
+    fn mesh_group_id(&mut self) -> V {
+        let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        g
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -9753,7 +9838,19 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
+            let comp = el.comp;
+            if self.s.mesh_as_compute {
+                // The record holds every output's four dwords, raw bits.
+                let out = if primitive {
+                    MESH_PRIMITIVES
+                } else {
+                    MESH_VERTICES
+                };
+                let slot = self.mesh_thread();
+                self.mesh_out_store_at(out, slot, id as u32 * 4 + u32::from(col), &[x]);
+                continue;
+            }
+            let (suffix, x) = match comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -9795,20 +9892,72 @@ impl<'a> Lower<'a> {
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
+        let flat = self.mesh_thread();
+        // (rx580) A lane past the declared primitive count writes none.
+        let guard = if let Some(mesh) = self.s.mesh {
+            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+            if threads > mesh.max_primitives {
+                let p = self.s.m.i32(mesh.max_primitives);
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p);
+                match guard {
+                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                    None => Some(in_bounds),
+                }
+            } else {
+                guard
+            }
+        } else {
+            guard
+        };
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
-        let culled = self.s.m.cmp(c, pred::SLT, x, z);
-        let mut args = vec![self.mesh_thread()];
-        for k in 0..3 {
-            let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(0x1FF));
+        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+        // (rx580) A primitive that names a vertex past the declared count, or
+        // one no lane writes (lane n writes vertex n alone), is culled too:
+        // the host would read a vertex nothing set, at any position.
+        let written = self.s.mesh.map(|m| {
+            m.max_vertices
+                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
+        });
+        // Run as compute, indices are into the vertex buffer of all groups:
+        // this group's first vertex is added (a culled triangle stays 0, 0, 0).
+        let first = if self.s.mesh_as_compute {
+            let g = self.mesh_group_id();
+            let n = self.s.m.i32(self.s.mesh.expect("mesh").max_vertices);
+            Some(self.s.m.bin(c, Bin::Mul, g, n))
+        } else {
+            None
+        };
+        let mut indices = [z; 3];
+        for (k, slot) in indices.iter_mut().enumerate() {
+            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
-            args.push(self.s.m.select(c, culled, z, i));
+            if let Some(n) = written {
+                let n = self.s.m.i32(n);
+                let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+            *slot = i;
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        let mut picked = Vec::new();
+        for i in indices {
+            let i = match first {
+                Some(f) => self.s.m.bin(c, Bin::Add, i, f),
+                None => i,
+            };
+            picked.push(self.s.m.select(c, culled, z, i));
+        }
+        if self.s.mesh_as_compute {
+            self.mesh_out_store(MESH_INDICES, flat, &picked);
+        } else {
+            let mut args = vec![flat];
+            args.extend(picked);
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -10598,6 +10747,7 @@ mod tests {
             prims: vec![],
             mesh_stride: 0,
             view_marks: false,
+            mesh_as_compute: false,
         })
         .map(|_| ())
     }
@@ -10649,6 +10799,7 @@ mod tests {
             prims: vec![],
             mesh_stride: 0,
             view_marks: false,
+            mesh_as_compute: false,
         })
     }
 
@@ -10839,6 +10990,7 @@ mod tests {
             prims: vec![],
             mesh_stride: 0,
             view_marks: false,
+            mesh_as_compute: false,
         })
         .unwrap();
 

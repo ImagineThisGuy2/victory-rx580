@@ -210,6 +210,9 @@ mod rect;
 pub use rect::{rectangle_gs, right_angle};
 #[cfg(all(test, windows))]
 mod memory_tests;
+#[cfg(all(test, windows))]
+mod mesh_compute_tests;
+mod mesh_vs;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
@@ -232,7 +235,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use shader::{
-    HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE,
+    HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, MESH_OUT_SPACE, NULL_BUFFER_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE,
     USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS,
     VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
 };
@@ -371,6 +374,172 @@ pub struct Options {
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
     pub view_marks: bool,
+    /// A mesh program is emitted as a compute shader writing its outputs to
+    /// the [`MESH_OUT_SPACE`] UAVs (hosts without mesh shaders, issue #3;
+    /// [`translate_mesh_as_compute`]).
+    pub mesh_as_compute: bool,
+}
+
+/// What a mesh program translated by [`translate_mesh_as_compute`] writes,
+/// for hosts without mesh shaders (issue #3).
+///
+/// The program is a compute shader with the mesh program's thread group,
+/// dispatched with the title's group count in x. It binds the user data,
+/// samplers and root views as any translated shader, and three raw UAVs
+/// in [`MESH_OUT_SPACE`]. Group `g` writes:
+///
+/// * `u0`, vertices: vertex `v` at record `g * max_vertices + v`, each record
+///   [`vertex_dwords`](Self::vertex_dwords) dwords: four per element of
+///   the mesh program's output signature, in signature order, the raw bits
+///   it exports (32-bit floats or integers as the element declares).
+/// * `u1`, triangles: primitive `p` at record `g * max_primitives + p`, three
+///   32-bit indices into `u0`'s records (the group's first vertex added).
+///   Triangles no lane exports, or exports culled, are `0, 0, 0` (no area),
+///   so an indexed draw of `3 * max_primitives` indices per group draws the
+///   group's triangles.
+/// * `u2`, per-primitive outputs: record `g * max_primitives + p`, four
+///   dwords per element of the primitive signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshLayout {
+    /// Lanes per group (`[numthreads(threads, 1, 1)]`).
+    pub threads: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    /// Dwords per vertex record in `u0`.
+    pub vertex_dwords: u32,
+    /// Dwords per primitive record in `u2` (0: none).
+    pub primitive_dwords: u32,
+}
+
+impl MeshLayout {
+    /// Bytes `groups` groups write to `u0`, `u1` and `u2`.
+    pub fn bytes(&self, groups: u32) -> [u64; 3] {
+        let g = u64::from(groups);
+        [
+            g * u64::from(self.max_vertices) * u64::from(self.vertex_dwords) * 4,
+            g * u64::from(self.max_primitives) * 12,
+            g * u64::from(self.max_primitives) * u64::from(self.primitive_dwords) * 4,
+        ]
+    }
+}
+
+/// A mesh program for hosts without mesh shaders: the compute shader that
+/// runs it, and the vertex shader that draws what it wrote.
+///
+/// To draw `groups` groups: dispatch [`compute`](Self::compute) with
+/// `(groups, 1, 1)` and the `u0`-`u2` buffers of [`MeshLayout::bytes`];
+/// then bind `u0`-`u2` as the root SRVs `t0`-`t2` in [`MESH_OUT_SPACE`] and
+/// draw [`vertex`](Self::vertex) with the title's pixel shader as a
+/// triangle list of `3 * max_primitives * groups`:
+///
+/// * indices, with `u1` as a 32-bit index buffer;
+/// * or, when [`expanded`](Self::expanded), vertices (no index buffer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshFallback {
+    pub compute: HostShader,
+    pub vertex: HostShader,
+    /// The program has per-primitive outputs: the vertex shader passes them
+    /// on as constant outputs, drawn three unshared vertices per primitive.
+    pub expanded: bool,
+    pub layout: MeshLayout,
+}
+
+/// Translates the mesh program of a console shader container as a compute
+/// shader that writes its vertices and triangles to buffers, and the
+/// vertex shader that draws them ([`MeshFallback`]).
+pub fn translate_mesh_as_compute(container: &[u8]) -> Result<MeshFallback, ShaderError> {
+    translate_mesh_as_compute_with(container, Options::default())
+}
+
+/// [`translate_mesh_as_compute`] made as `options` say.
+pub fn translate_mesh_as_compute_with(
+    container: &[u8],
+    options: Options,
+) -> Result<MeshFallback, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Ms)
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a mesh program",
+        })?;
+    // As `translate_with`: structurisation first, for per-lane descriptors.
+    let (p, st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &native)?;
+    let st = st?;
+    emit_mesh_as_compute(&c, &native, &p, &st, &io, &res, options)
+}
+
+/// [`translate_mesh_as_compute`] for a program whose earlier stages already
+/// ran.
+pub fn emit_mesh_as_compute(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+) -> Result<MeshFallback, ShaderError> {
+    let crate::native::StageIo::Ms(ms) = &native.io else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a mesh program run as compute that is no mesh program",
+        });
+    };
+    let options = Options {
+        mesh_as_compute: true,
+        ..options
+    };
+    let (compute, outputs, prims) = emit_parts(c, native, p, st, io, res, options)?;
+    let layout = MeshLayout {
+        threads: ms.threads,
+        max_vertices: ms.max_vertices,
+        max_primitives: ms.max_primitives,
+        vertex_dwords: 4 * outputs.len() as u32,
+        primitive_dwords: 4 * prims.len() as u32,
+    };
+    Ok(MeshFallback {
+        compute,
+        vertex: fallback_vertex_shader(&outputs, &prims, &layout),
+        expanded: !prims.is_empty(),
+        layout,
+    })
+}
+
+/// The vertex shader of a [`MeshFallback`].
+fn fallback_vertex_shader(
+    outputs: &[container::SigElement],
+    prims: &[container::SigElement],
+    layout: &MeshLayout,
+) -> HostShader {
+    HostShader {
+        stage: HwStage::Vs,
+        dxil: mesh_vs::vertex_shader(
+            outputs,
+            prims,
+            layout.vertex_dwords,
+            layout.primitive_dwords,
+        ),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        memory: false,
+        memory_writes: false,
+        view_addresses: false,
+        heap: false,
+        heap_writes: false,
+        view_marks: false,
+    }
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -429,6 +598,21 @@ pub fn emit_with(
     res: &resource::Resources,
     options: Options,
 ) -> Result<HostShader, ShaderError> {
+    emit_parts(c, native, p, st, io, res, options).map(|e| e.0)
+}
+
+/// [`emit_with`], and the output and per-primitive signatures the program
+/// was lowered with (a mesh program run as compute: what its vertex shader
+/// reads back).
+fn emit_parts(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+) -> Result<(HostShader, Vec<container::SigElement>, Vec<container::SigElement>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -495,6 +679,7 @@ pub fn emit_with(
         prims: prims.clone(),
         mesh_stride,
         view_marks: options.view_marks,
+        mesh_as_compute: options.mesh_as_compute,
     };
     let l = match lower::lower(&parts(st, res)) {
         // Discarded lanes kept on as helpers can read what no surviving
@@ -507,7 +692,7 @@ pub fn emit_with(
         }
         l => l?,
     };
-    Ok(HostShader {
+    let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
         user_data: l.user_data,
@@ -533,7 +718,8 @@ pub fn emit_with(
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
-    })
+    };
+    Ok((shader, outputs, prims))
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
