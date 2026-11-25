@@ -876,8 +876,31 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        let copy = || into_destination(request, size, |out| read_into(request, out).map(|()| size));
+        // A raw read lands through the kernel, which refuses a destination
+        // page made read-only (ERROR_INVALID_USER_BUFFER): the GPU side's
+        // guard may close it again (another view of the same page, guarded
+        // by a copy on another thread) between `kernel_will_write` and the
+        // read. Opened and read again, as the page-destination path retries
+        // (RX 580 run amdX4nobake: the title stopped on the failed request).
+        const INVALID_USER_BUFFER: HRESULT = 0x8007_06F8_u32 as i32;
+        let mut result = copy();
+        let mut tries = 0u32;
+        while result == Err(INVALID_USER_BUFFER) && tries < 12 {
+            std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
+            tries += 1;
+            result = copy();
+        }
+        if tries > 0 {
+            tracing::info!(
+                offset = request.offset,
+                size,
+                tries,
+                done = result.is_ok(),
+                "dstorage: a raw read into a guarded destination, read again"
+            );
+        }
+        return result.map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
