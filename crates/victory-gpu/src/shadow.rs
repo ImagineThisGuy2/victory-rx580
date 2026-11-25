@@ -1628,11 +1628,15 @@ fn references(object: &impl windows::core::Interface) -> u32 {
 /// new generation before their next submission).
 /// The next read of that memory copies it again. Called at most once a
 /// second before a submission, when the last one has run.
-/// `VICTORY_LOOSE_SWEEP=0` keeps them all, as upstream.
+/// Off by default (`VICTORY_LOOSE_SWEEP=1` turns it on): see the switch.
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LOOSE_SWEEP").is_none_or(|v| v != "0")) {
+    // Off unless asked for: shaders read most windows through the heaps'
+    // page tables (`crate::memory`), which never ask `loose` again, so
+    // `used` goes stale for windows read every frame; letting those go
+    // blacked out the world (main9). Needs page-table reads counted first.
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LOOSE_SWEEP").is_some_and(|v| v == "1")) {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
