@@ -239,6 +239,285 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
+// ---------------------------------------------------------------------------
+// AMD compiler hang/crash tolerance (port of Belobug/VIctory-Belobug-AMD
+// 1b0c6b5 + 95e935d). On AMD a library *load* can compile too (what the
+// driver's own cache lacks), so loads are watched as well as creates.
+// ---------------------------------------------------------------------------
+
+/// Pipelines a driver's compiler crashed on or never ended (names, one per
+/// line): left out from the next run on.
+const CRASHED_FILE: &str = "crashed.txt";
+
+/// The pipeline named `name` is left out from the next run on.
+fn note_crashed(name: &str) {
+    use std::io::Write;
+    let Some(dir) = DIR.get() else { return };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(CRASHED_FILE));
+    if let Ok(mut f) = file {
+        let _ = writeln!(f, "{name}");
+    }
+}
+
+/// Names noted endless or crashed in this run (not asked for again).
+static NOTED_NOW: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Whether the driver crashed on (or never ended) the pipeline named `name`
+/// before, in an earlier run or this one.
+fn crashed(name: &str) -> bool {
+    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+    let earlier = NAMES.get_or_init(|| {
+        let names: HashSet<String> = DIR
+            .get()
+            .and_then(|d| std::fs::read_to_string(d.join(CRASHED_FILE)).ok())
+            .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default();
+        if !names.is_empty() {
+            tracing::info!(pipelines = names.len(), "host pipelines left out (crashed.txt: the driver's compiler crashed or never ended them)");
+        }
+        names
+    });
+    earlier.contains(name)
+        || NOTED_NOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|n| n.contains(name))
+}
+
+thread_local! {
+    /// The pipeline the driver makes on this thread.
+    static MAKING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Library calls of this thread since `take_calls`: name, what
+    /// ("load"/"create"), ms, whether it gave a pipeline.
+    static CALLS: std::cell::RefCell<Vec<(String, &'static str, u64, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// This thread's library calls since the last take, as
+/// `name:load=12ms:ok,name:create=3400ms:ok` (for the pipeline log).
+pub(crate) fn take_calls() -> String {
+    CALLS.with(|c| {
+        std::mem::take(&mut *c.borrow_mut())
+            .into_iter()
+            .map(|(n, what, ms, ok)| format!("{n}:{what}={ms}ms:{}", if ok { "ok" } else { "fail" }))
+            .collect::<Vec<_>>()
+            .join(",")
+    })
+}
+
+fn note_call(name: &str, what: &'static str, ms: u64, ok: bool) {
+    CALLS.with(|c| c.borrow_mut().push((name.to_owned(), what, ms, ok)));
+    if ms >= 2000 {
+        tracing::warn!(name, what, ms, ok, "slow driver pipeline compile");
+    }
+}
+
+/// The driver makes (loads or creates) a pipeline on this thread. If its
+/// compiler crashes there (AMD's does on a few of the world's compute
+/// shaders), the pipeline is noted and left out from then on, and the
+/// thread parked; if it never ends, the watcher stops the thread. Either
+/// way another worker takes its place and the title goes on.
+struct Making;
+
+impl Making {
+    fn new(name: &str, what: &'static str) -> Making {
+        use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+        static HANDLER: std::sync::Once = std::sync::Once::new();
+        // SAFETY: a handler that lives as long as the process.
+        HANDLER.call_once(|| unsafe {
+            AddVectoredExceptionHandler(1, Some(compiler_crashed));
+        });
+        MAKING.with(|m| name.clone_into(&mut m.borrow_mut()));
+        endless(name, what, true);
+        Making
+    }
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        let name = MAKING.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        endless(&name, "", false);
+    }
+}
+
+/// Workers (threads) lost to compiles that crashed, not replaced yet.
+static LOST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Suspends thread `id`, at work in the driver's compiler (never in a heap
+/// function, whose lock it would keep); false if it was not caught there.
+fn suspend(id: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HMODULE};
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleHandleExW, GetModuleHandleW,
+    };
+    use windows::Win32::System::Threading::{
+        OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
+    };
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
+    const CONTEXT_CONTROL_AMD64: u32 = 0x10_0001;
+    #[repr(align(16))]
+    struct Aligned(CONTEXT);
+    // SAFETY: plain calls on a thread of ours; the context is whole and
+    // aligned; nothing that may need the suspended thread's locks is called
+    // while it is suspended (the modules are asked about after it runs on).
+    unsafe {
+        let Ok(thread) = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, false, id) else {
+            return false;
+        };
+        let module = |at: u64| {
+            let mut m = HMODULE::default();
+            let _ = GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCWSTR(at as *const u16),
+                &mut m,
+            );
+            m.0 as usize
+        };
+        let named = |s: &str| GetModuleHandleW(&HSTRING::from(s)).map_or(0, |m| m.0 as usize);
+        let (ntdll, ucrt) = (named("ntdll.dll"), named("ucrtbase.dll"));
+        let mut caught = false;
+        let mut last = Vec::new();
+        for _ in 0..500 {
+            if SuspendThread(thread) == u32::MAX {
+                break;
+            }
+            let mut context: Aligned = std::mem::zeroed();
+            context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+            let known = GetThreadContext(thread.0, &mut context.0) != 0;
+            let at = context.0.Rip >> 12;
+            if known && last.contains(&at) {
+                caught = true;
+                break;
+            }
+            ResumeThread(thread);
+            // A page of the driver's own code: caught there next time.
+            let m = module(at << 12);
+            if known && m != 0 && m != ntdll && m != ucrt {
+                last.push(at);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let _ = CloseHandle(thread);
+        caught
+    }
+}
+
+/// How long a compile may take before it is called endless
+/// (`VICTORY_COMPILE_ENDLESS_S`, default 30 s; 0 = never).
+fn endless_after() -> Option<std::time::Duration> {
+    static AFTER: OnceLock<u64> = OnceLock::new();
+    let s = *AFTER.get_or_init(|| {
+        std::env::var("VICTORY_COMPILE_ENDLESS_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30)
+    });
+    (s > 0).then(|| std::time::Duration::from_secs(s))
+}
+
+/// Watches pipelines the driver's compiler works on (by thread). Past 5 s
+/// it says so (with the title pipeline's key and shaders); past
+/// [`endless_after`] the pipeline is noted in `crashed.txt` (left out from
+/// the next run on) and its thread suspended, or abandoned if it cannot be
+/// caught in the driver; a new worker takes its place.
+fn endless(name: &str, what: &'static str, begins: bool) {
+    use std::time::{Duration, Instant};
+    const SLOW: Duration = Duration::from_secs(5);
+    static AT_WORK: Mutex<Vec<(String, &'static str, Instant, u32)>> = Mutex::new(Vec::new());
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    // SAFETY: a plain call.
+    let id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    {
+        let mut at_work = AT_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        at_work.retain(|w| w.3 != id);
+        if begins {
+            at_work.push((name.to_owned(), what, Instant::now(), id));
+        }
+    }
+    WATCH.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-compiles".into())
+            .spawn(|| {
+                // Thread ids already said slow / noted endless / abandoned.
+                let mut slow: Vec<(u32, String)> = Vec::new();
+                let mut noted: Vec<(u32, String)> = Vec::new();
+                let mut abandoned: Vec<(u32, String)> = Vec::new();
+                loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    let lost = std::mem::take(&mut *LOST.lock().unwrap_or_else(|e| e.into_inner()));
+                    for id in lost {
+                        super::make::worker_lost(id, true);
+                    }
+                    let now: Vec<(String, &'static str, Duration, u32)> = AT_WORK
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .map(|w| (w.0.clone(), w.1, w.2.elapsed(), w.3))
+                        .collect();
+                    slow.retain(|s| now.iter().any(|w| w.3 == s.0 && w.0 == s.1));
+                    for (name, what, took, id) in now {
+                        let tag = (id, name.clone());
+                        let pipeline = super::make::describe(id).unwrap_or_default();
+                        if took > SLOW && !slow.contains(&tag) {
+                            tracing::warn!(name, what, thread = id, secs = took.as_secs(), pipeline, "the driver's compiler is still at a pipeline");
+                            slow.push(tag.clone());
+                        }
+                        let Some(after) = endless_after() else { continue };
+                        if took > after && !noted.contains(&tag) {
+                            let stopped = suspend(id);
+                            tracing::error!(
+                                name,
+                                what,
+                                thread = id,
+                                secs = took.as_secs(),
+                                stopped,
+                                pipeline,
+                                "the driver's compiler does not end a pipeline: it is left out from the next run on (crashed.txt)"
+                            );
+                            note_crashed(&name);
+                            NOTED_NOW
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert_default()
+                                .insert(name.clone());
+                            if stopped {
+                                super::make::worker_lost(id, true);
+                            }
+                            noted.push(tag.clone());
+                        } else if took > after * 3 && noted.contains(&tag) && !abandoned.contains(&tag) {
+                            // Not caught in the driver to suspend: leave the
+                            // thread to it and let another worker go on.
+                            super::make::worker_lost(id, false);
+                            abandoned.push(tag);
+                        }
+                    }
+                }
+            });
+    });
+}
+
+unsafe extern "system" fn compiler_crashed(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    const ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
+    // SAFETY: the system passes a live record.
+    let record = unsafe { &*(*info).ExceptionRecord };
+    let name = MAKING.try_with(|m| m.try_borrow().map(|m| m.clone()).unwrap_or_default());
+    let name = name.unwrap_or_default();
+    // Only reads or writes of the first pages: our own guards' faults are
+    // elsewhere.
+    if record.ExceptionCode != ACCESS_VIOLATION || name.is_empty() || record.ExceptionInformation[1] >= 0x10000 {
+        return 0; // not ours
+    }
+    tracing::error!(name, "the driver's compiler crashed making a pipeline: it is left out");
+    note_crashed(&name);
+    endless(&name, "", false);
+    // SAFETY: a plain call.
+    let id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    LOST.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored. A
 /// name asked for by several threads is loaded or made by one at a time
@@ -251,11 +530,30 @@ pub(crate) fn pipeline(
     let wide = HSTRING::from(name);
     #[cfg(feature = "diagnostics")]
     LAST.set(Some((name.to_owned(), true)));
+    if crashed(name) {
+        note_call(name, "left-out", 0, false);
+        // E_FAIL.
+        return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32)));
+    }
+    let create = || {
+        let started = std::time::Instant::now();
+        let made = {
+            let _making = Making::new(name, "create");
+            create()
+        };
+        note_call(name, "create", started.elapsed().as_millis() as u64, made.is_ok());
+        made
+    };
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
     let _held = NAMES.hold(name);
+    if crashed(name) {
+        // Noted endless while this thread waited for the name.
+        note_call(name, "left-out", 0, false);
+        return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32)));
+    }
     // The interface alone under the lock: loads take up to seconds. Its
     // blob lives as long as the library, which is never dropped.
     let loads = library
@@ -263,7 +561,13 @@ pub(crate) fn pipeline(
         .unwrap_or_else(|e| e.into_inner())
         .library
         .clone();
-    if let Ok(pso) = load(&loads, PCWSTR(wide.as_ptr())) {
+    let started = std::time::Instant::now();
+    let loaded = {
+        let _making = Making::new(name, "load");
+        load(&loads, PCWSTR(wide.as_ptr()))
+    };
+    note_call(name, "load", started.elapsed().as_millis() as u64, loaded.is_ok());
+    if let Ok(pso) = loaded {
         LOADED.fetch_add(1, Ordering::Relaxed);
         return Ok(pso);
     }

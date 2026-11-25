@@ -36,6 +36,9 @@ pub(crate) struct Pending {
     now: AtomicBool,
     taken: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Its worker was lost to the driver's compiler (crashed or never
+    /// ended): it is not made (`made` is set to none).
+    lost: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw has used it yet.
     pub(crate) key: String,
@@ -64,26 +67,46 @@ impl Pending {
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             made: OnceLock::new(),
+            lost: AtomicBool::new(false),
             used: AtomicBool::new(false),
         }
     }
 
+    /// Makes the host pipeline, logging the title key and shader hashes
+    /// before and after (with the driver's load/create calls and their ms),
+    /// so a compile that never ends is named in the log (its "making" line
+    /// has no "made" line) and its shaders can go into
+    /// `VICTORY_SKIP_PIPELINES`.
     fn make(&self) {
-        self.made.get_or_init(|| {
-            let (started, cpu) = (Instant::now(), super::thread_cpu());
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            #[cfg(feature = "diagnostics")]
-            log_built(&self.key);
-            let (user, kernel) = super::thread_cpu_since(cpu);
-            tracing::debug!(
-                shaders = ?self.shaders,
-                ms = started.elapsed().as_millis() as u64,
-                user_ms = user,
-                kernel_ms = kernel,
-                "pipeline made"
-            );
-            made
-        });
+        if self.made.get().is_some() {
+            return;
+        }
+        let kind = match &self.graphics {
+            Some(_) => "graphics",
+            None => "compute/mesh",
+        };
+        tracing::info!(key = %self.key, kind, shaders = ?self.shaders, "pipeline making");
+        let (started, cpu) = (Instant::now(), super::thread_cpu());
+        let _ = super::library::take_calls();
+        let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+        let calls = super::library::take_calls();
+        #[cfg(feature = "diagnostics")]
+        log_built(&self.key);
+        let (user, kernel) = super::thread_cpu_since(cpu);
+        let ms = started.elapsed().as_millis() as u64;
+        tracing::info!(
+            key = %self.key,
+            kind,
+            shaders = ?self.shaders,
+            ok = made.is_some(),
+            ms,
+            user_ms = user,
+            kernel_ms = kernel,
+            calls,
+            "pipeline made"
+        );
+        // Not `get_or_init`: a worker lost inside would leave it locked.
+        let _ = self.made.set(made);
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
@@ -109,6 +132,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
+        Some(None) if p.lost.load(Ordering::Relaxed) => {
+            Some(format!("lost to the driver's compiler {:?}", p.shaders))
+        }
         Some(None) => {
             let failed: Vec<String> = p
                 .shaders
@@ -182,6 +208,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         #[cfg(feature = "diagnostics")]
         log("used", &p.key, String::new);
     }
+    #[cfg(feature = "diagnostics")]
+    if super::skip_hit(&p.shaders).is_some() {
+        return None;
+    }
     if p.made.get().is_none() {
         start(p, true);
         wait(p, crate::frame::current());
@@ -211,6 +241,13 @@ fn enqueue(p: &Pending, now: bool) -> Option<bool> {
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
+    // A skipped pipeline is never made (the skip list used to drop only its
+    // draws while the early start still compiled it).
+    #[cfg(feature = "diagnostics")]
+    if let Some(hash) = super::skip_hit(&p.shaders) {
+        tracing::info!(key = %p.key, hash, shaders = ?p.shaders, "pipeline skipped (VICTORY_SKIP_PIPELINES): not made");
+        return;
+    }
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, false);
@@ -249,17 +286,8 @@ fn queue(p: Arc<Pending>, now: bool) {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     let workers = *WORKERS.get_or_init(|| {
         let n = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
-        (0..n)
-            .filter(|i| {
-                let spawned = std::thread::Builder::new()
-                    .name(format!("victory-pipelines-{i}"))
-                    .spawn(work);
-                if let Err(e) = &spawned {
-                    tracing::warn!(error = %e, "no pipeline worker");
-                }
-                spawned.is_ok()
-            })
-            .count()
+        tracing::info!(workers = n, "pipeline workers");
+        (0..n).filter(|&i| spawn_worker(i)).count()
     });
     if workers == 0 {
         // No worker: made here instead.
@@ -305,13 +333,90 @@ fn work() {
         if p.taken.swap(true, Ordering::Relaxed) {
             continue; // its other queue entry
         }
+        let id = thread_id();
+        AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).push((id, p.clone()));
         p.make();
+        let mine = {
+            let mut at_work = AT_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            let mine = at_work.iter().any(|w| w.0 == id);
+            at_work.retain(|w| w.0 != id);
+            mine
+        };
+        if !mine {
+            // Given up on by `worker_lost` (which counted it) and replaced:
+            // this thread goes on as one more worker.
+            continue;
+        }
         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
             drained();
         } else {
             super::library::save(false);
         }
     }
+}
+
+fn thread_id() -> u32 {
+    // SAFETY: a plain call.
+    unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// What the workers (by thread id) are making.
+static AT_WORK: Mutex<Vec<(u32, Arc<Pending>)>> = Mutex::new(Vec::new());
+
+/// Starts worker `i`; false if the thread could not be made.
+fn spawn_worker(i: usize) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name(format!("victory-pipelines-{i}"))
+        .spawn(work);
+    if let Err(e) = &spawned {
+        tracing::warn!(error = %e, "no pipeline worker");
+    }
+    spawned.is_ok()
+}
+
+/// The title pipeline worker thread `id` is making (key and shaders), for
+/// the compile watcher's log.
+pub(super) fn describe(id: u32) -> Option<String> {
+    AT_WORK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|w| w.0 == id)
+        .map(|w| format!("key={} shaders={:?}", w.1.key, w.1.shaders))
+}
+
+/// Worker thread `id` is lost to a compile that crashed or never ends
+/// (`stopped`: suspended or parked; else abandoned and left running): its
+/// pipeline is given up (no host pipeline, draws with it dropped) and
+/// another worker takes its place. With all of them lost, the rest of a
+/// world's pipelines waited forever (port of Belobug 95e935d).
+pub(super) fn worker_lost(id: u32, stopped: bool) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(100);
+    let p = {
+        let mut at_work = AT_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = at_work.iter().position(|w| w.0 == id) else { return };
+        at_work.swap_remove(i).1
+    };
+    p.lost.store(true, Ordering::Relaxed);
+    let _ = p.made.set(None);
+    {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    tracing::error!(
+        key = %p.key,
+        shaders = ?p.shaders,
+        thread = id,
+        stopped,
+        replacement = n,
+        "a pipeline worker is lost to the driver's compiler: its pipeline is given up, another worker takes its place"
+    );
+    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        drained();
+    }
+    spawn_worker(n);
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
