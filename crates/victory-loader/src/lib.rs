@@ -35,8 +35,12 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+mod watchdog;
+#[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use watchdog::disable_title_watchdog;
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
