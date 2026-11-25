@@ -92,6 +92,33 @@ impl Default for GraphicsState {
     }
 }
 
+/// Whether the host device has conservative rasterization (tier 1 or more).
+/// rx580: GCN has none, and a pipeline asking for it is refused with
+/// E_INVALIDARG (hair, some decals); without a host device the title's
+/// setting is kept.
+fn conservative_raster() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Not cached before the host device is there.
+    let Some(h) = host() else { return true };
+    *ON.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: a plain query that fills our structure.
+        let ok = unsafe {
+            h.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok();
+        let on = !ok || options.ConservativeRasterizationTier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+        if !on {
+            tracing::info!("the host has no conservative rasterization: pipelines asking for it are made without");
+        }
+        on
+    })
+}
+
 impl GraphicsState {
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
@@ -105,7 +132,16 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    // A host without conservative rasterization (GCN: RX 580)
+                    // refuses the whole pipeline; drawn without it instead.
+                    if self.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+                        && !conservative_raster()
+                    {
+                        self.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+                    }
+                }
                 11 => self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned(),
                 21 => {
                     // shortcut: the depth bounds test is dropped (the host
