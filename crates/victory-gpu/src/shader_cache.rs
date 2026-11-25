@@ -105,7 +105,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
 /// draws what it wrote (hosts without mesh shaders, issue #3), from the
 /// cache when there is one; entries of their own, apart from
 /// [`host_shader`]'s.
-pub(crate) fn mesh_fallback(container: &[u8]) -> Result<MeshFallback, String> {
+pub fn mesh_fallback(container: &[u8]) -> Result<MeshFallback, String> {
     // As `host_shader`: writes through views mark their pages.
     let options = victory_shader::emit::Options {
         view_marks: true,

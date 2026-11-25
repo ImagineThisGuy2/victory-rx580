@@ -370,6 +370,14 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                 let one = std::time::Instant::now();
                                 let (done, cached) =
                                     victory_gpu::shader_cache::host_shader(container);
+                                // (rx580) a mesh program's compute form too, for
+                                // hosts without mesh shaders (its own entries).
+                                if done
+                                    .as_ref()
+                                    .is_ok_and(|h| h.stage == HwStage::Ms)
+                                {
+                                    let _ = victory_gpu::shader_cache::mesh_fallback(container);
+                                }
                                 let k = if cached {
                                     0
                                 } else if done.is_ok() {
