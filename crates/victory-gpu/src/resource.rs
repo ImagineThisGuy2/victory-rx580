@@ -1302,7 +1302,12 @@ fn shared_texture(
     // Host textures are made on first use, in any order: the new one takes
     // the uses of every title texture of the memory, so none replaces it.
     let mut d = d;
-    if let Some(k) = key {
+    // A texture in a format the host only reads (R9G9B9E5 on GCN, see
+    // `target_format`) cannot take others' target or unordered uses.
+    let read_only = target_format(d.format) != d.format;
+    if let Some(k) = key
+        && !read_only
+    {
         let at = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
         for r in at.get(&address).into_iter().flatten().map(|&r| resource(r as This)) {
             if memory_key(address, &r.desc) == Some(k) {
@@ -2122,9 +2127,16 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
         return None;
+    }
+    // A view placed in a format the host only reads (R9G9B9E5 on GCN): the
+    // title packs light into R32_UINT there and reads it through this view;
+    // a real R9G9B9E5 texture without target or unordered uses takes the
+    // packed bits as they are (`alias_source`), a stand-in would not.
+    if target_format(pc_format(d.format)) != pc_format(d.format) {
+        d.flags &= !(1 | UNORDERED);
     }
     let mut out = std::ptr::null();
     let made = create_at_address(
