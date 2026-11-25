@@ -229,6 +229,10 @@ impl Shadow {
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
         }
+        if slice.is_none() {
+            LIVE[0].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            LIVE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         shadow
     }
 
@@ -646,8 +650,17 @@ impl Shadow {
     }
 }
 
+/// (rx580) Live copies of title memory in buffers of their own (bytes,
+/// count), and of those the loose windows (bytes, count; never freed):
+/// what grows the host's system-memory GPU use while the world streams.
+pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if self.slice.is_none() {
+            LIVE[0].fetch_sub(self.len, std::sync::atomic::Ordering::Relaxed);
+            LIVE[1].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(slice) = self.slice {
             arena().give_back(slice);
         }
@@ -1032,6 +1045,8 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
         "loose memory copied to the host"
     );
     let shadow = Shadow::new(buffer, data, gpu, start, len);
+    LIVE[2].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+    LIVE[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     map.insert((start, len), shadow.clone());
     changed();
     Some(shadow)
