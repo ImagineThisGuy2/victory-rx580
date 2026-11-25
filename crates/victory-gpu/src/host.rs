@@ -3495,7 +3495,21 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let mut text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        {
+            // rx580: the process's committed memory and the card's memory in
+            // the caption, to watch them against the RAM guard while playing.
+            use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+            // SAFETY: our own process and a sized structure.
+            if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0 {
+                text.push_str(&format!(" | RAM {:.1} GB", c.PagefileUsage as f64 / (1u64 << 30) as f64));
+            }
+            if let Some([(own, _), (shared, _)]) = video_memory() {
+                text.push_str(&format!(" | VRAM {:.1} + shared {:.1} GB", own / 1e3, shared / 1e3));
+            }
+        }
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
