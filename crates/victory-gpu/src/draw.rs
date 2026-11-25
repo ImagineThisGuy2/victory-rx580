@@ -1079,6 +1079,78 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.probe_written(list);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(rgba) = gi_standin()
+            && p.stages.first().is_some_and(|s| GI_FINAL_GATHER_SHADERS.contains(&s.shader.hash.as_str()))
+        {
+            self.gi_standin_clear(list, p, rgba);
+        }
+    }
+
+    /// (rx580) `VICTORY_GI_STANDIN`: after a final-gather dispatch, its
+    /// diffuse indirect light outputs (u36 and u32, shared with
+    /// CS_ApplyProbeIrradiance) cleared to a constant ambient. The host has
+    /// no ray tracing, so what the pass gathered is near zero (black
+    /// interiors, flat outdoors); the clear goes through the title's own
+    /// views ([`Self::clear_unordered`]).
+    fn gi_standin_clear(&mut self, list: &HostList, p: &HostPipeline, rgba: [f32; 4]) {
+        let Some(stage) = p.stages.first() else { return };
+        let mut handles = Vec::new();
+        for u in &stage.translated().used {
+            if u.kind != ResourceType::Uav || u.root != RootType::Table || u.dwords != 8 || !matches!(u.lower_bound, 32 | 36) {
+                continue;
+            }
+            let Some(&Root::Table(table)) = self.compute.get(usize::from(u.slot)) else {
+                continue;
+            };
+            handles.push((u.lower_bound, table + u64::from(u.table_offset_dwords) * 4));
+        }
+        if handles.is_empty() {
+            once!("VICTORY_GI_STANDIN: the final gather binds no u32/u36 table view");
+            return;
+        }
+        // The pass's own writes first.
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        };
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        for (reg, handle) in handles {
+            let Some(view) = crate::descriptor::view(handle) else { continue };
+            let format = match &view {
+                View::Unordered(r, _, desc) => desc.map(|d| d[0]).filter(|&f| f != 0).or_else(|| {
+                    crate::resource::host_resource(*r as This)
+                        // SAFETY: a live resource.
+                        .map(|t| unsafe { t.GetDesc() }.Format.0 as u32)
+                }),
+                _ => None,
+            };
+            let Some(format) = format else { continue };
+            // R32_UINT holds packed R9G9B9E5 light; float formats take the
+            // colour as it is.
+            let (values, float) = match format {
+                42 => ([pack_r9g9b9e5(rgba); 4], false),
+                2 | 10 | 11 | 24 | 26 | 28 | 87 => (rgba.map(f32::to_bits), true),
+                _ => {
+                    once!(reg, format, "VICTORY_GI_STANDIN: a final gather output in a format not cleared");
+                    continue;
+                }
+            };
+            once!(reg, format, "VICTORY_GI_STANDIN: final gather output cleared to the stand-in ambient");
+            self.clear_unordered(list, handle, values, float, &[]);
+        }
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        };
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -3251,5 +3323,66 @@ void main(uint3 id : SV_DispatchThreadID) {
         drop(found);
         slots.make_null(0);
         assert!(shown.upgrade().is_none(), "released with the slot");
+    }
+}
+
+/// (rx580) The final-gather compute shaders of `indirect_diffuse_lighting`
+/// (CS_FinalGather_0_1_1_0, CS_FinalGather_1_1_1_0).
+const GI_FINAL_GATHER_SHADERS: [&str; 2] = ["2dc364df5d3278b8", "940c2635dc1312f4"];
+
+/// (rx580) `VICTORY_GI_STANDIN`: unset/0/off none; 1/on a dim sky-tinted
+/// ambient; `v` or `r,g,b` (linear HDR) that colour.
+fn gi_standin() -> Option<[f32; 4]> {
+    static COLOR: std::sync::OnceLock<Option<[f32; 4]>> = std::sync::OnceLock::new();
+    *COLOR.get_or_init(|| {
+        let raw = std::env::var("VICTORY_GI_STANDIN").ok()?;
+        let s = raw.trim();
+        let color = match s {
+            "" | "0" | "off" | "false" => None,
+            "1" | "on" | "true" => Some([0.04, 0.05, 0.07, 1.0]),
+            _ => {
+                let v: Vec<f32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                match v.as_slice() {
+                    &[x] => Some([x, x, x, 1.0]),
+                    &[r, g, b] => Some([r, g, b, 1.0]),
+                    _ => None,
+                }
+            }
+        };
+        if let Some(rgba) = color {
+            tracing::info!(?rgba, "VICTORY_GI_STANDIN active: final gather diffuse light outputs cleared to it");
+        }
+        color
+    })
+}
+
+/// Non-negative linear RGB as R9G9B9E5 bits (9-bit mantissas, shared 5-bit
+/// exponent, bias 15).
+fn pack_r9g9b9e5(rgba: [f32; 4]) -> u32 {
+    const MAX: f32 = 65408.0; // (511/512) * 2^16
+    let [r, g, b] = [rgba[0], rgba[1], rgba[2]].map(|c| if c.is_finite() { c.clamp(0.0, MAX) } else { 0.0 });
+    let max = r.max(g).max(b);
+    if max <= 0.0 {
+        return 0;
+    }
+    let mut exp = (max.log2().floor() as i32).max(-16) + 1 + 15;
+    let mut scale = 2f32.powi(exp - 15 - 9);
+    if (max / scale + 0.5).floor() as i32 == 512 {
+        exp += 1;
+        scale *= 2.0;
+    }
+    let q = |c: f32| ((c / scale + 0.5).floor() as u32).min(511);
+    q(r) | q(g) << 9 | q(b) << 18 | (exp.clamp(0, 31) as u32) << 27
+}
+
+#[cfg(test)]
+mod gi_standin_tests {
+    #[test]
+    fn r9g9b9e5_packs_one_and_zero() {
+        assert_eq!(super::pack_r9g9b9e5([0.0; 4]), 0);
+        let one = super::pack_r9g9b9e5([1.0, 1.0, 1.0, 1.0]);
+        let exp = (one >> 27) as i32;
+        let m = one & 511;
+        assert!(((m as f32) * 2f32.powi(exp - 15 - 9) - 1.0).abs() < 1e-3, "{one:#x}");
     }
 }
