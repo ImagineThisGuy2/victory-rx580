@@ -1621,9 +1621,11 @@ fn references(object: &impl windows::core::Interface) -> u32 {
 /// world's streaming keeps asking for new ones (main7: 36 windows, 180 MB,
 /// to 290, 1.3 GB, before the world was even shown; the host's system
 /// memory GPU use reached 10 GB in four minutes and the device was lost).
-/// A window goes when only the table holds its copy, only the copy holds its
-/// buffer (no slot views it, no list not yet reset keeps it), and nothing
-/// asked for it for 4 frames and 10 s (2 s with under 4 GB of RAM free).
+/// A window leaves the table when no slot views its buffer and no list not
+/// yet reset keeps it (its COM count is one), and nothing asked for it for
+/// 4 frames and 10 s (2 s with under 4 GB of RAM free); its memory goes with
+/// the last holder of the copy (the heaps' page tables, rewritten for the
+/// new generation before their next submission).
 /// The next read of that memory copies it again. Called at most once a
 /// second before a submission, when the last one has run.
 /// `VICTORY_LOOSE_SWEEP=0` keeps them all, as upstream.
@@ -1655,8 +1657,14 @@ pub(crate) fn let_go_idle() {
             .iter()
             .filter(|(_, s)| {
                 let used = s.used.load(Relaxed);
-                Arc::strong_count(s) == 1
-                    && (now >> 32).saturating_sub(used >> 32) >= 4
+                // Not `strong_count == 1`: every heap's page table
+                // (`crate::memory`) holds every copy; it lets go when it is
+                // rewritten for the new generation (`changed` below), before
+                // the next submission that binds it, and until then its
+                // `Arc` keeps the buffer alive. Lists and slots keep theirs
+                // the same way, so a copy goes only when the last holder
+                // does.
+                (now >> 32).saturating_sub(used >> 32) >= 4
                     && tenths.saturating_sub(used & 0xffff_ffff) >= idle_tenths
                     && references(&s.buffer) == 1
             })
