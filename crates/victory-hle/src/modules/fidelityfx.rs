@@ -404,6 +404,9 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let list = dispatch.list.cast::<Object>().cast_const();
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
+    // Outputs whose host copy cannot take unordered access (RX 580: no
+    // castable formats) are written through stand-ins, copied after.
+    let mut stand_ins = Vec::new();
     for r in dispatch
         .resources
         .iter_mut()
@@ -411,10 +414,9 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     {
         let wanted = host_state(r.state);
         let texture = wanted.and_then(|w| {
-            victory_gpu::external::host_texture(list, r.resource.cast::<Object>(), w)
-                .filter(|&(_, state)| state == w)
+            victory_gpu::external::host_texture_or_stand_in(list, r.resource.cast::<Object>(), w)
         });
-        let Some((texture, _)) = texture else {
+        let Some((texture, stand_in)) = texture else {
             once!(
                 warn,
                 state = r.state,
@@ -424,6 +426,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         };
         r.resource = texture.as_raw();
         textures.push(texture);
+        stand_ins.extend(stand_in);
     }
     once!(info, formats = ?textures.iter().map(|t| {
         // SAFETY: a live texture.
@@ -432,7 +435,11 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     victory_gpu::external::record(list, |host_list| {
         dispatch.list = host_list.as_raw();
         // SAFETY: the PC dispatch on host objects; the context is the host's.
-        unsafe { (host.dispatch)(context, &raw mut dispatch.header) }
+        let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
+        if code == OK {
+            stand_ins.iter().for_each(|s| s.copy_back(host_list));
+        }
+        code
     })
     .unwrap_or(PARAMETER)
 }

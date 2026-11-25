@@ -731,6 +731,12 @@ extern "system" fn copy_texture_region(
             return;
         };
         let Some(to) = crate::resource::host_resource(dst.resource) else {
+            // A footprint names the title's format; a stand-in has another.
+            if dst.kind == FOOTPRINT && src.kind != FOOTPRINT && crate::resource::stands_in(src.resource) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(src = ?src.resource, "read back of a stand-in target skipped"));
+                return;
+            }
             if dst.kind == FOOTPRINT && src.kind != FOOTPRINT {
                 read_back(list, &dst, [x, y, z], &src, source_box);
             }

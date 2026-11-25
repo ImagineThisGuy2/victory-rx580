@@ -31,6 +31,134 @@ pub fn host_texture(
     Some((texture, state))
 }
 
+/// Unordered access, as a host resource state.
+const UNORDERED: u32 = 0x8;
+
+/// A texture the library writes in place of a title texture whose host copy
+/// cannot take unordered access (made without it: the title never asked,
+/// its console library writes through its own path). Without castable
+/// formats (GCN cards: RX 580) nothing else can write it. The library writes
+/// the stand-in; [`StandIn::copy_back`] then copies it into the host copy.
+pub struct StandIn {
+    /// What the library is given, in the unordered access state.
+    pub texture: ID3D12Resource,
+    target: ID3D12Resource,
+    target_state: u32,
+}
+
+/// Stand-ins by the address of the host copy they write, kept for later
+/// frames (same size and format, or made again).
+static STAND_INS: std::sync::Mutex<Vec<(usize, ID3D12Resource)>> = std::sync::Mutex::new(Vec::new());
+
+/// [`host_texture`] for a texture the library will use in `state`; if the
+/// host copy cannot take unordered access the library is to write, a
+/// [`StandIn`] that can (`None` for other states the copy cannot take).
+pub fn host_texture_or_stand_in(
+    list: *const Object,
+    resource: *const Object,
+    state: u32,
+) -> Option<(ID3D12Resource, Option<StandIn>)> {
+    let (texture, got) = host_texture(list, resource, state)?;
+    if got == state {
+        return Some((texture, None));
+    }
+    if state != UNORDERED {
+        return None;
+    }
+    let stand = stand_in_for(&texture)?;
+    Some((
+        stand.clone(),
+        Some(StandIn {
+            texture: stand,
+            target: texture,
+            target_state: got,
+        }),
+    ))
+}
+
+fn stand_in_for(target: &ID3D12Resource) -> Option<ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    use windows::core::Interface;
+    // SAFETY: a plain query.
+    let mut desc = unsafe { target.GetDesc() };
+    if desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 {
+        return None;
+    }
+    desc.Flags.0 |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    // The host has no sRGB unordered access: the UNORM format of its family
+    // (copies between the two are allowed).
+    if let Some(&(_, unorm)) = crate::resource::SRGB.iter().find(|&&(srgb, _)| srgb == desc.Format.0 as u32) {
+        desc.Format = DXGI_FORMAT(unorm as i32);
+    }
+    desc.Alignment = 0;
+    let key = target.as_raw() as usize;
+    let mut stand_ins = STAND_INS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, s)) = stand_ins.iter().find(|(k, _)| *k == key) {
+        // SAFETY: as above.
+        let d = unsafe { s.GetDesc() };
+        if d.Width == desc.Width && d.Height == desc.Height && d.Format == desc.Format && d.MipLevels == desc.MipLevels {
+            return Some(s.clone());
+        }
+    }
+    stand_ins.retain(|(k, _)| *k != key);
+    let host = crate::host::host()?;
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a host description and our out pointer.
+    let result = unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            None,
+            &mut made,
+        )
+    };
+    if let Err(e) = result {
+        tracing::warn!(error = %e, width = desc.Width, height = desc.Height, format = desc.Format.0, "no writable stand-in for a library's output");
+        return None;
+    }
+    let made = made?;
+    tracing::info!(
+        width = desc.Width,
+        height = desc.Height,
+        format = desc.Format.0,
+        "a library's output is written through a stand-in with unordered access, then copied"
+    );
+    crate::host::name(&made, || format!("stand-in {}x{} f{}", desc.Width, desc.Height, desc.Format.0));
+    stand_ins.push((key, made.clone()));
+    Some(made)
+}
+
+impl StandIn {
+    /// After the library's work on `list`: copies the stand-in into the host
+    /// copy, which ends in the state it had; the stand-in is ready to be
+    /// written again.
+    pub fn copy_back(&self, list: &ID3D12GraphicsCommandList) {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use crate::host::transition;
+        let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let target = D3D12_RESOURCE_STATES(self.target_state as i32);
+        // SAFETY: live resources in the states named; recording on an open list.
+        unsafe {
+            list.ResourceBarrier(&[
+                transition(&self.texture, unordered, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&self.target, target, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(&self.target, &self.texture);
+            list.ResourceBarrier(&[
+                transition(&self.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, unordered),
+                transition(&self.target, D3D12_RESOURCE_STATE_COPY_DEST, target),
+            ]);
+        }
+    }
+}
+
 /// Runs `f` with the host list behind the title list `list` (open for
 /// recording); `None` without one. What `f` binds (descriptor heaps, root
 /// signatures, pipeline) is replaced before the list's next draw or
