@@ -61,6 +61,10 @@ pub(crate) struct HostHeap {
 
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
 /// device-removed reports: a shader indexing a heap past its end faults.
+/// (rx580) Host descriptor heaps made so far (each view heap ~2 M slots plus
+/// ~24 MB of upload memory for strides and marks).
+pub(crate) static HOST_HEAPS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 
 /// For device-removed reports: where host GPU address `va` lies against
@@ -175,6 +179,7 @@ impl HostHeap {
             )
         };
         tracing::debug!(count, sampler, "host descriptor heap");
+        HOST_HEAPS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live shader-visible heap.
         let (gpu, total) = unsafe {
             (heap.GetGPUDescriptorHandleForHeapStart().ptr, heap.GetDesc().NumDescriptors)

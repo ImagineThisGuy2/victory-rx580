@@ -3058,12 +3058,14 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        // (rx580) Counted in `mapped_buffer` (MADE_BYTES).
         self.mapped_buffer(size, false)
     }
 
     /// A mapped buffer of `size` bytes: upload memory, or (`readback`)
     /// readback memory in the copy-destination state.
     fn mapped_buffer(&self, size: u64, readback: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        MADE_BYTES[usize::from(readback)].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: if readback { D3D12_HEAP_TYPE_READBACK } else { D3D12_HEAP_TYPE_UPLOAD },
             ..Default::default()
@@ -3451,7 +3453,7 @@ impl Meter {
                     tracing::info!(
                         "video memory: {local:.0} MB of a {budget:.0} MB budget on the card, \
                          {system:.0} MB of {system_budget:.0} MB in system memory; process commit {:.0} MB, \
-                         working set {:.0} MB; Rust heap {:.0} MB; placed textures made {:.0} MB; list upload memory {} blocks {:.0} MB;                          title memory copies {:.0} MB in {} (loose windows {:.0} MB in {})",
+                         working set {:.0} MB; Rust heap {:.0} MB; placed textures made {:.0} MB; list upload memory {} blocks {:.0} MB;                          title memory copies {:.0} MB in {} (loose windows {:.0} MB in {});                          made so far: upload {:.0} MB, readback {:.0} MB, shared {:.0} MB; title view heaps made {} released {}, host heaps made {}, page tables alive {} let go {}",
                         commit as f64 / 1e6,
                         working_set as f64 / 1e6,
                         crate::copystat::HEAP_BYTES.load(Ordering::Relaxed) as f64 / 1e6,
@@ -3462,6 +3464,14 @@ impl Meter {
                         crate::shadow::LIVE[1].load(Ordering::Relaxed),
                         crate::shadow::LIVE[2].load(Ordering::Relaxed) as f64 / 1e6,
                         crate::shadow::LIVE[3].load(Ordering::Relaxed),
+                        MADE_BYTES[0].load(Ordering::Relaxed) as f64 / 1e6,
+                        MADE_BYTES[1].load(Ordering::Relaxed) as f64 / 1e6,
+                        MADE_BYTES[2].load(Ordering::Relaxed) as f64 / 1e6,
+                        crate::descriptor::HEAPS_MADE.load(Ordering::Relaxed),
+                        crate::descriptor::HEAPS_RELEASED.load(Ordering::Relaxed),
+                        crate::descriptor::host::HOST_HEAPS_MADE.load(Ordering::Relaxed),
+                        crate::memory::tables_alive(),
+                        crate::memory::TABLES_GONE.load(Ordering::Relaxed),
                     );
                 }
                 let [gpu, title] = crate::resource::texture_census().map(|r| r.map(|b| b as f64 / 1e6));
@@ -3951,6 +3961,7 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        MADE_BYTES[2].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -4576,3 +4587,7 @@ mod present_plane_tests {
         );
     }
 }
+
+/// (rx580) Bytes of buffers made so far by kind: upload, readback, shared
+/// (system memory the GPU reads), for the video memory line.
+pub(crate) static MADE_BYTES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];

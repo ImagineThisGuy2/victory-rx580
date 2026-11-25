@@ -305,9 +305,23 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = heaps.len();
         heaps.retain(|&(_, _, h)| h != at);
+        let was_visible = heaps.len() != before;
+        drop(heaps);
+        if was_visible {
+            HEAPS_RELEASED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // (rx580) Its page table goes with it (`crate::memory::forget`).
+            crate::memory::forget(at);
+        }
     }
 }
+
+/// (rx580) Shader-visible title heaps made and released so far.
+#[cfg(windows)]
+pub(crate) static HEAPS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+pub(crate) static HEAPS_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
@@ -775,6 +789,7 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        HEAPS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(not(windows))]
     let _ = visible;

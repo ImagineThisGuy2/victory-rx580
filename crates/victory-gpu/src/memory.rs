@@ -119,6 +119,32 @@ fn shared() -> std::sync::MutexGuard<'static, Vec<(usize, Shared)>> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// (rx580) The title released view heap `key`: its page table goes (16.8 MB
+/// of upload memory, and an `Arc` of every host copy of title memory,
+/// which kept idle copies alive). Lists that bound it hold the table's
+/// buffer until they are reset. Before this a released heap's table stayed
+/// until a new heap happened to be made at the same address.
+pub(crate) fn forget(key: usize) {
+    let gone: Vec<(usize, Shared)> = {
+        let mut shared = shared();
+        let (gone, kept) = std::mem::take(&mut *shared).into_iter().partition(|(k, _)| *k == key);
+        *shared = kept;
+        gone
+    };
+    if !gone.is_empty() {
+        TABLES_GONE.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// (rx580) Page tables let go with their heap ([`forget`]).
+pub(crate) static TABLES_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (rx580) Page tables alive (one per view heap that shaders used title
+/// memory with).
+pub(crate) fn tables_alive() -> usize {
+    shared().len()
+}
+
 /// Runs `f` on the host heap behind view heap `key` while it cannot go
 /// away; None if it is gone or has no host heap.
 fn with_heap<R>(key: usize, f: impl FnOnce(&HostHeap) -> R) -> Option<R> {
