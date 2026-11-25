@@ -51,6 +51,9 @@ pub(crate) struct Shadow {
     /// goes.
     base: u64,
     slice: Option<Slice>,
+    /// (rx580) When it was last handed out ([`stamp`]): idle loose windows
+    /// are let go ([`let_go_idle`]).
+    used: std::sync::atomic::AtomicU64,
 }
 
 /// Snapshot segments (offset, bytes) and the pieces compared.
@@ -225,6 +228,7 @@ impl Shadow {
             marks,
             base: slice.map_or(0, |s| s.offset),
             slice,
+            used: std::sync::atomic::AtomicU64::new(stamp()),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
@@ -1033,6 +1037,7 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     let len = end.next_multiple_of(WINDOW) - start;
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(shadow) = map.get(&(start, len)) {
+        shadow.used.store(stamp(), std::sync::atomic::Ordering::Relaxed);
         return Some(shadow.clone());
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -1585,4 +1590,88 @@ pub(crate) mod tests {
         assert_eq!(pages(0x1_fff0, 0x20), 2, "a range across a page boundary");
         assert_eq!(pages(0x2_0000, 0x1_0000), 1);
     }
+}
+
+/// (rx580) Now as frames begun (high half) and tenths of a second since
+/// the first call (low half), for [`Shadow::used`].
+fn stamp() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let tenths = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 / 100;
+    (crate::frame::current() << 32) | (tenths & 0xffff_ffff)
+}
+
+/// How many references a host object has (its COM count): a buffer with
+/// one is held by its copy alone, no descriptor slot (`HostHeap::kept`)
+/// and no list (`HostList::keep`).
+fn references(object: &impl windows::core::Interface) -> u32 {
+    type Method = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+    let raw = object.as_raw();
+    // SAFETY: a live COM object, whose second and third methods add and
+    // release a reference; the pair leaves the count as it was and the
+    // release returns it.
+    unsafe {
+        let methods = *raw.cast::<*const [Method; 3]>();
+        ((*methods)[1])(raw);
+        ((*methods)[2])(raw)
+    }
+}
+
+/// (rx580, from rx580-fps) Lets go of the copies of windows outside
+/// buffers that nothing names any more: they were never freed, and the
+/// world's streaming keeps asking for new ones (main7: 36 windows, 180 MB,
+/// to 290, 1.3 GB, before the world was even shown; the host's system
+/// memory GPU use reached 10 GB in four minutes and the device was lost).
+/// A window goes when only the table holds its copy, only the copy holds its
+/// buffer (no slot views it, no list not yet reset keeps it), and nothing
+/// asked for it for 4 frames and 10 s (2 s with under 4 GB of RAM free).
+/// The next read of that memory copies it again. Called at most once a
+/// second before a submission, when the last one has run.
+/// `VICTORY_LOOSE_SWEEP=0` keeps them all, as upstream.
+pub(crate) fn let_go_idle() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LOOSE_SWEEP").is_none_or(|v| v != "0")) {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = stamp();
+    let tenths = now & 0xffff_ffff;
+    if tenths.saturating_sub(LAST.load(Relaxed)) < 10 {
+        return;
+    }
+    LAST.store(tenths, Relaxed);
+    let low_ram = {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0) && m.ullAvailPhys < 4 << 30
+    };
+    let idle_tenths = if low_ram { 20 } else { 100 };
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let idle: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, s)| {
+                let used = s.used.load(Relaxed);
+                Arc::strong_count(s) == 1
+                    && (now >> 32).saturating_sub(used >> 32) >= 4
+                    && tenths.saturating_sub(used & 0xffff_ffff) >= idle_tenths
+                    && references(&s.buffer) == 1
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+    };
+    if gone.is_empty() {
+        return;
+    }
+    let bytes: u64 = gone.iter().map(|s| s.len).sum();
+    LIVE[2].fetch_sub(bytes, Relaxed);
+    LIVE[3].fetch_sub(gone.len() as u64, Relaxed);
+    changed();
+    tracing::debug!(windows = gone.len(), bytes, "idle copies of loose title memory let go");
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| tracing::info!(windows = gone.len(), bytes, "idle copies of loose title memory let go (first time)"));
 }
