@@ -403,8 +403,29 @@ fn suspend(id: u32) -> bool {
     }
 }
 
-/// How long a compile may take before it is called endless
-/// (`VICTORY_COMPILE_ENDLESS_S`, default 30 s; 0 = never).
+/// CPU time (user + kernel, in milliseconds) of thread `id`, or `None` if
+/// the thread cannot be queried.
+fn thread_cpu_ms(id: u32) -> Option<u64> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+    let to_u64 = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | (t.dwLowDateTime as u64);
+    // SAFETY: plain queries on a thread of ours.
+    unsafe {
+        let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id).ok()?;
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        let ok = GetThreadTimes(thread, &mut c, &mut e, &mut k, &mut u).is_ok();
+        let _ = CloseHandle(thread);
+        ok.then(|| (to_u64(u) + to_u64(k)) / 10_000)
+    }
+}
+
+/// How much **CPU** time a compile may spend before it is called endless
+/// (`VICTORY_COMPILE_ENDLESS_S`, default 30 s; 0 = never). Measuring CPU
+/// time rather than wall time alone keeps a starved worker during world
+/// loading from being falsely added to `crashed.txt` (a wall-clock fallback
+/// at 4x still catches true deadlocks).
 fn endless_after() -> Option<std::time::Duration> {
     static AFTER: OnceLock<u64> = OnceLock::new();
     let s = *AFTER.get_or_init(|| {
@@ -415,13 +436,14 @@ fn endless_after() -> Option<std::time::Duration> {
 
 /// Watches pipelines the driver's compiler works on (by thread). Past 5 s
 /// it says so (with the title pipeline's key and shaders); past
-/// [`endless_after`] the pipeline is noted in `crashed.txt` (left out from
-/// the next run on) and its thread suspended, or abandoned if it cannot be
-/// caught in the driver; a new worker takes its place.
+/// [`endless_after`] of thread CPU time (or 4x wall time) the pipeline is
+/// noted in `crashed.txt` (left out from the next run on) and its thread
+/// suspended, or abandoned if it cannot be caught in the driver; a new
+/// worker takes its place.
 fn endless(name: &str, what: &'static str, begins: bool) {
     use std::time::{Duration, Instant};
     const SLOW: Duration = Duration::from_secs(5);
-    static AT_WORK: Mutex<Vec<(String, &'static str, Instant, u32)>> = Mutex::new(Vec::new());
+    static AT_WORK: Mutex<Vec<(String, &'static str, Instant, u32, u64)>> = Mutex::new(Vec::new());
     static WATCH: std::sync::Once = std::sync::Once::new();
     // SAFETY: a plain call.
     let id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
@@ -429,7 +451,8 @@ fn endless(name: &str, what: &'static str, begins: bool) {
         let mut at_work = AT_WORK.lock().unwrap_or_else(|e| e.into_inner());
         at_work.retain(|w| w.3 != id);
         if begins {
-            at_work.push((name.to_owned(), what, Instant::now(), id));
+            let (u, k) = super::thread_cpu();
+            at_work.push((name.to_owned(), what, Instant::now(), id, (u + k) / 10_000));
         }
     }
     WATCH.call_once(|| {
@@ -446,28 +469,41 @@ fn endless(name: &str, what: &'static str, begins: bool) {
                     for id in lost {
                         super::make::worker_lost(id, true);
                     }
-                    let now: Vec<(String, &'static str, Duration, u32)> = AT_WORK
+                    let now: Vec<(String, &'static str, Duration, u32, u64)> = AT_WORK
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .iter()
-                        .map(|w| (w.0.clone(), w.1, w.2.elapsed(), w.3))
+                        .map(|w| (w.0.clone(), w.1, w.2.elapsed(), w.3, w.4))
                         .collect();
                     slow.retain(|s| now.iter().any(|w| w.3 == s.0 && w.0 == s.1));
-                    for (name, what, took, id) in now {
+                    for (name, what, took, id, start_cpu_ms) in now {
                         let tag = (id, name.clone());
                         let pipeline = super::make::describe(id).unwrap_or_default();
+                        let cpu_secs = thread_cpu_ms(id)
+                            .map(|c| c.saturating_sub(start_cpu_ms) / 1000);
                         if took > SLOW && !slow.contains(&tag) {
-                            tracing::warn!(name, what, thread = id, secs = took.as_secs(), pipeline, "the driver's compiler is still at a pipeline");
+                            tracing::warn!(
+                                name,
+                                what,
+                                thread = id,
+                                secs = took.as_secs(),
+                                cpu_secs = cpu_secs.unwrap_or(0),
+                                pipeline,
+                                "the driver's compiler is still at a pipeline"
+                            );
                             slow.push(tag.clone());
                         }
                         let Some(after) = endless_after() else { continue };
-                        if took > after && !noted.contains(&tag) {
+                        let stuck = cpu_secs.map_or(took > after, |c| c >= after.as_secs())
+                            || took > after * 4;
+                        if stuck && !noted.contains(&tag) {
                             let stopped = suspend(id);
                             tracing::error!(
                                 name,
                                 what,
                                 thread = id,
                                 secs = took.as_secs(),
+                                cpu_secs = cpu_secs.unwrap_or(0),
                                 stopped,
                                 pipeline,
                                 "the driver's compiler does not end a pipeline: it is left out from the next run on (crashed.txt)"

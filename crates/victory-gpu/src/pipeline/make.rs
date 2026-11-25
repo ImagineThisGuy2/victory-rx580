@@ -285,7 +285,11 @@ static QUEUES: (Mutex<[VecDeque<Arc<Pending>>; 2]>, Condvar) =
 fn queue(p: Arc<Pending>, now: bool) {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     let workers = *WORKERS.get_or_init(|| {
-        let n = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        let default = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        let n = std::env::var("VICTORY_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default, |v| v.clamp(1, 16));
         tracing::info!(workers = n, "pipeline workers");
         (0..n).filter(|&i| spawn_worker(i)).count()
     });
@@ -303,14 +307,21 @@ fn queue(p: Arc<Pending>, now: bool) {
 }
 
 /// A worker: makes queued pipelines, those draws wait for first, and saves
-/// the cache when idle (first uses of pipelines made before).
+/// the cache when idle (first uses of pipelines made before). Runs at normal
+/// priority while a big backlog is queued (otherwise world loading on a
+/// 6-thread CPU starves below-normal workers 7-50x), dropping back to
+/// below-normal once drained.
 fn work() {
-    // Below the title's own threads (loading, recording).
-    // SAFETY: a plain call on our own thread.
-    unsafe {
-        use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
+    let set_prio = |normal: bool| {
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let p = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+            let _ = SetThreadPriority(GetCurrentThread(), p);
+        }
+    };
+    let mut boosted = false;
+    set_prio(false);
     let (lock, work) = &QUEUES;
     loop {
         let p = {
@@ -332,6 +343,11 @@ fn work() {
         };
         if p.taken.swap(true, Ordering::Relaxed) {
             continue; // its other queue entry
+        }
+        let want_boost = WAITING.load(Ordering::Relaxed) > 32;
+        if want_boost != boosted {
+            set_prio(want_boost);
+            boosted = want_boost;
         }
         let id = thread_id();
         AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).push((id, p.clone()));
