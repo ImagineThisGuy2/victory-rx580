@@ -158,41 +158,40 @@ impl Host {
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
-                        RegisterSpace: super::USER_DATA_SPACE,
+                        RegisterSpace: super::USER_DATA_SPACE + s.space_shift(),
                         Num32BitValues: s.user_data_dwords().max(1),
                     },
                 },
                 ShaderVisibility: vis,
             })
             .collect();
-        // (slot, kind): 0 CBV, 1 SRV, 2 UAV.
-        let mut views: Vec<(u8, u8)> = stages
-            .iter()
-            .flat_map(|(s, _)| {
-                let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
-                let srvs = s.root_srvs.iter().map(|&r| (r, 1));
-                cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
-            })
-            .collect();
-        views.sort_unstable();
+        // (register, space, kind): 0 CBV, 1 SRV, 2 UAV; each stage's in its
+        // own spaces (a mesh program run as compute: moved, `space_shift`).
+        let mut views: Vec<(u32, u32, u8)> = Vec::new();
+        for (s, _) in stages {
+            let shift = s.space_shift();
+            let root = super::ROOT_CBV_SPACE + shift;
+            let memory = super::MEMORY_SPACE + shift;
+            views.extend(s.root_cbvs.iter().map(|&r| (u32::from(r), root, 0)));
+            views.extend(s.root_srvs.iter().map(|&r| (u32::from(r), root, 1)));
+            views.extend(s.root_uavs.iter().map(|&r| (u32::from(r), root, 2)));
+            if s.memory {
+                views.push((0, memory, 1));
+            }
+            if s.memory_writes {
+                views.push((0, memory, 2));
+            }
+            if s.view_addresses {
+                views.push((1, memory, 1));
+            }
+            if s.view_marks {
+                views.push((super::VIEW_MARKS, memory, 1));
+                views.push((super::VIEW_WRITES, memory, 2));
+            }
+        }
+        // By space, then root parameter, CBV before SRV before UAV.
+        views.sort_unstable_by_key(|&(register, space, kind)| (space, kind, register));
         views.dedup();
-        let mut views: Vec<(u32, u32, u8)> = views
-            .into_iter()
-            .map(|(slot, kind)| (u32::from(slot), super::ROOT_CBV_SPACE, kind))
-            .collect();
-        if stages.iter().any(|(s, _)| s.memory) {
-            views.push((0, super::MEMORY_SPACE, 1));
-        }
-        if stages.iter().any(|(s, _)| s.memory_writes) {
-            views.push((0, super::MEMORY_SPACE, 2));
-        }
-        if stages.iter().any(|(s, _)| s.view_addresses) {
-            views.push((1, super::MEMORY_SPACE, 1));
-        }
-        if stages.iter().any(|(s, _)| s.view_marks) {
-            views.push((super::VIEW_MARKS, super::MEMORY_SPACE, 1));
-            views.push((super::VIEW_WRITES, super::MEMORY_SPACE, 2));
-        }
         for (register, space, kind) in views {
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
@@ -238,7 +237,7 @@ impl Host {
                     MinLOD: d.min_lod,
                     MaxLOD: d.max_lod,
                     ShaderRegister: n as u32,
-                    RegisterSpace: super::SAMPLER_SPACE,
+                    RegisterSpace: super::SAMPLER_SPACE + s.space_shift(),
                     ShaderVisibility: vis,
                 });
             }

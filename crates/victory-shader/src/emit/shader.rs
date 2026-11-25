@@ -32,6 +32,13 @@ pub const MEMORY_SPACE: u32 = 2;
 /// outputs) in this space, and where the vertex shader that draws it reads
 /// them back (`t0`-`t2`). (rx580: space 3, since [`MEMORY_SPACE`] took 2.)
 pub const MESH_OUT_SPACE: u32 = 3;
+/// How far a mesh program run as compute moves its user data, immediate
+/// samplers, root views and title-memory tables (spaces 8, 9 and 10). The
+/// fallback's root signature gives them to every stage (compute sees only
+/// that), so in the spaces of the pixel shader drawn after it they would
+/// overlap the pixel shader's own `b0`, `s<n>`, root views and memory
+/// tables, which D3D12 refuses (#961; rx580: [`MEMORY_SPACE`] moves too).
+pub const MESH_COMPUTE_SPACES: u32 = 8;
 /// Heap indices are clamped below these (views, samplers): the host's heaps
 /// are at least this large, the slots past their own null (`emit`, "Heap
 /// indices").
@@ -291,7 +298,7 @@ impl Shader {
         let bind = [
             self.m.i32(0),
             self.m.i32(0),
-            self.m.i32(USER_DATA_SPACE),
+            self.m.i32(USER_DATA_SPACE + self.space_shift()),
             self.m.i8(2), // CBV
         ];
         let bind = self.m.aggregate(self.t.bind, &bind);
@@ -316,7 +323,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(2)];
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE + self.space_shift()), self.m.i8(2)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -339,7 +346,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE + self.space_shift()), self.m.i8(0)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -363,7 +370,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(1)];
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE + self.space_shift()), self.m.i8(1)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -438,7 +445,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(0);
-        let bind = [r, r, self.m.i32(MEMORY_SPACE), self.m.i8(0)];
+        let bind = [r, r, self.m.i32(MEMORY_SPACE + self.space_shift()), self.m.i8(0)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -465,7 +472,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(1);
-        let bind = [r, r, self.m.i32(MEMORY_SPACE), self.m.i8(0)];
+        let bind = [r, r, self.m.i32(MEMORY_SPACE + self.space_shift()), self.m.i8(0)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -490,7 +497,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(0);
-        let bind = [r, r, self.m.i32(MEMORY_SPACE), self.m.i8(1)];
+        let bind = [r, r, self.m.i32(MEMORY_SPACE + self.space_shift()), self.m.i8(1)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -534,7 +541,7 @@ impl Shader {
     /// else `t`), made in the entry block.
     fn memory_space_handle(&mut self, register: u32, uav: bool) -> V {
         let r = self.m.i32(register);
-        let bind = [r, r, self.m.i32(MEMORY_SPACE), self.m.i8(u8::from(uav))];
+        let bind = [r, r, self.m.i32(MEMORY_SPACE + self.space_shift()), self.m.i8(u8::from(uav))];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -557,7 +564,7 @@ impl Shader {
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
-            self.m.i32(SAMPLER_SPACE),
+            self.m.i32(SAMPLER_SPACE + self.space_shift()),
             self.m.i8(3), // sampler
         ];
         let bind = self.m.aggregate(self.t.bind, &bind);
@@ -635,6 +642,16 @@ impl Shader {
         h
     }
 
+    /// How far this shader's bindings are moved: [`MESH_COMPUTE_SPACES`] for
+    /// a mesh program run as compute.
+    fn space_shift(&self) -> u32 {
+        if self.mesh_as_compute {
+            MESH_COMPUTE_SPACES
+        } else {
+            0
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         // Run as compute, a mesh program is a compute shader with no
@@ -645,6 +662,7 @@ impl Shader {
             self.outputs.clear();
             self.prims.clear();
         }
+        let shift = self.space_shift();
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The flags of what lowering made, as the module writes it: what only
@@ -700,7 +718,7 @@ impl Shader {
                     Some(i32c(&mut self, 0)),
                     Some(self.m.md_value(u)),
                     Some(empty),
-                    Some(i32c(&mut self, USER_DATA_SPACE)),
+                    Some(i32c(&mut self, USER_DATA_SPACE + shift)),
                     Some(i32c(&mut self, 0)),
                     Some(i32c(&mut self, 1)),
                     Some(i32c(&mut self, ud_size)),
@@ -709,7 +727,7 @@ impl Shader {
                 cbv_list.push(Some(self.m.md_node(ops)));
                 bindings.push(Binding {
                     kind: 2,
-                    space: USER_DATA_SPACE,
+                    space: USER_DATA_SPACE + shift,
                     register: 0,
                     dxil_kind: 13,
                 });
@@ -723,7 +741,7 @@ impl Shader {
                     Some(i32c(&mut self, cbv_list.len() as u32)),
                     Some(self.m.md_value(u)),
                     Some(empty),
-                    Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                    Some(i32c(&mut self, ROOT_CBV_SPACE + shift)),
                     Some(i32c(&mut self, u32::from(slot))),
                     Some(i32c(&mut self, 1)),
                     Some(i32c(&mut self, 65536)),
@@ -732,7 +750,7 @@ impl Shader {
                 cbv_list.push(Some(self.m.md_node(ops)));
                 bindings.push(Binding {
                     kind: 2,
-                    space: ROOT_CBV_SPACE,
+                    space: ROOT_CBV_SPACE + shift,
                     register: u32::from(slot),
                     dxil_kind: 13,
                 });
@@ -756,10 +774,10 @@ impl Shader {
                 let all: Vec<(u32, u32)> = self
                     .root_srvs
                     .iter()
-                    .map(|&(slot, _)| (ROOT_CBV_SPACE, u32::from(slot)))
-                    .chain(self.memory.map(|_| (MEMORY_SPACE, 0)))
-                    .chain(self.view_addresses.map(|_| (MEMORY_SPACE, 1)))
-                    .chain(self.view_marks.map(|_| (MEMORY_SPACE, VIEW_MARKS)))
+                    .map(|&(slot, _)| (ROOT_CBV_SPACE + shift, u32::from(slot)))
+                    .chain(self.memory.map(|_| (MEMORY_SPACE + shift, 0)))
+                    .chain(self.view_addresses.map(|_| (MEMORY_SPACE + shift, 1)))
+                    .chain(self.view_marks.map(|_| (MEMORY_SPACE + shift, VIEW_MARKS)))
                     .chain((0..3u32).filter(|&r| self.mesh_in[r as usize].is_some()).map(|r| (MESH_OUT_SPACE, r)))
                     .collect();
                 for (n, (space, slot)) in all.into_iter().enumerate() {
@@ -797,9 +815,9 @@ impl Shader {
                 let all: Vec<(u32, u32)> = self
                     .root_uavs
                     .iter()
-                    .map(|&(slot, _)| (ROOT_CBV_SPACE, u32::from(slot)))
-                    .chain(self.memory_dirty.map(|_| (MEMORY_SPACE, 0)))
-                    .chain(self.view_writes.map(|_| (MEMORY_SPACE, VIEW_WRITES)))
+                    .map(|&(slot, _)| (ROOT_CBV_SPACE + shift, u32::from(slot)))
+                    .chain(self.memory_dirty.map(|_| (MEMORY_SPACE + shift, 0)))
+                    .chain(self.view_writes.map(|_| (MEMORY_SPACE + shift, VIEW_WRITES)))
                     .chain((0..3u32).filter(|&r| self.mesh_out[r as usize].is_some()).map(|r| (MESH_OUT_SPACE, r)))
                     .collect();
                 for (n, (space, slot)) in all.into_iter().enumerate() {
@@ -838,7 +856,7 @@ impl Shader {
                         Some(i32c(&mut self, n)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, SAMPLER_SPACE)),
+                        Some(i32c(&mut self, SAMPLER_SPACE + shift)),
                         Some(i32c(&mut self, n)),
                         Some(i32c(&mut self, 1)),
                         // Sampler kind: 1 comparison.
@@ -848,7 +866,7 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 1,
-                        space: SAMPLER_SPACE,
+                        space: SAMPLER_SPACE + shift,
                         register: n,
                         dxil_kind: 14,
                     });

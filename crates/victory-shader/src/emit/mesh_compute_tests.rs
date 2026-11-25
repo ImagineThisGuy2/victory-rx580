@@ -194,7 +194,19 @@ fn lowered(as_compute: bool) -> (HostShader, MeshLayout) {
 }
 
 fn lowered_with(as_compute: bool, prims: bool) -> (HostShader, MeshLayout) {
-    let native = program(prims);
+    lowered_with_max_primitives(as_compute, prims, 3)
+}
+
+fn lowered_with_max_primitives(
+    as_compute: bool,
+    prims: bool,
+    max_primitives: u32,
+) -> (HostShader, MeshLayout) {
+    let mut native = program(prims);
+    let StageIo::Ms(mesh) = &mut native.io else {
+        unreachable!()
+    };
+    mesh.max_primitives = max_primitives;
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res =
@@ -210,7 +222,7 @@ fn lowered_with(as_compute: bool, prims: bool) -> (HostShader, MeshLayout) {
         inputs: Vec::new(),
         outputs: outputs.clone(),
         prims: prim_outputs(prims),
-        mesh_stride: 3,
+        mesh_stride: max_primitives,
         view_marks: false,
         mesh_as_compute: as_compute,
     })
@@ -220,7 +232,7 @@ fn lowered_with(as_compute: bool, prims: bool) -> (HostShader, MeshLayout) {
     let layout = MeshLayout {
         threads: 3,
         max_vertices: 3,
-        max_primitives: 3,
+        max_primitives,
         vertex_dwords: 4 * outputs.len() as u32,
         primitive_dwords: 4 * prim_outputs(prims).len() as u32,
     };
@@ -569,6 +581,30 @@ fn run_compute(
         })
         .collect::<Result<_, _>>()?;
     let (_alloc, list) = gpu.list()?;
+    let index_seed = gpu.buffer(
+        D3D12_HEAP_TYPE_UPLOAD,
+        sizes[1],
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    )?;
+    // SAFETY: the upload and index buffers have the same size and are live through submission.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        index_seed.Map(0, None, Some(&mut p)).map_err(err)?;
+        std::slice::from_raw_parts_mut(p.cast::<u32>(), sizes[1] as usize / 4).fill(1);
+        index_seed.Unmap(0, None);
+        list.ResourceBarrier(&[transition(
+            &outs[1],
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        list.CopyResource(&outs[1], &index_seed);
+        list.ResourceBarrier(&[transition(
+            &outs[1],
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+    }
     gpu.record_compute(&list, &pso, &outs, groups);
     // SAFETY: plain D3D12 recording of live resources.
     unsafe {
@@ -621,6 +657,21 @@ fn a_mesh_program_run_as_compute_writes_its_vertices_and_triangles() {
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+#[test]
+fn mesh_compute_initializes_more_primitive_slots_than_lanes() {
+    let (cs, layout) = lowered_with_max_primitives(true, false, 4);
+    let host = Host::new(false)
+        .or_else(|_| Host::new(true))
+        .expect("an SM 6.6 hardware or WARP device");
+    let [_, indices] = run_compute(&host, &cs, &layout, 2).unwrap();
+    assert_eq!(indices.len(), 24);
+    for (group, records) in indices.as_chunks::<12>().0.iter().enumerate() {
+        let base = 3 * group as u32;
+        assert_eq!(&records[..3], &[base, base + 1, base + 2]);
+        assert_eq!(&records[3..], &[0; 9], "unused indices, group {group}");
+    }
 }
 
 /// How [`render`] draws the program.
@@ -884,8 +935,12 @@ fn compare_with_the_mesh_shader(prims: bool) {
         !images.is_empty(),
         "neither hardware nor WARP SM 6.6 device available"
     );
+    // The fallback's images passed their own checks above; the comparison
+    // needs a mesh shader to draw the reference, which not every host (or
+    // its WARP) has.
     let Some((ref_label, native)) = reference else {
-        panic!("no device with mesh shaders to compare with");
+        eprintln!("no device with mesh shaders: the comparison skipped");
+        return;
     };
     for (label, image) in &images {
         // The same device rasterizes both the same way; another device may
@@ -894,4 +949,471 @@ fn compare_with_the_mesh_shader(prims: bool) {
         same_image(&native, image, tolerance)
             .unwrap_or_else(|e| panic!("{ref_label} mesh vs {label} fallback: {e}"));
     }
+}
+
+/// A full wave32 group for the benchmark: lane n exports vertex n near the
+/// origin (triangles of under a pixel, so the raster costs little) with
+/// `TEXCOORD0` as in [`program`], and the triangle (n, n + 1, n + 2), all
+/// modulo 32.
+fn bench_program() -> NativeProgram {
+    const TINY: u32 = 0x3A00_0000; // 1/2048
+    let mut w = Vec::new();
+    w.extend(vop3(0x365, 0, MINUS_ONE, ZERO, 0)); // v_mbcnt_lo_u32_b32 v0, -1, 0: the lane
+    w.push(vop1(0x006, 1, vgpr(0))); // v_cvt_f32_u32 v1, v0
+    w.push(vop1(0x001, 2, TWO_F)); // v_mov_b32 v2, 2.0
+    w.push(vop1(0x001, 3, ZERO)); // v_mov_b32 v3, 0
+    w.push(vop1(0x001, 4, ONE_F)); // v_mov_b32 v4, 1.0
+    w.extend([vop2(0x08, 7, LITERAL, 1), TINY]); // v_mul_f32 v7, tiny, v1: x
+    w.push(vop2(0x1b, 8, ONE, 0)); // v_and_b32 v8, 1, v0
+    w.push(vop1(0x006, 8, vgpr(8))); // v_cvt_f32_u32 v8, v8
+    w.extend([vop2(0x08, 8, LITERAL, 8), TINY]); // v_mul_f32 v8, tiny, v8: y
+    w.push(vop2(0x25, 9, ONE, 0)); // v_add_nc_u32 v9, 1, v0
+    w.push(vop2(0x1b, 9, 0x9F, 9)); // v_and_b32 v9, 31, v9
+    w.push(vop2(0x25, 10, 0x82, 0)); // v_add_nc_u32 v10, 2, v0
+    w.push(vop2(0x1b, 10, 0x9F, 10)); // v_and_b32 v10, 31, v10
+    w.push(vop2(0x1a, 9, 0x8A, 9)); // v_lshlrev_b32 v9, 10, v9
+    w.push(vop2(0x1a, 10, 0x94, 10)); // v_lshlrev_b32 v10, 20, v10
+    w.push(vop2(0x1c, 6, vgpr(9), 0)); // v_or_b32 v6, v9, v0
+    w.push(vop2(0x1c, 6, vgpr(10), 6)); // v_or_b32 v6, v10, v6
+    w.extend(exp(20, [Some(6), None, None, None], true)); // exp prim
+    w.extend(exp(32, [Some(1), Some(4), Some(2), Some(3)], false)); // exp param0
+    w.extend(exp(12, [Some(7), Some(8), Some(3), Some(4)], true)); // exp pos0
+    w.push(S_ENDPGM);
+    NativeProgram {
+        stage: HwStage::Ms,
+        wave64: false,
+        vgprs: 12,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![VsOutput {
+                usage: Usage::Generic,
+                row: 1,
+                param: 0,
+                fp16: false,
+                pack2: false,
+            }],
+            clip_cntl: 0,
+            threads: 32,
+            max_vertices: 32,
+            max_primitives: 32,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// [`bench_program`] lowered as compute, with its layout.
+fn bench_lowered() -> (HostShader, MeshLayout) {
+    let native = bench_program();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let l = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: outputs(),
+        prims: Vec::new(),
+        mesh_stride: 32,
+        view_marks: false,
+        mesh_as_compute: true,
+    })
+    .expect("lower");
+    let s = shader(HwStage::Ms, l.dxil);
+    validate(&s);
+    let layout = MeshLayout {
+        threads: 32,
+        max_vertices: 32,
+        max_primitives: 32,
+        vertex_dwords: 4 * outputs().len() as u32,
+        primitive_dwords: 0,
+    };
+    (s, layout)
+}
+
+/// How a benchmark frame records its mesh draws.
+#[derive(Clone, Copy, Debug)]
+enum Frame {
+    /// As `victory-gpu` does today: per draw, the compute pass, a
+    /// transition to read, the draw, and a transition back.
+    PerDraw,
+    /// Every draw's compute pass first, one transition, then every draw.
+    Batched,
+    /// The draws alone, from what an earlier frame wrote: what drawing the
+    /// same triangles with a vertex shader costs.
+    DrawsOnly,
+}
+
+/// GPU time of one frame of `draws` mesh draws of `groups` groups each,
+/// recorded as `frame`, in milliseconds (the median of a few runs).
+fn bench_frame(
+    host: &Host,
+    (cs, vs, ps): (&HostShader, &HostShader, &HostShader),
+    layout: &MeshLayout,
+    (draws, groups): (u32, u32),
+    frame: Frame,
+) -> Result<f64, String> {
+    let gpu = Gpu::new(host)?;
+    let dev = gpu.dev;
+    let cs_pso = host.compute_pipeline_with(&gpu.root, &cs.dxil)?;
+    let gfx_pso = host.pipeline_with(&gpu.root, &vs.dxil, &ps.dxil)?;
+    let [vertex_bytes, index_bytes, _] = layout.bytes(groups);
+    let aligned = |n: u64| n.next_multiple_of(256);
+    let at_indices = aligned(vertex_bytes);
+    let region = at_indices + aligned(index_bytes) + 256;
+    let scratch = gpu.buffer(
+        D3D12_HEAP_TYPE_DEFAULT,
+        region * u64::from(draws),
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    )?;
+    let target = gpu.resource(
+        D3D12_HEAP_TYPE_DEFAULT,
+        &D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(SIZE),
+            Height: SIZE,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        },
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        None,
+    )?;
+    let stamps = gpu.buffer(
+        D3D12_HEAP_TYPE_READBACK,
+        16,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )?;
+    let indices = gpu.buffer(
+        D3D12_HEAP_TYPE_READBACK,
+        index_bytes,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )?;
+    let (uav, read) = (
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER,
+    );
+    let mut times = Vec::new();
+    // SAFETY: D3D12 calls with descriptions that outlive them; every object
+    // lives until `run` has waited for the GPU.
+    unsafe {
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        dev.CreateQueryHeap(
+            &D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                Count: 2,
+                NodeMask: 0,
+            },
+            &mut queries,
+        )
+        .map_err(err)?;
+        let queries = queries.ok_or("no query heap")?;
+        let rtvs: ID3D12DescriptorHeap = dev
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+            .map_err(err)?;
+        let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
+        dev.CreateRenderTargetView(&target, None, rtv);
+        let frequency = gpu.queue.GetTimestampFrequency().map_err(err)? as f64;
+        let base = scratch.GetGPUVirtualAddress();
+        let at = |d: u32| base + u64::from(d) * region;
+        let compute = |list: &ID3D12GraphicsCommandList6, d: u32| {
+            list.SetComputeRootUnorderedAccessView(0, at(d));
+            list.SetComputeRootUnorderedAccessView(1, at(d) + at_indices);
+            list.SetComputeRootUnorderedAccessView(2, at(d) + region - 256);
+            list.Dispatch(groups, 1, 1);
+        };
+        let draw = |list: &ID3D12GraphicsCommandList6, d: u32| {
+            list.SetGraphicsRootShaderResourceView(VERTICES_SRV, at(d));
+            list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: at(d) + at_indices,
+                SizeInBytes: index_bytes as u32,
+                Format: DXGI_FORMAT_R32_UINT,
+            }));
+            list.DrawIndexedInstanced(3 * layout.max_primitives * groups, 1, 0, 0, 0);
+        };
+        let graphics = |list: &ID3D12GraphicsCommandList6| {
+            list.SetPipelineState(&gfx_pso);
+            list.SetGraphicsRootSignature(&gpu.root);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                Width: SIZE as f32,
+                Height: SIZE as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]);
+            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                right: SIZE as i32,
+                bottom: SIZE as i32,
+                ..Default::default()
+            }]);
+            list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+        };
+        let to = |b, a| [transition(&scratch, b, a)];
+        // A first, untimed frame writes every region (the draws-only frames
+        // read them) and checks the last draw's indices.
+        for run in 0..=7 {
+            let (_alloc, list) = gpu.list()?;
+            let first = run == 0;
+            list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+            list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            match frame {
+                _ if first => {
+                    list.SetPipelineState(&cs_pso);
+                    list.SetComputeRootSignature(&gpu.root);
+                    for d in 0..draws {
+                        compute(&list, d);
+                    }
+                }
+                Frame::PerDraw => {
+                    for d in 0..draws {
+                        list.SetPipelineState(&cs_pso);
+                        list.SetComputeRootSignature(&gpu.root);
+                        compute(&list, d);
+                        list.ResourceBarrier(&to(uav, read));
+                        graphics(&list);
+                        draw(&list, d);
+                        list.ResourceBarrier(&to(read, uav));
+                    }
+                }
+                Frame::Batched => {
+                    list.SetPipelineState(&cs_pso);
+                    list.SetComputeRootSignature(&gpu.root);
+                    for d in 0..draws {
+                        compute(&list, d);
+                    }
+                    list.ResourceBarrier(&to(uav, read));
+                    graphics(&list);
+                    for d in 0..draws {
+                        draw(&list, d);
+                    }
+                    list.ResourceBarrier(&to(read, uav));
+                }
+                Frame::DrawsOnly => {
+                    list.ResourceBarrier(&to(uav, read));
+                    graphics(&list);
+                    for d in 0..draws {
+                        draw(&list, d);
+                    }
+                    list.ResourceBarrier(&to(read, uav));
+                }
+            }
+            list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &stamps, 0);
+            let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            if first {
+                list.ResourceBarrier(&to(uav, copy));
+                let last = u64::from(draws - 1) * region + at_indices;
+                list.CopyBufferRegion(&indices, 0, &scratch, last, index_bytes);
+                list.ResourceBarrier(&to(copy, uav));
+            }
+            gpu.run(&list)?;
+            if first {
+                let got = Gpu::read(&indices, index_bytes as usize / 4)?;
+                let tail = &got[got.len() - 3 * 32..];
+                let group = 32 * (groups - 1);
+                for lane in [0, 1, 31u32] {
+                    let k = 3 * lane as usize;
+                    let want = [lane, (lane + 1) % 32, (lane + 2) % 32].map(|v| group + v);
+                    assert_eq!(tail[k..k + 3], want, "lane {lane}'s triangle");
+                }
+                continue;
+            }
+            let t = Gpu::read(&stamps, 4)?;
+            let stamp = |k: usize| u64::from(t[2 * k]) | u64::from(t[2 * k + 1]) << 32;
+            times.push((stamp(1) - stamp(0)) as f64 / frequency * 1e3);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    Ok(times[times.len() / 2])
+}
+
+/// What drawing mesh programs through the compute fallback costs on the
+/// GPU, against drawing the same triangles with a vertex shader alone. Run
+/// by hand on a GPU worth measuring:
+/// `cargo test -p victory-shader --lib fallback_frame_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "a benchmark; prints GPU times"]
+fn fallback_frame_cost() {
+    let (cs, layout) = bench_lowered();
+    let vs = fallback_vs(&layout);
+    let ps = pixel_shader(false);
+    let host = Host::new(false).expect("no SM 6.6 hardware device");
+    // (draws, wave32 groups per draw): a group of the title's is 128
+    // threads, four of these.
+    for shape in [(1000, 32), (2000, 16), (7000, 4), (7000, 16)] {
+        let triangles = u64::from(shape.0 * shape.1 * 32);
+        let mut line = format!(
+            "{:>5} draws x {:>2} groups ({triangles:>8} triangles):",
+            shape.0, shape.1
+        );
+        for frame in [Frame::PerDraw, Frame::Batched, Frame::DrawsOnly] {
+            let ms = bench_frame(&host, (&cs, &vs, &ps), &layout, shape, frame)
+                .unwrap_or_else(|e| panic!("{frame:?}: {e}"));
+            line += &format!("  {frame:?} {ms:7.2} ms");
+        }
+        println!("{line}");
+    }
+}
+
+/// [`program`] reading user-data dword 0 (`s8` in a mesh program) into its
+/// vertices' z and `TEXCOORD0.w`, with that dword a root constant.
+fn program_with_user_data() -> NativeProgram {
+    let mut native = program(false);
+    let (zero, user) = (vop1(0x001, 3, ZERO), vop1(0x001, 3, 8)); // v_mov_b32 v3, 0 / s8
+    let words: Vec<u32> = native
+        .code
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .map(|w| if w == zero { user } else { w })
+        .collect();
+    assert!(words.contains(&user), "the program sets v3 to 0");
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    native.layout = vec![crate::native::RootParam {
+        root: crate::native::RootType::Constants,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data: 0,
+        slot: 0,
+    }];
+    native
+}
+
+/// `native` lowered as a mesh shader or, with `as_compute`, as compute, with
+/// the user data it reads.
+fn lowered_native(native: &NativeProgram, as_compute: bool) -> HostShader {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let l = lower::lower(&lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: outputs(),
+        prims: Vec::new(),
+        mesh_stride: 3,
+        view_marks: false,
+        mesh_as_compute: as_compute,
+    })
+    .expect("lower");
+    let s = HostShader {
+        user_data: l.user_data,
+        ..shader(HwStage::Ms, l.dxil)
+    };
+    validate(&s);
+    s
+}
+
+/// A root signature laid out as `victory-gpu` lays out a fallback's: the
+/// mesh stage's user data (`b0` in `mesh_space`) visible to all, the pixel
+/// shader's own `b0` (space 0) to the pixel stage, and the compute form's
+/// outputs `u0`-`u2` in [`MESH_OUT_SPACE`].
+fn fallback_root(host: &Host, mesh_space: u32) -> Result<ID3D12RootSignature, String> {
+    let constants = |space, visibility| D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: space,
+                Num32BitValues: 4,
+            },
+        },
+        ShaderVisibility: visibility,
+    };
+    let mut params = vec![
+        constants(mesh_space, D3D12_SHADER_VISIBILITY_ALL),
+        constants(super::USER_DATA_SPACE, D3D12_SHADER_VISIBILITY_PIXEL),
+    ];
+    params.extend((0..3).map(|r| D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: r,
+                RegisterSpace: MESH_OUT_SPACE,
+                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }));
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: plain D3D12 calls with descriptions that outlive them.
+    unsafe {
+        let mut blob = None;
+        let mut errors = None;
+        if D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut errors)).is_err() {
+            return Err("serialization refused".into());
+        }
+        let blob: ID3DBlob = blob.ok_or("no root signature blob")?;
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        host.device.CreateRootSignature(0, bytes).map_err(err)
+    }
+}
+
+/// The fallback's root signature gives the mesh stage to every stage
+/// (compute sees only ALL), so in the usual spaces its `b0` would overlap
+/// the pixel shader's, which D3D12 refuses (seen on an RX 470 with the
+/// title, #961). Run as compute, the mesh program binds in spaces of its
+/// own instead, and its pipeline matches them.
+#[test]
+fn the_compute_form_binds_clear_of_the_pixel_shader() {
+    let native = program_with_user_data();
+    let cs = lowered_native(&native, true);
+    assert_eq!(cs.user_data_dwords(), 4, "the compute form reads user data");
+    assert_eq!(cs.space_shift(), super::MESH_COMPUTE_SPACES);
+    assert_eq!(lowered_native(&native, false).space_shift(), 0);
+    assert_eq!(pixel_shader(false).space_shift(), 0);
+    let host = Host::new(false)
+        .or_else(|_| Host::new(true))
+        .expect("an SM 6.6 hardware or WARP device");
+    // In the usual spaces: refused.
+    assert!(
+        fallback_root(&host, super::USER_DATA_SPACE).is_err(),
+        "D3D12 accepted overlapping b0 ranges"
+    );
+    // In the compute form's: accepted, and its pipeline builds against it.
+    let shift = super::USER_DATA_SPACE + cs.space_shift();
+    let root = fallback_root(&host, shift).expect("root signature");
+    host.compute_pipeline_with(&root, &cs.dxil)
+        .expect("compute pipeline against the moved spaces");
 }

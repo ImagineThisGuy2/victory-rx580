@@ -63,6 +63,12 @@ pub(crate) struct Shader {
     container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A mesh program run as compute (hosts without mesh shaders).
+    #[cfg(windows)]
+    mesh_fallback: OnceLock<Option<victory_shader::emit::MeshFallback>>,
+    /// Whether its mesh program outputs more than D3D12 allows a mesh shader.
+    #[cfg(windows)]
+    mesh_over_limit: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -93,6 +99,10 @@ impl Shader {
             container: bytes.to_vec(),
             #[cfg(windows)]
             translated: OnceLock::new(),
+            #[cfg(windows)]
+            mesh_fallback: OnceLock::new(),
+            #[cfg(windows)]
+            mesh_over_limit: OnceLock::new(),
         }
     }
 }
@@ -141,6 +151,52 @@ impl Shader {
                 done.ok()
             })
             .as_ref()
+    }
+
+    /// The mesh program run as compute and drawn by a vertex shader, made on
+    /// first use (or read from the shader cache); one that does not
+    /// translate is logged once.
+    pub(crate) fn mesh_fallback(&self) -> Option<&victory_shader::emit::MeshFallback> {
+        self.mesh_fallback
+            .get_or_init(|| {
+                let done = crate::shader_cache::mesh_fallback(&self.container);
+                match &done {
+                    Ok(f) => tracing::info!(
+                        hash = %self.hash,
+                        layout = ?f.layout,
+                        expanded = f.expanded,
+                        "mesh shader translated as compute"
+                    ),
+                    Err(e) => tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "mesh shader does not translate as compute"
+                    ),
+                }
+                done.ok()
+            })
+            .as_ref()
+    }
+
+    /// Whether its mesh program outputs more per group than D3D12's
+    /// [`MESH_OUTPUT_LIMIT`](victory_shader::emit::MESH_OUTPUT_LIMIT) allows
+    /// a mesh shader (the device refuses such a pipeline), so that it must
+    /// run as compute even on a host with mesh shaders; logged once.
+    pub(crate) fn mesh_over_limit(&self) -> bool {
+        *self.mesh_over_limit.get_or_init(|| {
+            match victory_shader::emit::mesh_output_bytes(&self.container) {
+                Ok(Some(bytes)) if bytes > victory_shader::emit::MESH_OUTPUT_LIMIT => {
+                    tracing::info!(
+                        hash = %self.hash,
+                        bytes,
+                        limit = victory_shader::emit::MESH_OUTPUT_LIMIT,
+                        "mesh shader outputs more than D3D12 allows; it runs as compute"
+                    );
+                    true
+                }
+                _ => false,
+            }
+        })
     }
 }
 

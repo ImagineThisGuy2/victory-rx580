@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, MeshFallback, MeshLayout, StaticSampler, UserData};
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -84,7 +84,10 @@ fn key(translator: &str, encoding: &[u8], limit: u32) -> [u8; 32] {
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`).
-    let options = victory_shader::emit::Options { view_marks: true };
+    let options = victory_shader::emit::Options {
+        view_marks: true,
+        ..Default::default()
+    };
     let translate = |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, build(), container, translate),
@@ -92,16 +95,55 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     }
 }
 
+/// A container's mesh program run as compute, with the vertex shader that
+/// draws what it wrote (hosts without mesh shaders, issue #3), from the
+/// cache when there is one; entries of their own, apart from
+/// [`host_shader`]'s.
+pub(crate) fn mesh_fallback(container: &[u8]) -> Result<MeshFallback, String> {
+    // As `host_shader`: writes through views mark their pages.
+    let options = victory_shader::emit::Options {
+        view_marks: true,
+        ..Default::default()
+    };
+    let translate = |c: &[u8]| {
+        victory_shader::emit::translate_mesh_as_compute_with(c, options).map_err(|e| e.to_string())
+    };
+    match CACHE.get() {
+        Some(cache) => cached_as(cache, build(), container, &MESH_FALLBACK, translate).0,
+        None => translate(container),
+    }
+}
+
+/// How one kind of entry is named and written (a refusal included).
+struct Kind<T> {
+    id: &'static str,
+    encode: fn(&Result<T, String>) -> Vec<u8>,
+    decode: fn(&[u8]) -> Option<Result<T, String>>,
+}
+
+const SHADER: Kind<HostShader> = Kind {
+    id: "shader.dxil",
+    encode,
+    decode,
+};
+
+const MESH_FALLBACK: Kind<MeshFallback> = Kind {
+    id: "shader.mesh-fallback",
+    encode: encode_fallback,
+    decode: decode_fallback,
+};
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation (or refusal) out. `ran` tells a miss from a hit.
-struct Translate<F> {
+struct Translate<'k, F, T> {
     translate: F,
+    kind: &'k Kind<T>,
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Result<T, String> + Send + Sync, T> Converter for Translate<'_, F, T> {
     fn id(&self) -> &'static str {
-        "shader.dxil"
+        self.kind.id
     }
     fn version(&self) -> u32 {
         // The build fingerprint in the input does the versioning.
@@ -109,7 +151,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        Ok(encode(&(self.translate)(&input[32..])))
+        Ok((self.kind.encode)(&(self.translate)(&input[32..])))
     }
 }
 
@@ -119,9 +161,20 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> (Result<HostShader, String>, bool) {
+    cached_as(cache, build, container, &SHADER, translate)
+}
+
+fn cached_as<T>(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    kind: &Kind<T>,
+    translate: impl Fn(&[u8]) -> Result<T, String> + Send + Sync,
+) -> (Result<T, String>, bool) {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
+        kind,
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
@@ -132,7 +185,7 @@ fn cached(
                 break;
             }
         };
-        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| (kind.decode)(&b)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
             let (counter, what) = if hit {
                 (&HITS, "from the cache")
@@ -342,6 +395,78 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
     }))
 }
 
+const FALLBACK_MAGIC: &[u8; 4] = b"VMF1";
+/// A mesh program that does not run as compute: the reason follows.
+const FALLBACK_REFUSED: &[u8; 4] = b"VMFE";
+
+/// The compute and vertex shaders as [`encode`]s, length-prefixed, then
+/// `expanded` and the layout's words; a refusal is its reason's text.
+fn encode_fallback(fallback: &Result<MeshFallback, String>) -> Vec<u8> {
+    let f = match fallback {
+        Ok(f) => f,
+        Err(reason) => return [FALLBACK_REFUSED.as_slice(), reason.as_bytes()].concat(),
+    };
+    let mut out = FALLBACK_MAGIC.to_vec();
+    for s in [&f.compute, &f.vertex] {
+        let bytes = encode(&Ok(s.clone()));
+        out.extend((bytes.len() as u32).to_le_bytes());
+        out.extend(bytes);
+    }
+    let l = &f.layout;
+    for v in [
+        u32::from(f.expanded),
+        l.threads,
+        l.max_vertices,
+        l.max_primitives,
+        l.vertex_dwords,
+        l.primitive_dwords,
+    ] {
+        out.extend(v.to_le_bytes());
+    }
+    out
+}
+
+fn decode_fallback(bytes: &[u8]) -> Option<Result<MeshFallback, String>> {
+    if let Some(reason) = bytes.strip_prefix(FALLBACK_REFUSED) {
+        return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
+    }
+    let mut rest = bytes.strip_prefix(FALLBACK_MAGIC)?;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let (head, tail) = rest.split_at_checked(n)?;
+        rest = tail;
+        Some(head)
+    };
+    let word = |b: &[u8]| -> Option<u32> { Some(u32::from_le_bytes(b.try_into().ok()?)) };
+    let n = word(take(4)?)? as usize;
+    let compute = decode(take(n)?)?.ok()?;
+    let n = word(take(4)?)? as usize;
+    let vertex = decode(take(n)?)?.ok()?;
+    let mut words = [0u32; 6];
+    for w in &mut words {
+        *w = word(take(4)?)?;
+    }
+    let [
+        expanded,
+        threads,
+        max_vertices,
+        max_primitives,
+        vertex_dwords,
+        primitive_dwords,
+    ] = words;
+    (rest.is_empty() && expanded <= 1).then_some(Ok(MeshFallback {
+        compute,
+        vertex,
+        expanded: expanded == 1,
+        layout: MeshLayout {
+            threads,
+            max_vertices,
+            max_primitives,
+            vertex_dwords,
+            primitive_dwords,
+        },
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +498,36 @@ mod tests {
             heap_writes: true,
             view_marks: true,
         }
+    }
+
+    #[test]
+    fn mesh_fallback_entries_round_trip_apart_from_translations() {
+        let f = MeshFallback {
+            compute: HostShader {
+                stage: HwStage::Ms,
+                ..shader()
+            },
+            vertex: HostShader {
+                stage: HwStage::Vs,
+                ..shader()
+            },
+            expanded: true,
+            layout: MeshLayout {
+                threads: 128,
+                max_vertices: 64,
+                max_primitives: 126,
+                vertex_dwords: 12,
+                primitive_dwords: 4,
+            },
+        };
+        let bytes = encode_fallback(&Ok(f.clone()));
+        assert_eq!(decode_fallback(&bytes), Some(Ok(f)));
+        assert_eq!(decode_fallback(&bytes[..bytes.len() - 1]), None);
+        let refused = encode_fallback(&Err("no".into()));
+        assert_eq!(decode_fallback(&refused), Some(Err("no".into())));
+        // Neither kind reads the other's entries.
+        assert_eq!(decode(&bytes), None);
+        assert_eq!(decode_fallback(&encode(&Ok(shader()))), None);
     }
 
     #[test]
