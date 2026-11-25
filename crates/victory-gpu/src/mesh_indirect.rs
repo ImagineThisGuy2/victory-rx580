@@ -30,6 +30,24 @@ use windows::core::s;
 /// per-primitive records of all its records' groups, with their regions'
 /// alignment): a power of two, so the list's buffer is no bigger.
 pub(crate) const BYTES: u64 = 32 << 20;
+
+/// (rx580) The output an indirect mesh dispatch may write:
+/// `VICTORY_MESH_INDIRECT_MB` (1 to 32, default 32 = [`BYTES`]). Every
+/// indirect fallback draw reserves this much in its list's scratch, and every
+/// list keeps its scratch, so on an 8 GB card a smaller cap trades the
+/// records past it (they run empty) for memory.
+pub(crate) fn bytes() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let default_mb = BYTES >> 20;
+        let mb = std::env::var("VICTORY_MESH_INDIRECT_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(default_mb, |m| m.clamp(1, default_mb));
+        tracing::info!(mb, "indirect mesh output cap");
+        mb << 20
+    })
+}
 /// Bytes per compute command: three root UAV addresses, a dispatch, and
 /// padding to keep addresses 8-byte aligned.
 pub(crate) const COMPUTE_STRIDE: u32 = 40;
@@ -245,7 +263,7 @@ pub(crate) struct Regions {
 pub(crate) fn regions(layout: &victory_shader::emit::MeshLayout) -> Regions {
     let per_group: u64 = layout.bytes(1).iter().sum();
     // Alignment adds at most 2 * 255 bytes, the end 16.
-    let room = BYTES - 1024;
+    let room = bytes() - 1024;
     let capacity = (room / per_group.max(1)).clamp(1, u64::from(u32::MAX)) as u32;
     let [v, i, p] = layout.bytes(capacity);
     let aligned = |n: u64| n.next_multiple_of(256);

@@ -3,6 +3,7 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod agility;
 mod census;
 mod inspect;
 mod mesh_census;
@@ -221,6 +222,16 @@ fn show_config() -> Result<()> {
             .map_or("(none)".into(), |p| p.display().to_string())
     );
     println!("game_dir    : {}", status(&cfg.game_dir));
+    match agility::runtime_dir().map(|d| d.join("D3D12Core.dll")) {
+        Some(dll) if dll.exists() => println!(
+            "d3d12 sdk   : {} (version {})",
+            dll.display(),
+            agility::D3D12SDKVersion
+        ),
+        _ => println!(
+            "d3d12 sdk   : not beside the executable (needed on Windows 10: the Agility SDK runtime in the D3D12 folder)"
+        ),
+    }
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
     println!("fidelityfx  : {}", status(&cfg.fidelityfx_dir));

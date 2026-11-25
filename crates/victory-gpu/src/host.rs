@@ -940,6 +940,37 @@ struct ScratchChunk {
     capacity: u64,
 }
 
+/// Things of some sizes that nothing holds now, kept for whoever next asks
+/// for one of the same size.
+struct Spare<T> {
+    kept: Vec<(T, u64)>,
+    bytes: u64,
+}
+
+impl<T> Spare<T> {
+    const fn new() -> Self {
+        Spare { kept: Vec::new(), bytes: 0 }
+    }
+
+    /// A kept thing of `size` bytes, the one given last.
+    fn take(&mut self, size: u64) -> Option<T> {
+        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        self.bytes -= size;
+        Some(self.kept.remove(at).0)
+    }
+
+    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
+    /// `most`: then it comes back.
+    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+        if self.bytes + size > most {
+            return Some(thing);
+        }
+        self.bytes += size;
+        self.kept.push((thing, size));
+        None
+    }
+}
+
 /// Default-heap memory a list's mesh fallback draws write and read: per
 /// [`ScratchPool`], chunks handed out in order, each draw getting a region
 /// of its own (see [`HostList::mesh_scratch`]).
@@ -981,6 +1012,59 @@ const MESH_CHUNK: u64 = 64 << 20;
 /// of memory (#961).
 const MESH_POOL_BUDGET: u64 = 64 << 20;
 
+/// (rx580) The budget in use: `VICTORY_MESH_POOL_MB` (1 to 64, default 64 =
+/// [`MESH_POOL_BUDGET`]); each list has two pools and keeps them.
+fn mesh_pool_budget() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MESH_POOL_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(64, |m| m.clamp(1, 64));
+        tracing::info!(mb, "mesh fallback pool budget per list and pool");
+        mb << 20
+    })
+}
+
+/// (rx580) Mesh fallback scratch made so far, over every list (bytes).
+static MESH_SCRATCH_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// (rx580) Pools that made at least one chunk (≈ lists with fallback draws).
+static MESH_SCRATCH_POOLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (rx580) Whether lists share their mesh fallback chunks: a list gives its
+/// chunks back when it is reset (every submission of it has run) or dropped,
+/// and the next list that needs a chunk of that size takes one of them.
+/// Before, every list kept its chunks (card memory) for as long as it lived:
+/// 672 lists held 4.1 GB of an 8 GB card's 7.4 GB budget after seven
+/// minutes of the world, the rest moved into the PC's memory, and the
+/// driver failed (0x887A0020) once 12.3 GB of that was in use (five runs).
+/// `VICTORY_MESH_SHARE=0`: kept by their list, as before.
+fn mesh_share() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(test) && *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_SHARE").is_none_or(|v| v != "0"))
+}
+
+/// (rx580) The bytes of mesh fallback chunks no list holds that are kept for
+/// later lists, at most (`VICTORY_MESH_SPARE_MB`, default 512); past it a
+/// given chunk is freed.
+fn mesh_spare_most() -> u64 {
+    static B: OnceLock<u64> = OnceLock::new();
+    *B.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MESH_SPARE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512);
+        tracing::info!(mb, share = mesh_share(), "mesh fallback chunks shared between lists, spare kept at most");
+        mb << 20
+    })
+}
+
+/// (rx580) A mesh fallback chunk no list holds.
+struct SpareMeshChunk(ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded; a spare chunk is not in use.
+unsafe impl Send for SpareMeshChunk {}
+
+/// (rx580) Mesh fallback chunks no list holds (in COMMON: buffers decay to it
+/// once the submission that used them has run).
+static MESH_SPARE: Mutex<Spare<SpareMeshChunk>> = Mutex::new(Spare::new());
+
 /// A region of a list's mesh fallback memory.
 pub(crate) struct ScratchRegion {
     pub(crate) buffer: ID3D12Resource,
@@ -1011,20 +1095,50 @@ impl Pool {
             at += 1;
         }
         if at == self.chunks.len() {
+            let budget = if cfg!(test) { MESH_POOL_BUDGET } else { mesh_pool_budget() };
             let doubled = MESH_CHUNK_FIRST << self.chunks.len().min(16);
-            let size = doubled.min(MESH_CHUNK).max(len.next_power_of_two());
+            let size = doubled.min(MESH_CHUNK).min(budget.max(MESH_CHUNK_FIRST)).max(len.next_power_of_two());
             let held: u64 = self.chunks.iter().map(|c| c.1).sum();
             let fits = self.chunks.iter().position(|c| len <= c.1);
             match fits {
                 // Over the budget: start again in the first chunk that holds
                 // it (its earlier regions are done with, see the budget).
-                Some(first) if held + size > MESH_POOL_BUDGET => {
+                Some(first) if held + size > budget => {
                     for (_, _, used, _) in &mut self.chunks {
                         *used = 0;
                     }
                     at = first;
                 }
-                _ => self.chunks.push((make(size)?, size, 0, false)),
+                _ => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    // (rx580) a chunk another list gave back, else a new one
+                    let spare = if mesh_share() {
+                        MESH_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size).map(|c| c.0)
+                    } else {
+                        None
+                    };
+                    let chunk = match spare {
+                        Some(chunk) => chunk,
+                        None => {
+                            let chunk = make(size)?;
+                            if self.chunks.is_empty() {
+                                MESH_SCRATCH_POOLS.fetch_add(1, Relaxed);
+                            }
+                            let before = MESH_SCRATCH_TOTAL.fetch_add(size, Relaxed);
+                            // (rx580) a line per 256 MiB of scratch over all lists
+                            if (before >> 28) != ((before + size) >> 28) {
+                                tracing::info!(
+                                    total_mb = (before + size) >> 20,
+                                    pools = MESH_SCRATCH_POOLS.load(Relaxed),
+                                    spare_mb = MESH_SPARE.lock().unwrap_or_else(|e| e.into_inner()).bytes >> 20,
+                                    "mesh fallback scratch over all lists"
+                                );
+                            }
+                            chunk
+                        }
+                    };
+                    self.chunks.push((chunk, size, 0, false));
+                }
             }
         }
         self.current = at;
@@ -1044,6 +1158,40 @@ impl Pool {
             (*used, *touched) = (0, false);
         }
         self.current = 0;
+    }
+
+    /// (rx580) After a reset with [`mesh_share`]: every chunk goes to
+    /// [`MESH_SPARE`] for the next list, or is freed past
+    /// [`mesh_spare_most`]. Only when nothing reads them any more (every
+    /// submission of the list has run, or the list is dropped).
+    fn give_back(&mut self) {
+        self.current = 0;
+        if self.chunks.is_empty() {
+            return;
+        }
+        let most = mesh_spare_most();
+        let mut freed = 0u64;
+        let mut dropped = Vec::new();
+        {
+            let mut spare = MESH_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            for (chunk, size, _, _) in self.chunks.drain(..) {
+                if let Some(back) = spare.give(SpareMeshChunk(chunk), size, most) {
+                    freed += size;
+                    dropped.push(back);
+                }
+            }
+        }
+        // Released outside the lock.
+        drop(dropped);
+        MESH_SCRATCH_TOTAL.fetch_sub(freed, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for MeshScratch {
+    fn drop(&mut self) {
+        if mesh_share() {
+            self.pools.iter_mut().for_each(Pool::give_back);
+        }
     }
 }
 
@@ -1893,7 +2041,8 @@ impl HostList {
             .unwrap_or_else(|e| e.into_inner())
             .pools
             .iter_mut()
-            .for_each(Pool::reset);
+            // (rx580) shared with later lists, see `mesh_share`
+            .for_each(|pool| if mesh_share() { pool.give_back() } else { pool.reset() });
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
