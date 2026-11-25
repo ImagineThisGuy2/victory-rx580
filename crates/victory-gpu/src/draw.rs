@@ -1966,10 +1966,14 @@ impl State {
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
             && let Some(f) = &p.fallback
         {
-            crate::indirect::done(list, &args.buffer);
+            // The pass reads the clamped records (the list's argument
+            // buffer, back in COMMON: buffers promote on use), not the
+            // title's unbounded ones.
+            crate::indirect::done(list, &clamped);
             let count = counter.as_ref().map(|(s, at)| s.gpu(*at));
-            let ran =
-                self.indirect_mesh_fallback(list, p, f, (args.gpu(arguments), stride, max), count);
+            // SAFETY: a live buffer.
+            let records = unsafe { clamped.GetGPUVirtualAddress() };
+            let ran = self.indirect_mesh_fallback(list, p, f, (records, stride, max), count);
             if ran {
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
