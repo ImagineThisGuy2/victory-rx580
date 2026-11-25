@@ -797,8 +797,13 @@ pub(crate) mod tests {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Replaced on reset when large or after [`allocator_renew_every`] resets,
+    /// because D3D12 `ID3D12CommandAllocator::Reset` never shrinks its high-water
+    /// memory (avatarmanz found ~9 GB in command allocators).
+    allocator: Mutex<ID3D12CommandAllocator>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Resets since `allocator` was created.
+    resets: std::sync::atomic::AtomicU64,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -828,7 +833,9 @@ pub(crate) struct HostList {
     /// memory ([`HostList::writer_uses_memory`]).
     memory_writer: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one.
-    prelude: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    prelude: (Mutex<ID3D12CommandAllocator>, ID3D12GraphicsCommandList),
+    /// Prelude recordings since `prelude.0` was created.
+    prelude_resets: std::sync::atomic::AtomicU64,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// Which list this is, for the name that tells it apart in device-removed
@@ -903,6 +910,44 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
 
 /// The id of the next host list (see [`HostList::is_node`]).
 static NEXT_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Live [`HostList`] objects, total created, and command allocators renewed
+/// (main and prelude) for the video-memory line.
+static LISTS_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LISTS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ALLOCATORS_RENEWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRELUDE_ALLOCATORS_RENEWED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Renew a command allocator on reset when a list's scratch reaches this
+/// many MiB (`VICTORY_ALLOCATOR_RENEW_MB`, default 64; 0 disables all
+/// allocator renewal, including periodic).
+fn allocator_renew_mb() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_ALLOCATOR_RENEW_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(64)
+    })
+}
+
+/// Also renew an allocator after this many resets even on smaller lists
+/// (`VICTORY_ALLOCATOR_RENEW_EVERY`, default 16; 0 = size/complexity only).
+fn allocator_renew_every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_ALLOCATOR_RENEW_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(16)
+    })
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        LISTS_ALIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// The name a host list gets with device-removed data on.
 fn list_name(id: u64) -> String {
@@ -1404,9 +1449,12 @@ impl Host {
             prelude.Close()?;
             let id = NEXT_LIST.fetch_add(1, Ordering::Relaxed);
             name(&list, || list_name(id));
+            LISTS_ALIVE.fetch_add(1, Ordering::Relaxed);
+            LISTS_MADE.fetch_add(1, Ordering::Relaxed);
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new(allocator),
                 list,
+                resets: std::sync::atomic::AtomicU64::new(0),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 mesh_scratch: Mutex::default(),
@@ -1415,7 +1463,8 @@ impl Host {
                 rebind: false.into(),
                 ours: false.into(),
                 memory_writer: false.into(),
-                prelude: (prelude_allocator, prelude),
+                prelude: (Mutex::new(prelude_allocator), prelude),
+                prelude_resets: std::sync::atomic::AtomicU64::new(0),
                 pipelines: Mutex::default(),
                 id,
                 budget: OnceLock::new(),
@@ -2061,18 +2110,51 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.reset_inner(false);
+    }
+
+    /// As [`HostList::reset`], also forcing allocator renewal (when renewal
+    /// is enabled) so idle spare lists hold fresh minimal allocators.
+    pub(crate) fn reset_renew(&self) {
+        self.reset_inner(true);
+    }
+
+    fn reset_inner(&self, force_renew: bool) {
         *self.deferred() = Deferred::default();
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let states_len = {
+            let mut s = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            let n = s.len();
+            s.clear();
+            n
+        };
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let pipelines_len = {
+            let mut p = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            let n = p.len();
+            p.clear();
+            n
+        };
         #[cfg(feature = "diagnostics")]
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let notes_len = {
+            let mut n = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+            let len = n.len();
+            n.clear();
+            len
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let notes_len = 0usize;
         #[cfg(feature = "diagnostics")]
         self.targets.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        {
+        let renew_mb = allocator_renew_mb();
+        let scratch_bytes = {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            let bytes: u64 = scratch.chunks.iter().map(|c| c.capacity).sum();
             (scratch.current, scratch.used) = (0, 0);
-        }
+            if renew_mb > 0 && bytes >= (renew_mb << 20) && scratch.chunks.len() > 1 {
+                scratch.chunks.truncate(1);
+            }
+            bytes
+        };
         self.mesh_scratch
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2080,11 +2162,36 @@ impl HostList {
             .iter_mut()
             // (rx580) shared with later lists, see `mesh_share`
             .for_each(|pool| if mesh_share() { pool.give_back() } else { pool.reset() });
-        // SAFETY: the list is not executing.
+        let every = allocator_renew_every();
+        let count = self.resets.fetch_add(1, Ordering::Relaxed) + 1;
+        let big = scratch_bytes >= (renew_mb << 20)
+            || states_len >= 256
+            || pipelines_len >= 64
+            || notes_len >= 2000;
+        let renew = renew_mb > 0 && (force_renew || big || (every > 0 && count >= every));
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the list is not executing. On renewal we switch the list to
+        // the fresh allocator BEFORE dropping the old one so its driver pages
+        // are released immediately.
         let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+            let fresh = if renew {
+                host().and_then(|h| h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok())
+            } else {
+                None
+            };
+            if let Some(fresh) = fresh {
+                match self.list.Reset(&fresh, None) {
+                    Ok(()) => {
+                        *allocator = fresh;
+                        self.resets.store(0, Ordering::Relaxed);
+                        ALLOCATORS_RENEWED.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                allocator.Reset().and_then(|()| self.list.Reset(&*allocator, None))
+            }
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -2235,12 +2342,30 @@ impl HostList {
             left();
             return None;
         }
-        let (allocator, list) = &self.prelude;
+        let (allocator_lock, list) = &self.prelude;
+        let mut allocator = allocator_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let renew_mb = allocator_renew_mb();
+        let every = allocator_renew_every();
+        let count = self.prelude_resets.fetch_add(1, Ordering::Relaxed) + 1;
+        let renew = renew_mb > 0 && (states.len() >= 256 || (every > 0 && count >= every));
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
+            let fresh = if renew {
+                host().and_then(|h| h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok())
+            } else {
+                None
+            };
+            let reset = if let Some(fresh) = fresh {
+                list.Reset(&fresh, None).map(|()| {
+                    *allocator = fresh;
+                    self.prelude_resets.store(0, Ordering::Relaxed);
+                    PRELUDE_ALLOCATORS_RENEWED.fetch_add(1, Ordering::Relaxed);
+                })
+            } else {
+                allocator.Reset().and_then(|()| list.Reset(&*allocator, None))
+            };
+            reset.and_then(|()| {
                 for (depth, to_depth) in &copies {
                     let Some(Some(twin)) = depth.twin.get() else { continue };
                     // From each texture's real state to the copy's and back.
@@ -3453,7 +3578,7 @@ impl Meter {
                     tracing::info!(
                         "video memory: {local:.0} MB of a {budget:.0} MB budget on the card, \
                          {system:.0} MB of {system_budget:.0} MB in system memory; process commit {:.0} MB, \
-                         working set {:.0} MB; Rust heap {:.0} MB; placed textures made {:.0} MB; list upload memory {} blocks {:.0} MB;                          title memory copies {:.0} MB in {} (loose windows {:.0} MB in {});                          made so far: upload {:.0} MB, readback {:.0} MB, shared {:.0} MB; title view heaps made {} released {}, host heaps made {}, page tables alive {} let go {}",
+                         working set {:.0} MB; Rust heap {:.0} MB; placed textures made {:.0} MB; list upload memory {} blocks {:.0} MB;                          title memory copies {:.0} MB in {} (loose windows {:.0} MB in {});                          made so far: upload {:.0} MB, readback {:.0} MB, shared {:.0} MB; title view heaps made {} released {}, host heaps made {}, page tables alive {} let go {}; host lists alive {} (made {}, spare {}, early resets {}, allocators renewed {}+{})",
                         commit as f64 / 1e6,
                         working_set as f64 / 1e6,
                         crate::copystat::HEAP_BYTES.load(Ordering::Relaxed) as f64 / 1e6,
@@ -3472,7 +3597,14 @@ impl Meter {
                         crate::descriptor::host::HOST_HEAPS_MADE.load(Ordering::Relaxed),
                         crate::memory::tables_alive(),
                         crate::memory::TABLES_GONE.load(Ordering::Relaxed),
+                        LISTS_ALIVE.load(Ordering::Relaxed),
+                        LISTS_MADE.load(Ordering::Relaxed),
+                        crate::list::spare_len(),
+                        crate::list::early_resets_total(),
+                        ALLOCATORS_RENEWED.load(Ordering::Relaxed),
+                        PRELUDE_ALLOCATORS_RENEWED.load(Ordering::Relaxed),
                     );
+                    crate::copystat::maybe_log_memory_map();
                 }
                 let [gpu, title] = crate::resource::texture_census().map(|r| r.map(|b| b as f64 / 1e6));
                 tracing::info!(

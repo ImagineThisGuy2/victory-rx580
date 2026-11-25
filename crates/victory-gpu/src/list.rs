@@ -179,11 +179,23 @@ static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0)
 /// lists: D3D12 lets a list be reset as soon as it is submitted (Grand
 /// Theft Auto VI does, 0-21 times a world frame).
 static EARLY_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_RESETS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Cuts and early resets since the last call (the frame line).
 pub(crate) fn take_cuts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (CUTS.swap(0, Relaxed), EARLY_RESETS.swap(0, Relaxed))
+}
+
+/// Cumulative early resets since start (for the video-memory line).
+pub(crate) fn early_resets_total() -> u64 {
+    EARLY_RESETS_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Number of recycled host lists currently held in [`SPARE`].
+#[cfg(windows)]
+pub(crate) fn spare_len() -> usize {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// `Wait32BitValueX(address, comparison, reference, mask, flags)` and
@@ -253,6 +265,7 @@ fn restart(this: This) -> Option<std::sync::Arc<crate::host::HostList>> {
     for (k, h) in hosts.iter_mut().enumerate() {
         if std::sync::Arc::strong_count(h) > 1 {
             EARLY_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            EARLY_RESETS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::debug!(segment = k, "a list reset while a queue still holds part of it: that part keeps its own host list");
             let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
             match spare.map(Ok).or_else(|| crate::host::host().map(|host| host.new_list())) {
@@ -272,15 +285,33 @@ fn restart(this: This) -> Option<std::sync::Arc<crate::host::HostList>> {
 #[cfg(windows)]
 static SPARE: std::sync::Mutex<Vec<crate::host::HostList>> = std::sync::Mutex::new(Vec::new());
 
+/// Maximum idle host lists kept in [`SPARE`] (`VICTORY_SPARE_LISTS`, default
+/// 16; was 64). Lowering it prevents dozens of idle command allocators from
+/// sitting in non-local memory.
+#[cfg(windows)]
+fn spare_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_SPARE_LISTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+            .min(64)
+    })
+}
+
 /// A host list a queue has run: one no title list holds any more is reset
-/// and kept for [`restart`].
+/// (with a fresh allocator) and kept for [`restart`] up to [`spare_limit`].
 #[cfg(windows)]
 pub(crate) fn recycle(list: std::sync::Arc<crate::host::HostList>) {
-    const KEPT: usize = 64;
+    let limit = spare_limit();
     if let Ok(list) = std::sync::Arc::try_unwrap(list) {
-        list.reset();
+        if limit == 0 || SPARE.lock().unwrap_or_else(|e| e.into_inner()).len() >= limit {
+            return;
+        }
+        list.reset_renew();
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.len() < KEPT {
+        if spare.len() < limit {
             spare.push(list);
         }
     }
@@ -435,6 +466,7 @@ extern "system" fn list_release(this: This) -> u32 {
         let held = list.hosts.lock().unwrap_or_else(|e| e.into_inner()).iter().rfind(|h| std::sync::Arc::strong_count(h) > 1).cloned();
         if held.is_some() {
             EARLY_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            EARLY_RESETS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::debug!("a list released while a queue still holds part of it: that part runs on its own");
             let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
