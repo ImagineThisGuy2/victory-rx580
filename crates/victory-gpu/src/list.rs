@@ -657,6 +657,105 @@ fn unlike(dst: This, src: This) -> bool {
     unlike
 }
 
+#[cfg(windows)]
+fn compatible_mip_drop_copy(
+    a_fmt: u32,
+    b_fmt: u32,
+    a_dim: i32,
+    b_dim: i32,
+    a_samples: u32,
+    b_samples: u32,
+) -> bool {
+    crate::resource::family(a_fmt) == crate::resource::family(b_fmt)
+        && a_dim == b_dim
+        && a_samples == b_samples
+}
+
+#[cfg(windows)]
+/// Copies surviving overlapping subresources when two textures have different
+/// `mip_drop` counts, marking only the actually written host subresources.
+fn copy_overlapping_mips(
+    list: &crate::host::HostList,
+    dst: This,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    hd: &crate::resource::HostTexture,
+    src: This,
+    from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    hs: &crate::resource::HostTexture,
+) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    use windows::core::Interface;
+    // SAFETY: live resources.
+    let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+    if !compatible_mip_drop_copy(
+        a.Format.0 as u32,
+        b.Format.0 as u32,
+        a.Dimension.0,
+        b.Dimension.0,
+        a.SampleDesc.Count,
+        b.SampleDesc.Count,
+    ) {
+        tracing::debug!(
+            ?dst,
+            ?src,
+            "skipping CopyResource across incompatible mip-drop textures"
+        );
+        return;
+    }
+    let is_3d = a.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let slices = if is_3d {
+        1
+    } else {
+        u32::from(a.DepthOrArraySize).min(u32::from(b.DepthOrArraySize)).max(1)
+    };
+    let start_mip = u32::from(hd.mip_drop.max(hs.mip_drop));
+    let end_mip = u32::from(hd.title_mips.min(hs.title_mips));
+    let to_raw = to.as_raw().cast_const().cast();
+    let from_raw = from.as_raw().cast_const().cast();
+    for slice in 0..slices {
+        for guest_mip in start_mip..end_mip {
+            let Some(dst_sub) = hd.host_subresource(slice * u32::from(hd.title_mips) + guest_mip)
+            else {
+                continue;
+            };
+            let Some(src_sub) = hs.host_subresource(slice * u32::from(hs.title_mips) + guest_mip)
+            else {
+                continue;
+            };
+            let dst_mip = dst_sub % hd.host_mips();
+            let src_mip = src_sub % hs.host_mips();
+            let dst_w = (a.Width >> dst_mip).max(1);
+            let dst_h = (u64::from(a.Height) >> dst_mip).max(1);
+            let src_w = (b.Width >> src_mip).max(1);
+            let src_h = (u64::from(b.Height) >> src_mip).max(1);
+            let same_depth = !is_3d
+                || (u32::from(a.DepthOrArraySize) >> dst_mip).max(1)
+                    == (u32::from(b.DepthOrArraySize) >> src_mip).max(1);
+            if (dst_w, dst_h) != (src_w, src_h) || !same_depth {
+                continue;
+            }
+            let to_loc = CopyLocation::subresource(to_raw, dst_sub);
+            let from_loc = CopyLocation::subresource(from_raw, src_sub);
+            crate::texture::host_writes(list, dst);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                format!("copy overlapping mip {guest_mip} ({src:?} sub {src_sub} -> {dst:?} sub {dst_sub})")
+            });
+            // SAFETY: an open list; both CopyLocations match D3D12_TEXTURE_COPY_LOCATION layout.
+            unsafe {
+                list.list.CopyTextureRegion(
+                    (&raw const to_loc).cast(),
+                    0,
+                    0,
+                    0,
+                    (&raw const from_loc).cast(),
+                    None,
+                );
+            }
+        }
+    }
+}
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
@@ -675,6 +774,14 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             }
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
+            let host_dst = crate::resource::host_copy(dst);
+            let host_src = crate::resource::host_copy(src);
+            if let (Some(hd), Some(hs)) = (host_dst.as_ref(), host_src.as_ref())
+                && hd.mip_drop != hs.mip_drop
+            {
+                copy_overlapping_mips(list, dst, &to, hd, src, &from, hs);
+                return;
+            }
             crate::texture::host_writes(list, dst);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
@@ -703,6 +810,17 @@ pub(crate) struct CopyLocation {
     resource: This,
     kind: u32,
     footprint: crate::resource::PlacedFootprint,
+}
+
+#[cfg(windows)]
+impl CopyLocation {
+    const fn subresource(resource: This, index: u32) -> Self {
+        Self {
+            resource,
+            kind: 0,
+            footprint: crate::resource::PlacedFootprint::subresource(index),
+        }
+    }
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -748,7 +866,28 @@ extern "system" fn copy_texture_region(
         {
             return;
         }
+        let mut to_sub = dst.footprint.offset as u32;
+        if dst.kind != FOOTPRINT
+            && let Some(host_dst) = crate::resource::host_copy(dst.resource)
+        {
+            let Some(host_sub) = host_dst.host_subresource(to_sub) else {
+                return;
+            };
+            to_sub = host_sub;
+        }
+        let mut from_sub = src.footprint.offset as u32;
+        if src.kind != FOOTPRINT
+            && let Some(host_src) = crate::resource::host_copy(src.resource)
+        {
+            let Some(host_sub) = host_src.host_subresource(from_sub) else {
+                return;
+            };
+            from_sub = host_sub;
+        }
         let mut from = src;
+        if src.kind != FOOTPRINT {
+            from.footprint.offset = u64::from(from_sub);
+        }
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -787,6 +926,9 @@ extern "system" fn copy_texture_region(
         crate::texture::host_writes(list, dst.resource);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        if dst.kind != FOOTPRINT {
+            to_location.footprint.offset = u64::from(to_sub);
+        }
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -970,6 +1112,22 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
+        let dst_sub = if let Some(hd) = crate::resource::host_copy(dst) {
+            let Some(mapped) = hd.host_subresource(dst_sub) else {
+                return;
+            };
+            mapped
+        } else {
+            dst_sub
+        };
+        let src_sub = if let Some(hs) = crate::resource::host_copy(src) {
+            let Some(mapped) = hs.host_subresource(src_sub) else {
+                return;
+            };
+            mapped
+        } else {
+            src_sub
+        };
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
@@ -991,7 +1149,15 @@ extern "system" fn resolve(
             } else {
                 DXGI_FORMAT(format as i32)
             };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            let dst_mips = u32::from(a.MipLevels).max(1);
+            let src_mips = u32::from(b.MipLevels).max(1);
+            let dst_mip = dst_sub % dst_mips;
+            let src_mip = src_sub % src_mips;
+            let dst_w = (a.Width >> dst_mip).max(1);
+            let dst_h = (u64::from(a.Height) >> dst_mip).max(1);
+            let src_w = (b.Width >> src_mip).max(1);
+            let src_h = (u64::from(b.Height) >> src_mip).max(1);
+            if (dst_w, dst_h) == (src_w, src_h) {
                 list.list
                     .ResolveSubresource(&to, dst_sub, &from, src_sub, format);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
@@ -999,8 +1165,8 @@ extern "system" fn resolve(
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
+                    right: dst_w.min(src_w) as i32,
+                    bottom: dst_h.min(src_h) as i32,
                 };
                 list1.ResolveSubresourceRegion(
                     &to,
@@ -2064,5 +2230,15 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_overlapping_mips_allows_same_format_family() {
+        // R8G8B8A8_UNORM (28) -> R8G8B8A8_UNORM_SRGB (29) share typeless family 27.
+        assert!(compatible_mip_drop_copy(28, 29, 3, 3, 1, 1));
+        assert!(!compatible_mip_drop_copy(28, 10, 3, 3, 1, 1));
+        assert!(!compatible_mip_drop_copy(28, 29, 3, 4, 1, 1));
+        assert!(!compatible_mip_drop_copy(28, 29, 3, 3, 4, 1));
     }
 }
