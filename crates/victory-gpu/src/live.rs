@@ -14,6 +14,11 @@
 //! - `open_one_view` = `0` | `1` (write fault opens faulting view only, leaving aliases read-only)
 //! - `same_records` = `0` | `1` (skip writing identical descriptor records onto guarded heap pages)
 //! - `declare_once` = `0` | `1` (deduplicate HostList::defer_gpu_write until title memory is written)
+//! - `mesh_batch` = `0` | `1` (8) | `2..=32` (batch indirect mesh fallback draws into 3-phase passes)
+//! - `safe_copy` = `0` | `1` (user-space rep movsb copies instead of ReadProcessMemory syscalls)
+//! - `sync_in_place` = `0` | `1` (AVX2 32-byte in-place descriptor heap diff instead of full page scan)
+//! - `join_barriers` = `0` | `1` (coalesce consecutive ResourceBarrier calls on host command lists)
+//! - `async_submit` = `0` | `1` (run host GPU submissions on a background worker thread)
 //! - `shot` = `1` (saves `live_<n>_<settings>.png` on the next present and resets to `shot=0`)
 
 use std::path::PathBuf;
@@ -48,6 +53,10 @@ static OPEN_ONE_VIEW: AtomicBool = AtomicBool::new(true);
 static SAME_RECORDS: AtomicBool = AtomicBool::new(true);
 static DECLARE_ONCE: AtomicBool = AtomicBool::new(true);
 static MESH_BATCH: AtomicU32 = AtomicU32::new(0);
+static SAFE_COPY: AtomicBool = AtomicBool::new(false);
+static SYNC_IN_PLACE: AtomicBool = AtomicBool::new(false);
+static JOIN_BARRIERS: AtomicBool = AtomicBool::new(false);
+static ASYNC_SUBMIT: AtomicBool = AtomicBool::new(false);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -124,6 +133,18 @@ pub(crate) fn init() {
             .and_then(|v| parse_mesh_batch(&v))
             .unwrap_or(0);
         MESH_BATCH.store(mesh_batch, Relaxed);
+        let safe_copy = std::env::var("VICTORY_SAFE_COPY")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        SAFE_COPY.store(safe_copy, Relaxed);
+        let sync_in_place = std::env::var("VICTORY_SYNC_IN_PLACE")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        SYNC_IN_PLACE.store(sync_in_place, Relaxed);
+        let join_barriers = std::env::var("VICTORY_JOIN_BARRIERS")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        JOIN_BARRIERS.store(join_barriers, Relaxed);
+        let async_submit = std::env::var("VICTORY_ASYNC_SUBMIT")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        ASYNC_SUBMIT.store(async_submit, Relaxed);
         let path = default_path();
         tracing::info!(path = %path.display(), "live tuning file watching");
         let _ = POLL.set(Mutex::new(PollState {
@@ -265,6 +286,26 @@ pub(crate) fn declare_once() -> bool {
 pub(crate) fn mesh_batch() -> u32 {
     init();
     MESH_BATCH.load(Relaxed)
+}
+
+pub(crate) fn safe_copy() -> bool {
+    init();
+    SAFE_COPY.load(Relaxed)
+}
+
+pub(crate) fn sync_in_place() -> bool {
+    init();
+    SYNC_IN_PLACE.load(Relaxed)
+}
+
+pub(crate) fn join_barriers() -> bool {
+    init();
+    JOIN_BARRIERS.load(Relaxed)
+}
+
+pub(crate) fn async_submit() -> bool {
+    init();
+    ASYNC_SUBMIT.load(Relaxed)
 }
 
 /// Consumes a pending live screenshot request and returns `(name, fallback_dir)`.
@@ -513,6 +554,46 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid mesh_batch ignored (0 | 1 | 2..=32)");
                 }
             }
+            "safe_copy" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = SAFE_COPY.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: safe_copy={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid safe_copy ignored");
+                }
+            }
+            "sync_in_place" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = SYNC_IN_PLACE.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: sync_in_place={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid sync_in_place ignored");
+                }
+            }
+            "join_barriers" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = JOIN_BARRIERS.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: join_barriers={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid join_barriers ignored");
+                }
+            }
+            "async_submit" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = ASYNC_SUBMIT.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: async_submit={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid async_submit ignored");
+                }
+            }
             "shot" => {
                 if parse_bool(val) == Some(true) {
                     SHOT_PENDING.store(true, Relaxed);
@@ -719,6 +800,11 @@ mod tests {
         assert_eq!(parse_mesh_batch("1"), Some(8));
         assert_eq!(parse_mesh_batch("16"), Some(16));
         assert_eq!(parse_mesh_batch("99"), None);
+
+        apply_text("safe_copy=1\nsync_in_place=1\njoin_barriers=1\nasync_submit=1\n");
+        assert!(safe_copy() && sync_in_place() && join_barriers() && async_submit());
+        apply_text("safe_copy=0\nsync_in_place=0\njoin_barriers=0\nasync_submit=0\n");
+        assert!(!safe_copy() && !sync_in_place() && !join_barriers() && !async_submit());
 
         let src = "# comment\ngi_standin=0.25\nshot=1\nindirect_rest=0\n";
         assert_eq!(

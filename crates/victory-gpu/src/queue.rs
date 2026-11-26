@@ -120,15 +120,22 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if crate::host::host().is_some() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        let mut held = held();
-        for &l in lists {
-            for segment in crate::list::segments(l) {
-                let waits = segment.waits();
-                held.push(this as usize, Item::Segment(segment, waits));
+        {
+            let mut held = held();
+            for &l in lists {
+                for segment in crate::list::segments(l) {
+                    let waits = segment.waits();
+                    held.push(this as usize, Item::Segment(segment, waits));
+                }
             }
+            account().submissions += 1;
         }
-        account().submissions += 1;
-        pump(&mut held, Why::Submission);
+        if async_submit() {
+            wake_async(Why::Submission);
+        } else {
+            drain_async(Why::Submission);
+            pump(&mut held(), Why::Submission);
+        }
         return;
     }
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -164,10 +171,204 @@ fn held() -> std::sync::MutexGuard<'static, Holding> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether submissions run on a background worker thread so title CPU recording
+/// overlaps host GPU execution (`VICTORY_ASYNC_SUBMIT=1` or live `async_submit=1`;
+/// off by default).
+#[cfg(windows)]
+fn async_submit() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::async_submit()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v != "0")
+        })
+    }
+}
+
+#[cfg(windows)]
+struct AsyncState {
+    wake: u64,
+    done: u64,
+    busy: bool,
+    why: Why,
+}
+
+#[cfg(windows)]
+static ASYNC_MU: std::sync::Mutex<AsyncState> = std::sync::Mutex::new(AsyncState {
+    wake: 0,
+    done: 0,
+    busy: false,
+    why: Why::Submission,
+});
+#[cfg(windows)]
+static ASYNC_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+#[cfg(windows)]
+static ASYNC_DONE: std::sync::Condvar = std::sync::Condvar::new();
+#[cfg(windows)]
+static ASYNC_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Lock ordering: NEVER lock `ASYNC_MU` while holding `HELD`.
+#[cfg(windows)]
+fn ensure_async_worker() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory async submit".into())
+            .spawn(async_worker_loop);
+        ASYNC_STARTED.store(true, Ordering::Release);
+    });
+}
+
+#[cfg(windows)]
+fn async_is_busy() -> bool {
+    if !ASYNC_STARTED.load(Ordering::Acquire) {
+        return false;
+    }
+    let s = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
+    s.busy || s.wake != s.done
+}
+
+#[cfg(windows)]
+fn wake_async(why: Why) {
+    ensure_async_worker();
+    let mut s = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
+    s.wake += 1;
+    s.why = why;
+    ASYNC_WAKE.notify_one();
+}
+
+/// Waits until the async worker has tested and executed all currently ready
+/// items in `HELD` (no-op if the worker has never been started).
+#[cfg(windows)]
+fn drain_async(why: Why) {
+    if !ASYNC_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    let mut s = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
+    s.wake += 1;
+    s.why = why;
+    let target = s.wake;
+    ASYNC_WAKE.notify_all();
+    while s.busy || s.done < target {
+        s = ASYNC_DONE.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+#[cfg(windows)]
+fn start_held_timer() {
+    static TIMER: std::sync::Once = std::sync::Once::new();
+    TIMER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory held work".into())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                pump_held_if_free(Why::Timer);
+            });
+    });
+}
+
+#[cfg(windows)]
+fn async_worker_loop() {
+    loop {
+        let (target, why) = {
+            let mut s = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if s.wake != s.done {
+                    s.busy = true;
+                    break (s.wake, s.why);
+                }
+                s = ASYNC_WAKE.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if let Some(host) = crate::host::host() {
+            let read = read_value;
+            let fence = |f: usize| crate::fence::value(f as This);
+            loop {
+                let step_start = std::time::Instant::now();
+                let step = {
+                    let mut h = held();
+                    for (queue, waits) in h.force_older_than(VALVE) {
+                        account().forced += 1;
+                        tracing::warn!(
+                            queue = kind(queue),
+                            ?waits,
+                            "held work runs without its waits after {VALVE:?} (safety valve)"
+                        );
+                    }
+                    h.take_ready(&read, &fence)
+                };
+                let check_elapsed = step_start.elapsed();
+                match step {
+                    crate::hold::ReadyStep::None => break,
+                    crate::hold::ReadyStep::Piece {
+                        segments,
+                        waited,
+                        unknown,
+                        ..
+                    } => {
+                        let seg_count = segments.len() as u32;
+                        let lists: Vec<&crate::host::HostList> =
+                            segments.iter().map(|s| &**s).collect();
+                        host.execute(&lists);
+                        drop(lists);
+                        segments.into_iter().for_each(crate::list::recycle);
+                        let mut a = account();
+                        a.pump += check_elapsed;
+                        a.pieces += 1;
+                        a.segments += seg_count;
+                        a.unknown += unknown;
+                        for (q, w) in waited {
+                            a.released.push((kind(q), w, why));
+                        }
+                    }
+                    crate::hold::ReadyStep::Signal {
+                        fence: f,
+                        value,
+                        unknown,
+                    } => {
+                        crate::fence::set(f as This, value);
+                        crate::fence::let_go(f as This);
+                        if unknown > 0 {
+                            account().unknown += unknown;
+                        }
+                    }
+                }
+            }
+            if !held().blocked(&read).is_empty() {
+                start_held_timer();
+            }
+        }
+        {
+            let mut s = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
+            s.done = target;
+            if s.wake == s.done {
+                s.busy = false;
+                ASYNC_DONE.notify_all();
+            }
+        }
+    }
+}
+
 /// Runs held work that may run now (`why` for the frame line).
 pub(crate) fn pump_held(why: Why) {
     #[cfg(windows)]
-    pump(&mut held(), why);
+    {
+        if matches!(why, Why::Present) {
+            drain_async(why);
+            if !async_submit() {
+                pump(&mut held(), why);
+            }
+        } else if async_submit() {
+            wake_async(why);
+        } else {
+            drain_async(why);
+            pump(&mut held(), why);
+        }
+    }
     #[cfg(not(windows))]
     let _ = why;
 }
@@ -176,8 +377,14 @@ pub(crate) fn pump_held(why: Why) {
 /// value, our timer).
 pub(crate) fn pump_held_if_free(why: Why) {
     #[cfg(windows)]
-    if let Ok(mut held) = HELD.try_lock() {
-        pump(&mut held, why);
+    {
+        if async_submit() {
+            wake_async(why);
+        } else if !async_is_busy()
+            && let Ok(mut held) = HELD.try_lock()
+        {
+            pump(&mut held, why);
+        }
     }
     #[cfg(not(windows))]
     let _ = why;
@@ -237,13 +444,7 @@ fn pump(held: &mut Holding, why: Why) {
     if held.blocked(&read).is_empty() {
         return;
     }
-    static TIMER: std::sync::Once = std::sync::Once::new();
-    TIMER.call_once(|| {
-        let _ = std::thread::Builder::new().name("victory held work".into()).spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            pump_held_if_free(Why::Timer);
-        });
-    });
+    start_held_timer();
 }
 
 /// The value a wait tests (4 or 8 bytes), if the memory can be read.
@@ -380,7 +581,15 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     #[cfg(windows)]
-    {
+    if async_submit() {
+        {
+            let mut h = held();
+            crate::fence::keep(fence);
+            h.push(this as usize, Item::Signal(fence as usize, value));
+        }
+        wake_async(Why::Signal);
+    } else {
+        drain_async(Why::Signal);
         let mut held = held();
         if held.holds_work(this as usize) {
             crate::fence::keep(fence);
@@ -407,10 +616,23 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     #[cfg(windows)]
-    if crate::host::host().is_some() && crate::fence::value(fence) < value {
-        let mut held = held();
-        held.push(this as usize, Item::FenceWait(fence as usize, value));
-        pump(&mut held, Why::Wait);
+    if crate::host::host().is_some()
+        && (crate::fence::value(fence) < value || async_is_busy())
+    {
+        if async_submit() {
+            {
+                let mut h = held();
+                h.push(this as usize, Item::FenceWait(fence as usize, value));
+            }
+            wake_async(Why::Wait);
+        } else {
+            drain_async(Why::Wait);
+            if crate::fence::value(fence) < value {
+                let mut held = held();
+                held.push(this as usize, Item::FenceWait(fence as usize, value));
+                pump(&mut held, Why::Wait);
+            }
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, value);

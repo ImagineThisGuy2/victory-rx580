@@ -1297,7 +1297,7 @@ impl State {
             },
         };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
         for (reg, handle) in handles {
             let Some(view) = crate::descriptor::view(handle) else { continue };
             let format = match &view {
@@ -1330,7 +1330,7 @@ impl State {
             },
         };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
     }
 
     /// What a draw or dispatch runs, for the device-removed report

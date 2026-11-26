@@ -277,7 +277,7 @@ pub(crate) fn uploads(
     }
     if !readable.is_empty() {
         // SAFETY: an open list; the barriers name live textures.
-        unsafe { list.list.ResourceBarrier(&readable) };
+        unsafe { list.list.barriers(&readable) };
     }
     list.close();
     // A list recording nothing is not run (its reset next time is fine).

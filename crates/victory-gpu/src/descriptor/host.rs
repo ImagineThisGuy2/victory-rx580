@@ -60,6 +60,9 @@ pub(crate) struct HostHeap {
     /// Slots held on neutral 1x1 gray (`show_after`) until their texture's
     /// first upload submission completes: `(slot_index, title_handle, key)`.
     pending_show: Mutex<Vec<(u32, u64, u64)>>,
+    /// Shadow of the title heap's 32-byte records for `sync_in_place` (AVX2 diff);
+    /// lazily allocated when `sync_in_place` is enabled and freed if toggled off.
+    seen: Mutex<Vec<u8>>,
 }
 
 /// Whether newly created / unuploaded texture slots show a neutral 1x1 gray
@@ -92,6 +95,21 @@ pub(crate) fn take_show_stats() -> (u64, u64, u64) {
         SHOW_STATS[0].swap(0, Relaxed),
         SHOW_STATS[1].swap(0, Relaxed),
         SHOW_STATS[2].swap(0, Relaxed),
+    )
+}
+
+/// Diagnostics since last frame-rate line for `sync_in_place`:
+/// `[0]` 32-byte records changed, `[1]` 32-byte records scanned.
+static SYNC_IN_PLACE_STATS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+pub(crate) fn take_sync_in_place_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        SYNC_IN_PLACE_STATS[0].swap(0, Relaxed),
+        SYNC_IN_PLACE_STATS[1].swap(0, Relaxed),
     )
 }
 
@@ -406,6 +424,7 @@ impl HostHeap {
             addresses: std::sync::OnceLock::new(),
             viewed: Default::default(),
             pending_show: Mutex::new(Vec::new()),
+            seen: Mutex::new(Vec::new()),
         };
         if !sampler {
             crate::bindless::register(&h.viewed);
@@ -858,11 +877,23 @@ impl HostHeap {
         }
     }
 
-    /// Parallel heap sync across dirty `(from, to)` page slices: reads each
-    /// page into a copy via `read_into`, skips empty slots (`tag != VIEW_TAG`
-    /// and `made[i] == 0`) without touching `VIEWS`, checks only tagged slots
-    /// under `VIEWS.read()`, and mirrors the stale slots.
+    /// Parallel heap sync across dirty `(from, to)` page slices: when
+    /// `sync_in_place` is active, compares 32-byte records in-place with AVX2
+    /// against `self.seen` and inspects only changed slots; otherwise reads
+    /// each page via `read_into`, skips empty slots without touching `VIEWS`,
+    /// checks only tagged slots under `VIEWS.read()`, and mirrors stale slots.
     pub(crate) fn sync_pages(&self, pages: &[(usize, usize)], start: u64, step: u64, count: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::safecopy::sync_in_place() && step == 32 && start % 32 == 0 && self.count > 0 {
+            self.sync_pages_in_place(pages, start, count);
+            return;
+        }
+        if let Ok(mut seen) = self.seen.try_lock()
+            && !seen.is_empty()
+        {
+            seen.clear();
+            seen.shrink_to_fit();
+        }
         let scan_chunk = |chunk: &[(usize, usize)]| -> (u64, Vec<u32>) {
             let mut page_bytes = Vec::new();
             let mut tagged: Vec<(u32, u32, u32)> = Vec::new();
@@ -953,6 +984,148 @@ impl HostHeap {
         };
         for i in stale {
             self.mirror(i, start + u64::from(i) * step, false);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn sync_pages_in_place(&self, pages: &[(usize, usize)], start: u64, count: u32) {
+        let limit = count.min(self.count) as usize;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
+        let mut disjoint = true;
+        let mut prev_end = 0usize;
+        for &(from, to) in pages {
+            let first = ((from as u64).saturating_sub(start) / 32) as usize;
+            let last = ((to as u64).saturating_sub(start).div_ceil(32) as usize).min(limit);
+            if first >= last {
+                continue;
+            }
+            if first < prev_end {
+                disjoint = false;
+            }
+            prev_end = prev_end.max(last);
+            ranges.push((first, last));
+        }
+        if ranges.is_empty() {
+            return;
+        }
+        if !disjoint {
+            ranges.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+            for (a, b) in ranges {
+                match merged.last_mut() {
+                    Some((_, end)) if *end >= a => *end = (*end).max(b),
+                    _ => merged.push((a, b)),
+                }
+            }
+            ranges = merged;
+        }
+        let stale: Vec<u32> = {
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            let need_bytes = (self.count as usize) * 32;
+            if seen.len() < need_bytes {
+                seen.resize(need_bytes, 0xFF);
+            }
+            let seen_base = seen.as_mut_ptr() as usize;
+
+            let scan_chunk = |chunk: &[(usize, usize)]| -> (u64, u64, Vec<u32>) {
+                let mut bits: Vec<u64> = Vec::new();
+                let mut tagged: Vec<(u32, u32, u32)> = Vec::new();
+                let mut stale: Vec<u32> = Vec::new();
+                let mut scanned = 0u64;
+                let mut changed = 0u64;
+                for &(first, last) in chunk {
+                    let n = last - first;
+                    scanned += n as u64;
+                    bits.clear();
+                    bits.resize(n.div_ceil(64), 0);
+                    let title_ptr = (start as usize + first * 32) as *const u8;
+                    let seen_ptr = (seen_base + first * 32) as *mut u8;
+                    // SAFETY: `ranges` are strictly disjoint within `0..self.count`,
+                    // `seen` is exclusively locked with `self.count * 32` bytes, and
+                    // `safecopy::sync_in_place()` verified AVX2 + VEH handler.
+                    let _ = unsafe { crate::safecopy::changed(title_ptr, seen_ptr, n, &mut bits) };
+                    if bits.iter().all(|&w| w == 0) {
+                        continue;
+                    }
+                    tagged.clear();
+                    {
+                        let made = self.made.read().unwrap_or_else(|e| e.into_inner());
+                        for (wi, &word) in bits.iter().enumerate() {
+                            let mut w = word;
+                            while w != 0 {
+                                let bit = w.trailing_zeros() as usize;
+                                w &= w - 1;
+                                let rel = wi * 64 + bit;
+                                if rel >= n {
+                                    break;
+                                }
+                                changed += 1;
+                                let slot = (first + rel) as u32;
+                                // SAFETY: `rel < n`, `seen_ptr + rel * 32` holds the
+                                // 32-byte record just copied from title memory.
+                                let [tag, view, generation] = unsafe {
+                                    (seen_ptr.add(rel * 32) as *const [u32; 3]).read_unaligned()
+                                };
+                                let m = made.get(slot as usize).copied();
+                                if tag != VIEW_TAG {
+                                    if m.is_none_or(|v| v != 0) {
+                                        stale.push(slot);
+                                    }
+                                } else {
+                                    tagged.push((slot, view, generation));
+                                }
+                            }
+                        }
+                    }
+                    if !tagged.is_empty() {
+                        let pairs: Vec<(u32, u32)> = tagged.iter().map(|&(_, v, g)| (v, g)).collect();
+                        let current = entries_current(&pairs);
+                        let made = self.made.read().unwrap_or_else(|e| e.into_inner());
+                        for (&(slot, view, generation), cur) in tagged.iter().zip(current) {
+                            let need = match made.get(slot as usize) {
+                                Some(&m) if cur => m != (u64::from(generation) << 32 | u64::from(view)),
+                                Some(&m) => m != 0,
+                                None => true,
+                            };
+                            if need {
+                                stale.push(slot);
+                            }
+                        }
+                    }
+                }
+                (scanned, changed, stale)
+            };
+
+            const CHUNK: usize = 4;
+            if ranges.len() >= CHUNK * 2 {
+                let chunks: Vec<&[(usize, usize)]> = ranges.chunks(CHUNK).collect();
+                let results: Vec<Mutex<(u64, u64, Vec<u32>)>> =
+                    (0..chunks.len()).map(|_| Mutex::new((0, 0, Vec::new()))).collect();
+                crate::texture::in_parallel(chunks.len(), |c| {
+                    let res = scan_chunk(chunks[c]);
+                    *results[c].lock().unwrap_or_else(|e| e.into_inner()) = res;
+                });
+                let mut all = Vec::new();
+                for r in results {
+                    let (scanned, changed, s) = r.into_inner().unwrap_or_else(|e| e.into_inner());
+                    SYNC_IN_PLACE_STATS[0].fetch_add(changed, std::sync::atomic::Ordering::Relaxed);
+                    SYNC_IN_PLACE_STATS[1].fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::SyncSlots, scanned);
+                    all.extend(s);
+                }
+                all
+            } else {
+                let (scanned, changed, s) = scan_chunk(&ranges);
+                SYNC_IN_PLACE_STATS[0].fetch_add(changed, std::sync::atomic::Ordering::Relaxed);
+                SYNC_IN_PLACE_STATS[1].fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::SyncSlots, scanned);
+                s
+            }
+        };
+        for i in stale {
+            self.mirror(i, start + u64::from(i) * 32, false);
         }
     }
 

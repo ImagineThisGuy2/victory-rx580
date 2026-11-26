@@ -423,7 +423,7 @@ pub(crate) fn record_upload(
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
     if let Some(b) = list.move_texture(copy, COPY_DEST) {
         // SAFETY: an open list; the barrier names a live texture.
-        unsafe { list.list.ResourceBarrier(&[b]) };
+        unsafe { list.list.barriers(&[b]) };
     }
     copies(list, &copy.texture, staging, (buffer, *at), subresources, String::new);
     list.keep(buffer);

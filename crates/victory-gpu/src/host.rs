@@ -21,6 +21,8 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCSTR, PCWSTR, s, w};
 
+pub(crate) mod rec;
+
 /// Whether `HostList::defer_gpu_write` deduplicates identical ranges until a
 /// title write intervenes (`VICTORY_DECLARE_ONCE`, live `declare_once`, default on).
 fn declare_once() -> bool {
@@ -822,7 +824,7 @@ pub(crate) struct HostList {
     /// because D3D12 `ID3D12CommandAllocator::Reset` never shrinks its high-water
     /// memory (avatarmanz found ~9 GB in command allocators).
     allocator: Mutex<ID3D12CommandAllocator>,
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list: rec::Rec,
     /// Resets since `allocator` was created.
     resets: std::sync::atomic::AtomicU64,
     /// Work for submission time, in recorded order.
@@ -1486,7 +1488,7 @@ impl Host {
             LISTS_MADE.fetch_add(1, Ordering::Relaxed);
             Ok(HostList {
                 allocator: Mutex::new(allocator),
-                list,
+                list: rec::Rec::new(list),
                 resets: std::sync::atomic::AtomicU64::new(0),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -2125,7 +2127,7 @@ impl HostList {
                 }),
             )
         };
-        let (pointers, name) = (identities(&self.list), list_name(self.id));
+        let (pointers, name) = (identities(self.list.raw()), list_name(self.id));
         node_is_list(pointer, wide.as_deref(), &pointers, &name)
             || node_is_list(None, ansi.as_deref(), &pointers, &name)
     }
@@ -2172,6 +2174,7 @@ impl HostList {
     }
 
     fn reset_inner(&self, force_renew: bool) {
+        self.list.clear();
         self.detached.store(false, Ordering::Relaxed);
         *self.deferred() = Deferred::default();
         let states_len = {
@@ -2235,7 +2238,7 @@ impl HostList {
                 None
             };
             if let Some(fresh) = fresh {
-                match self.list.Reset(&fresh, None) {
+                match self.list.raw().Reset(&fresh, None) {
                     Ok(()) => {
                         *allocator = fresh;
                         self.resets.store(0, Ordering::Relaxed);
@@ -2245,7 +2248,7 @@ impl HostList {
                     Err(e) => Err(e),
                 }
             } else {
-                allocator.Reset().and_then(|()| self.list.Reset(&*allocator, None))
+                allocator.Reset().and_then(|()| self.list.raw().Reset(&*allocator, None))
             }
         };
         if let Err(e) = reset {
@@ -3094,10 +3097,17 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
-/// Copies `len` bytes from `src` to `dst` in the kernel: false if a source
-/// page is not readable or a destination page not writable (the bytes
-/// before that page may have been copied).
+/// Copies `len` bytes from `src` to `dst`: via user-space `rep movsb` when
+/// `VICTORY_SAFE_COPY` / live `safe_copy` is on, else in the kernel via
+/// `ReadProcessMemory`. Returns false if a source page is not readable or a
+/// destination page not writable (bytes before that page may have been copied).
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if crate::safecopy::on() {
+        // SAFETY: `safecopy::on()` ensured the VEH handler is installed; any
+        // unmapped/unwritable page redirects to the failing exit.
+        return unsafe { crate::safecopy::copy(dst, src, len) };
+    }
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;
@@ -3732,6 +3742,21 @@ impl Meter {
                         mb_items as f64 / frames,
                         mb_flushes as f64 / frames,
                         avg
+                    );
+                }
+                let (jb_in, jb_out) = rec::take_stats();
+                let (sip_changed, sip_scanned) = crate::descriptor::host::take_sync_in_place_stats();
+                if jb_in > 0 || sip_scanned > 0 || crate::live::safe_copy() || crate::live::async_submit() {
+                    tracing::info!(
+                        "fps4: safe_copy={} sync_in_place={} ({:.0}/{:.0} slots/frame) join_barriers={} ({:.0}->{:.0} calls/frame) async_submit={}",
+                        u8::from(crate::live::safe_copy()),
+                        u8::from(crate::live::sync_in_place()),
+                        sip_changed as f64 / frames,
+                        sip_scanned as f64 / frames,
+                        u8::from(crate::live::join_barriers()),
+                        jb_in as f64 / frames,
+                        jb_out as f64 / frames,
+                        u8::from(crate::live::async_submit()),
                     );
                 }
                 if let Some([(local, budget), (system, system_budget)]) = video_memory() {

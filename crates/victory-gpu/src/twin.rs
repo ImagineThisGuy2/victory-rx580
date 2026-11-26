@@ -305,7 +305,7 @@ pub(crate) fn route(list: &HostList, depth: &Arc<HostTexture>, twin: &Twin, want
     let barriers: Vec<_> = twin.planes.iter().filter_map(|p| list.move_texture(p, UNORDERED_ACCESS)).collect();
     if !barriers.is_empty() {
         // SAFETY: an open list and live textures.
-        unsafe { list.list.ResourceBarrier(&barriers) };
+        unsafe { list.list.barriers(&barriers) };
     }
     true
 }

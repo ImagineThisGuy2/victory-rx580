@@ -85,6 +85,23 @@ pub(crate) struct Pumped {
     pub(crate) unknown: u32,
 }
 
+/// One ready step popped by [`Held::take_ready`] so callers (async submission
+/// worker) can execute it without holding the `Held` lock.
+pub(crate) enum ReadyStep<S> {
+    None,
+    Piece {
+        queue: usize,
+        segments: Vec<S>,
+        waited: Vec<(usize, Duration)>,
+        unknown: u32,
+    },
+    Signal {
+        fence: usize,
+        value: u64,
+        unknown: u32,
+    },
+}
+
 /// Every queue's held work.
 pub(crate) struct Held<S> {
     queues: Vec<(usize, Fifo<S>)>,
@@ -197,6 +214,86 @@ impl<S> Held<S> {
         }
         self.queues.retain(|(_, items)| !items.is_empty());
         done
+    }
+
+    /// Pops the next ready piece (consecutive runnable segments of one queue)
+    /// or fence `Signal` without executing it, so an async submission worker
+    /// can drop the `Held` mutex while running the host GPU submission.
+    pub(crate) fn take_ready(
+        &mut self,
+        read: &dyn Fn(u64, u8) -> Option<u64>,
+        fence: &dyn Fn(usize) -> u64,
+    ) -> ReadyStep<S> {
+        let mut unknown = 0u32;
+        for (queue, items) in &mut self.queues {
+            let mut piece = Vec::new();
+            let mut waited = Vec::new();
+            loop {
+                match items.front_mut() {
+                    None => break,
+                    Some((Item::Segment(_, waits), since, fresh)) => {
+                        let mut ok = true;
+                        for wait in waits.iter() {
+                            match wait.holds(read) {
+                                Some(true) => {}
+                                Some(false) => ok = false,
+                                None => unknown += 1,
+                            }
+                        }
+                        if !ok {
+                            *fresh = false;
+                            break;
+                        }
+                        if !*fresh {
+                            waited.push((*queue, since.elapsed()));
+                        }
+                        if let Some((Item::Segment(s, _), ..)) = items.pop_front() {
+                            piece.push(s);
+                        }
+                    }
+                    Some((Item::Signal(..), ..)) => {
+                        if !piece.is_empty() {
+                            let q = *queue;
+                            self.queues.retain(|(_, it)| !it.is_empty());
+                            return ReadyStep::Piece {
+                                queue: q,
+                                segments: piece,
+                                waited,
+                                unknown,
+                            };
+                        }
+                        if let Some((Item::Signal(f, value), ..)) = items.pop_front() {
+                            self.queues.retain(|(_, it)| !it.is_empty());
+                            return ReadyStep::Signal {
+                                fence: f,
+                                value,
+                                unknown,
+                            };
+                        }
+                    }
+                    Some((Item::FenceWait(f, value), _, fresh)) => {
+                        let ok = fence(*f) >= *value;
+                        if !ok {
+                            *fresh = false;
+                            break;
+                        }
+                        let _ = items.pop_front();
+                    }
+                }
+            }
+            if !piece.is_empty() {
+                let q = *queue;
+                self.queues.retain(|(_, it)| !it.is_empty());
+                return ReadyStep::Piece {
+                    queue: q,
+                    segments: piece,
+                    waited,
+                    unknown,
+                };
+            }
+        }
+        self.queues.retain(|(_, items)| !items.is_empty());
+        ReadyStep::None
     }
 
     /// The queues still holding work: (queue, items, how long the head
@@ -438,5 +535,52 @@ mod tests {
         assert_eq!(forced, [(2, vec![ge(0x100, 1)])]);
         pump(&mut held, &fake);
         assert_eq!(fake.borrow().log, ["q2: stuck"]);
+    }
+
+    /// `take_ready` produces the exact same interleaved execution order as
+    /// `pump` across chained value waits, fence waits, and signals.
+    #[test]
+    fn take_ready_matches_pump_order() {
+        let fake = RefCell::new(Fake::default());
+        {
+            let mut f = fake.borrow_mut();
+            f.writes.insert("g0", vec![(0x08, 1)]);
+            f.writes.insert("c1", vec![(0x10, 1)]);
+            f.writes.insert("g1", vec![(0x20, 1)]);
+        }
+        let mut held = Held::default();
+        held.push(2, Item::Segment("c1", vec![ge(0x08, 1)]));
+        held.push(2, Item::Signal(9, 1));
+        held.push(2, Item::Segment("c2", vec![ge(0x20, 1)]));
+        held.push(1, Item::Segment("g0", vec![]));
+        held.push(1, Item::FenceWait(9, 1));
+        held.push(1, Item::Segment("g1", vec![ge(0x10, 1)]));
+
+        loop {
+            let read = |a: u64, _| Some(*fake.borrow().memory.get(&a).unwrap_or(&0));
+            let fence = |f: usize| *fake.borrow().fences.get(&f).unwrap_or(&0);
+            match held.take_ready(&read, &fence) {
+                ReadyStep::None => break,
+                ReadyStep::Piece { queue, segments, .. } => {
+                    let mut f = fake.borrow_mut();
+                    for s in &segments {
+                        for (a, v) in f.writes.get(s).cloned().unwrap_or_default() {
+                            f.memory.insert(a, v);
+                        }
+                    }
+                    f.log.push(format!("q{queue}: {}", segments.join(" ")));
+                }
+                ReadyStep::Signal { fence, value, .. } => {
+                    let mut f = fake.borrow_mut();
+                    f.fences.insert(fence, value);
+                    f.log.push(format!("signal {fence} {value}"));
+                }
+            }
+        }
+        assert_eq!(
+            fake.borrow().log,
+            ["q1: g0", "q2: c1", "signal 9 1", "q1: g1", "q2: c2"]
+        );
+        assert!(held.is_empty());
     }
 }
