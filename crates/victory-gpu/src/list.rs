@@ -182,14 +182,16 @@ macro_rules! rec_state {
     }};
 }
 
-/// Flushes any queued batched indirect mesh fallback draws onto the list's
-/// current host command list (no-op if no host list exists or batch is empty).
+/// Flushes any queued batched indirect mesh fallback draws and active clamped
+/// indirect argument window onto the list's current host command list.
 #[cfg(windows)]
 fn flush_mesh(this: This) {
     let Some(list) = existing_host_list(this) else { return };
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    state.lock().unwrap_or_else(|e| e.into_inner()).flush_mesh_batch(list);
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    s.flush_mesh_batch(list);
+    s.end_window(list);
 }
 
 /// Takes an open host list from [`SPARE`] if available, else creates one.
@@ -536,19 +538,6 @@ pub(crate) extern "system" fn create_list_x(
     new_list(desc.kind, allocator, pipeline, iid, out)
 }
 
-#[cfg(windows)]
-fn switch_table(this: This, thin_mode: bool) {
-    let newer = crate::device::newer();
-    let table = match (thin_mode, newer) {
-        (true, true) => &NEWER_THIN_FUNCTIONS,
-        (true, false) => &THIN_FUNCTIONS,
-        (false, true) => &NEWER_LIST_FUNCTIONS,
-        (false, false) => &LIST_FUNCTIONS,
-    };
-    // SAFETY: called only on `reset`, when the title owns the list exclusively.
-    unsafe { Object::set_table(this, table) };
-}
-
 fn boxed(kind: u32, pipeline: This, thin_mode: bool) -> Box<List> {
     let newer = crate::device::newer();
     #[cfg(windows)]
@@ -708,14 +697,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     reset_direct(this, pipeline);
-    // Live toggle `thin=0 -> 1`: switch this list into thin mode on reset.
-    #[cfg(windows)]
-    if thin::on() {
-        switch_table(this, true);
-        // SAFETY: the title owns this list exclusively during `reset`.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.thin.begin(list.kind, pipeline);
-    }
     S_OK
 }
 

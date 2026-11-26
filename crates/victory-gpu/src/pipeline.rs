@@ -261,6 +261,14 @@ struct Pipeline {
     shaders: Vec<Arc<Shader>>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
+    /// Cached `VICTORY_SKIP_PIPELINES` match (computed once at creation).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    env_skipped: bool,
+    /// Cached live `skip_shaders` generation and result (lock-free hot path).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    live_skip_gen: std::sync::atomic::AtomicU64,
+    #[cfg(all(windows, feature = "diagnostics"))]
+    live_skipped: std::sync::atomic::AtomicBool,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
@@ -360,14 +368,27 @@ pub(crate) fn skip_hit(shaders: &[Arc<Shader>]) -> Option<&str> {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn is_skipped(this: This) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     if this.is_null() {
         return false;
     }
     let p = pipeline(this);
-    if skip_hit(&p.shaders).is_some() {
+    if p.env_skipped {
         return true;
     }
-    if crate::live::skip_shader_hit(p.shaders.iter().map(|s| s.hash.as_str())).is_some() {
+    if !crate::live::skip_shaders_active() {
+        return false;
+    }
+    let skip_gen = crate::live::skip_shaders_gen();
+    let hit = if p.live_skip_gen.load(Acquire) == skip_gen {
+        p.live_skipped.load(Relaxed)
+    } else {
+        let hit = crate::live::skip_shader_hit(p.shaders.iter().map(|s| s.hash.as_str())).is_some();
+        p.live_skipped.store(hit, Relaxed);
+        p.live_skip_gen.store(skip_gen, Release);
+        hit
+    };
+    if hit {
         crate::live::note_skipped_command();
         return true;
     }
@@ -441,6 +462,8 @@ fn hand_out(
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     make::early(&host);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let env_skipped = skip_hit(&shaders).is_some();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -448,6 +471,12 @@ fn hand_out(
         host,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        env_skipped,
+        #[cfg(all(windows, feature = "diagnostics"))]
+        live_skip_gen: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        live_skipped: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }

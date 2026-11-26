@@ -96,6 +96,66 @@ pub(crate) struct State {
     /// executed in 3 batched phases (convert+clamp -> compute -> draw) to
     /// amortize per-call full-GPU pipeline barriers.
     mesh_batch: Vec<BatchedMesh>,
+    /// Per-list `readable()` deduplication cache (`fast_record=1`): invalidated
+    /// automatically whenever `list.state_epoch()` advances (state transition,
+    /// twin route, `defer_copy`, `defer`, or list reset).
+    readable_epoch: u64,
+    readable_seen: std::collections::HashSet<(u64, u8)>,
+    /// Active clamped indirect argument window (`VICTORY_INDIRECT_WINDOW=1` /
+    /// live `indirect_window=1`, default off).
+    window: Option<IndirectWindow>,
+}
+
+/// A window of consecutive indirect draw records clamped in one pass.
+struct IndirectWindow {
+    list_ptr: usize,
+    copy: usize,
+    kind: u32,
+    stride: u32,
+    step: u32,
+    base: u64,
+    records: u32,
+    buffer: ID3D12Resource,
+}
+
+const WINDOW_MOST: u32 = 64;
+
+/// Fast-path diagnostics since last frame-rate line:
+/// `[0]` `readable_seen` cache hits, `[1]` `indirect_window` hits, `[2]` fills.
+static FAST_STATS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+pub(crate) fn take_fast_stats() -> (u64, u64, u64) {
+    (
+        FAST_STATS[0].swap(0, Ordering::Relaxed),
+        FAST_STATS[1].swap(0, Ordering::Relaxed),
+        FAST_STATS[2].swap(0, Ordering::Relaxed),
+    )
+}
+
+fn indirect_window_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::indirect_window()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v != "0")
+        })
+    }
+}
+
+fn declare_once_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::declare_once()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DECLARE_ONCE").is_none_or(|v| v != "0"))
+    }
 }
 
 /// One queued indirect mesh fallback call awaiting a batched flush.
@@ -442,6 +502,9 @@ impl State {
         self.host_state_lost();
         self.fresh_tables.clear();
         self.root_slots.clear();
+        self.readable_seen.clear();
+        self.readable_epoch = 0;
+        self.window = None;
         self.memory = None;
         let fixed = std::mem::take(&mut self.fixed);
         if fixed.topology {
@@ -649,6 +712,16 @@ impl State {
         self.prepare_for(list, indexed, false)
     }
 
+    /// Ends any active clamped indirect argument window on `list`, returning
+    /// its argument buffer to `COMMON` so later clamps can write it safely.
+    pub(crate) fn end_window(&mut self, list: &HostList) {
+        if let Some(w) = self.window.take()
+            && w.list_ptr == std::ptr::from_ref(list) as usize
+        {
+            crate::indirect::done(list, &w.buffer);
+        }
+    }
+
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
@@ -663,7 +736,16 @@ impl State {
             not_run("another kind of pipeline");
             return false;
         }
-        if !self.bind(list, p, false) {
+        // For mesh fallback Phase 3 (`p.pso` = fallback VS + PS), the fallback
+        // vertex shader reads ONLY `t0`-`t2` in `MESH_OUT_SPACE` (bound after
+        // `prepare_for`). Stage 0 (the mesh program) already ran in Phase 2 as
+        // compute, so skip re-scanning its tables/root views/user data here.
+        let stages = if mesh && p.fallback.is_some() {
+            &p.stages[1..]
+        } else {
+            &p.stages[..]
+        };
+        if !self.bind_as(list, p, &p.pso, stages, false, false) {
             return false;
         }
         let l = &list.list;
@@ -1178,6 +1260,7 @@ impl State {
         rects: &[RECT],
     ) {
         self.flush_mesh_batch(list);
+        self.end_window(list);
         let Some(view) = crate::descriptor::view(cpu) else {
             once!("an unordered access clear of a slot without a view");
             return;
@@ -1229,6 +1312,7 @@ impl State {
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         self.flush_mesh_batch(list);
+        self.end_window(list);
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -1672,6 +1756,8 @@ impl State {
         if self.mesh_batch.len() >= batch_max as usize {
             self.flush_mesh_batch(list);
         }
+        #[cfg(feature = "diagnostics")]
+        let t_scratch = std::time::Instant::now();
         let pair = if self.mesh_batch.is_empty() {
             list.mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, true)
                 .and_then(|d| {
@@ -1697,6 +1783,8 @@ impl State {
                 }
             }
         };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::indirect_step(crate::copystat::IndirectStep::MeshScratch, t_scratch);
         let Some((data, commands)) = pair else {
             return None;
         };
@@ -1727,12 +1815,16 @@ impl State {
         if self.mesh_batch.is_empty() {
             return;
         }
+        self.end_window(list);
+        #[cfg(feature = "diagnostics")]
+        let t_p1 = std::time::Instant::now();
         let mut batch = std::mem::take(&mut self.mesh_batch);
         MESH_BATCH_STATS[0].fetch_add(batch.len() as u64, Ordering::Relaxed);
         MESH_BATCH_STATS[1].fetch_add(1, Ordering::Relaxed);
         let Some(convert) = crate::mesh_indirect::convert() else {
             return;
         };
+        let do_clamp = crate::indirect::clamp_enabled();
         let l = &list.list;
         let read =
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
@@ -1813,7 +1905,7 @@ impl State {
                 commands_gpu,
                 budget,
                 first_bind,
-                true,
+                do_clamp,
             );
             first_bind = false;
         }
@@ -1828,6 +1920,8 @@ impl State {
             .collect();
         // SAFETY: an open list and live buffers.
         unsafe { l.ResourceBarrier(&cmd_to_arg) };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP1, t_p1);
 
         // Save caller's current state while replaying batch items.
         let saved_pipeline = self.pipeline;
@@ -1845,7 +1939,14 @@ impl State {
             self.pipeline = item.pipeline;
             self.heaps = item.heaps;
             std::mem::swap(&mut self.graphics, &mut item.graphics);
-            if self.bind_as(list, p, &f.compute, &p.stages[..1], false, true) {
+            #[cfg(feature = "diagnostics")]
+            let t_p2b = std::time::Instant::now();
+            let bound = self.bind_as(list, p, &f.compute, &p.stages[..1], false, true);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Bind, t_p2b);
+            if bound {
+                #[cfg(feature = "diagnostics")]
+                let t_p2e = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| {
                     self.op_text(format!("indirect mesh {} as compute", item.records), false)
@@ -1861,6 +1962,8 @@ impl State {
                         0,
                     );
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Exec, t_p2e);
                 ran[idx] = true;
             }
             std::mem::swap(&mut self.graphics, &mut item.graphics);
@@ -1888,7 +1991,14 @@ impl State {
             self.pipeline = item.pipeline;
             self.heaps = item.heaps;
             std::mem::swap(&mut self.graphics, &mut item.graphics);
-            if self.prepare_for(list, false, true) {
+            #[cfg(feature = "diagnostics")]
+            let t_p3p = std::time::Instant::now();
+            let prepared = self.prepare_for(list, false, true);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Prep, t_p3p);
+            if prepared {
+                #[cfg(feature = "diagnostics")]
+                let t_p3e = std::time::Instant::now();
                 // SAFETY: live scratch buffer.
                 let base = unsafe { item.data.buffer.GetGPUVirtualAddress() } + item.data.offset;
                 // SAFETY: an open list with the draw bound.
@@ -1924,6 +2034,8 @@ impl State {
                         0,
                     );
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Exec, t_p3e);
             }
             std::mem::swap(&mut self.graphics, &mut item.graphics);
         }
@@ -1953,6 +2065,7 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.flush_mesh_batch(list);
+        self.end_window(list);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
@@ -1999,20 +2112,54 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
+    fn table_entry_resolved(
+        &mut self,
+        list: &HostList,
+        u: &UsedResource,
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+        handle: u64,
+    ) {
+        let kind_bits: u8 = match u.kind {
+            ResourceType::Cbv => 0,
+            ResourceType::Srv => 1,
+            ResourceType::Uav => 2,
+            ResourceType::Sampler => 3,
+            ResourceType::Other(_) => 4,
         };
-        let handle = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(handle) else {
+        let kind_tag = kind_bits | (u8::from(list.is_memory_writer()) << 4);
+        if let Some(key) = host.mirror_fast_key(index, handle) {
+            let epoch = list.state_epoch();
+            if self.readable_epoch == epoch && self.readable_seen.contains(&(key, kind_tag)) {
+                FAST_STATS[0].fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::indirect_step_add(crate::copystat::IndirectStep::TablesFast, 1, 0);
+                return;
+            }
+            #[cfg(feature = "diagnostics")]
+            let t0 = std::time::Instant::now();
+            if let Some(view) = crate::descriptor::view_at_key(key) {
+                let cacheable = readable(list, u, &view, true);
+                if cacheable {
+                    let after = list.state_epoch();
+                    if self.readable_epoch != after {
+                        self.readable_seen.clear();
+                        self.readable_epoch = after;
+                    }
+                    self.readable_seen.insert((key, kind_tag));
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::TablesSlow, t0);
             return;
-        };
-        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
-        };
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u, &view, true);
         }
+        #[cfg(feature = "diagnostics")]
+        let t0 = std::time::Instant::now();
+        if let Some(view) = host.mirror(index, handle, true) {
+            let _ = readable(list, u, &view, true);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::indirect_step(crate::copystat::IndirectStep::TablesSlow, t0);
     }
 
     /// The descriptors a shader reads through tables, made from the
@@ -2027,9 +2174,8 @@ impl State {
     fn tables(&mut self, list: &HostList, used: &[UsedResource], compute: bool) -> Vec<(u8, u32)> {
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         let mut fresh: Vec<u8> = Vec::new();
-        // Tables reaching past a host heap smaller than the title's (the
-        // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
-        // title's slots there have no host slot of their own.
+        // Single pass in the common case (on AMD every slot fits in the host
+        // heap so `fresh` stays empty and each entry resolves `heap_of` once).
         for u in used.iter().filter(tables) {
             if fresh.contains(&u.slot) {
                 continue;
@@ -2037,24 +2183,24 @@ impl State {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                 continue;
             };
-            let end = table + u64::from(u.table_offset_dwords) * 4;
-            let Some(heap) = self.heap_of(table) else {
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(heap) = self.heap_of(handle) else {
                 continue;
             };
-            let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
+            let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
                 continue;
             };
             if index >= host.count() {
                 fresh.push(u.slot);
+                continue;
             }
+            self.table_entry_resolved(list, u, host, index, handle);
+        }
+        if fresh.is_empty() {
+            return Vec::new();
         }
         fresh.sort_unstable();
         fresh.dedup();
-        for u in used.iter().filter(tables) {
-            if !fresh.contains(&u.slot) {
-                self.table_entry(list, u, compute);
-            }
-        }
         let mut made = Vec::new();
         for slot in fresh {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -2477,6 +2623,8 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let t_setup = std::time::Instant::now();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -2532,17 +2680,12 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
-            why("no host signature");
-            return false;
-        };
         args.refresh(list, arguments, len);
         if let Some((s, at)) = &counter {
             s.refresh(list, *at, 4);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::indirect_step(crate::copystat::IndirectStep::Setup, t_setup);
         // Batched indirect mesh fallback (`mesh_batch > 0`): skips separate
         // `indirect::bound` + `done` barriers and combines clamp+convert into
         // the batched 3-phase flush.
@@ -2562,27 +2705,43 @@ impl State {
             }
         }
         self.flush_mesh_batch(list);
-        // Bounded first: the clamp binds a compute pipeline of its own.
-        let Some(clamped) = crate::indirect::bound(list, args.gpu(arguments), (kind, stride, max)) else {
-            why("not bounded (no clamp, or arguments not 4-byte aligned)");
-            return false;
-        };
-        self.host_pipeline = 0;
-        self.host_roots[1] = 0;
+        let do_clamp = crate::indirect::clamp_enabled();
+        let offset = args.offset(arguments);
+        let count_offset = counter.as_ref().map(|(s, at)| s.offset(*at));
         // A mesh pipeline drawn without mesh shaders: its own pass and two
-        // executions instead (the arguments back to UAV for that pass).
+        // executions instead (does not use `host_signature`).
         if kind == MESH
-            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-            && let Some(f) = &p.fallback
+            && let Some(f) = &host_p.fallback
         {
-            // The pass reads the clamped records (the list's argument
-            // buffer, back in COMMON: buffers promote on use), not the
-            // title's unbounded ones.
-            crate::indirect::done(list, &clamped);
-            let count = counter.as_ref().map(|(s, at)| s.gpu(*at));
-            // SAFETY: a live buffer.
-            let records = unsafe { clamped.GetGPUVirtualAddress() };
-            let ran = self.indirect_mesh_fallback(list, p, f, (records, stride, max), count);
+            self.end_window(list);
+            let count_gpu = counter.as_ref().map(|(s, at)| s.gpu(*at));
+            let records_gpu = if !do_clamp {
+                if crate::indirect::validate_layout((kind, stride, max), offset, count_offset).is_none() {
+                    why("direct mesh arguments invalid or misaligned");
+                    return false;
+                }
+                #[cfg(feature = "diagnostics")]
+                let t_c = std::time::Instant::now();
+                crate::indirect::wait_direct(list);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                args.gpu(arguments)
+            } else {
+                #[cfg(feature = "diagnostics")]
+                let t_c = std::time::Instant::now();
+                let Some(clamped) = crate::indirect::bound(list, args.gpu(arguments), (kind, stride, max)) else {
+                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    return false;
+                };
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                crate::indirect::done(list, &clamped);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                // SAFETY: a live buffer.
+                unsafe { clamped.GetGPUVirtualAddress() }
+            };
+            let ran = self.indirect_mesh_fallback(list, host_p, f, (records_gpu, stride, max), count_gpu);
             if ran {
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -2590,6 +2749,128 @@ impl State {
             }
             return ran;
         }
+        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+            .then(|| host_signature(kind, stride))
+            .flatten()
+        else {
+            why("no host signature");
+            return false;
+        };
+        let (exec_buf, exec_off, need_done) = if !do_clamp {
+            self.end_window(list);
+            if crate::indirect::validate_layout((kind, stride, max), offset, count_offset).is_none() {
+                why("direct arguments invalid or misaligned");
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            let t_c = std::time::Instant::now();
+            crate::indirect::wait_direct(list);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+            (args.buffer.clone(), offset, false)
+        } else {
+            let list_ptr = std::ptr::from_ref(list) as usize;
+            let copy_ptr = std::sync::Arc::as_ptr(&args) as usize;
+            let has_uav = host_p.stages.iter().any(|s| {
+                s.translated()
+                    .used
+                    .iter()
+                    .any(|u| u.kind == ResourceType::Uav)
+            });
+            let windowed = indirect_window_on()
+                && kind != DISPATCH
+                && max == 1
+                && count.is_none()
+                && !has_uav;
+            if !windowed {
+                self.end_window(list);
+                #[cfg(feature = "diagnostics")]
+                let t_c = std::time::Instant::now();
+                let Some(clamped) = crate::indirect::bound(list, args.gpu(arguments), (kind, stride, max)) else {
+                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    return false;
+                };
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                (clamped, 0u64, true)
+            } else {
+                let hit = self
+                    .window
+                    .as_ref()
+                    .filter(|w| {
+                        w.list_ptr == list_ptr
+                            && w.copy == copy_ptr
+                            && w.kind == kind
+                            && w.stride == stride
+                            && offset >= w.base
+                            && (offset - w.base).is_multiple_of(u64::from(w.step))
+                            && (offset - w.base) / u64::from(w.step) < u64::from(w.records)
+                    })
+                    .map(|w| (w.buffer.clone(), offset - w.base));
+                if let Some((buf, off)) = hit {
+                    FAST_STATS[1].fetch_add(1, Ordering::Relaxed);
+                    (buf, off, false)
+                } else {
+                    let (step, records) = match &self.window {
+                        Some(w)
+                            if w.list_ptr == list_ptr
+                                && w.copy == copy_ptr
+                                && w.kind == kind
+                                && w.stride == stride =>
+                        {
+                            let last = w.base + u64::from(w.records - 1) * u64::from(w.step);
+                            let step = offset.saturating_sub(last);
+                            let walks = step >= u64::from(stride)
+                                && step <= 256
+                                && step.is_multiple_of(4)
+                                && (w.records == 1 || step == u64::from(w.step));
+                            if walks {
+                                let fit = (args.left(arguments) / step).min(u64::from(WINDOW_MOST)) as u32;
+                                (
+                                    step as u32,
+                                    (if w.records == 1 { 16 } else { w.records * 2 })
+                                        .min(fit)
+                                        .max(1),
+                                )
+                            } else {
+                                (stride, 1)
+                            }
+                        }
+                        _ => (stride, 1),
+                    };
+                    self.end_window(list);
+                    if records > 1 {
+                        args.refresh(list, arguments, u64::from(step) * u64::from(records));
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    let t_c = std::time::Instant::now();
+                    let Some(clamped) = crate::indirect::bound(list, args.gpu(arguments), (kind, step, records)) else {
+                        why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                        return false;
+                    };
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                    FAST_STATS[2].fetch_add(1, Ordering::Relaxed);
+                    self.window = Some(IndirectWindow {
+                        list_ptr,
+                        copy: copy_ptr,
+                        kind,
+                        stride,
+                        step,
+                        base: offset,
+                        records,
+                        buffer: clamped.clone(),
+                    });
+                    (clamped, 0u64, false)
+                }
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        let t_ob = std::time::Instant::now();
         let ran = match kind {
             DRAW | INDEXED => {
                 (self.topology != RECTANGLES || self.completes_rectangles() || {
@@ -2598,29 +2879,32 @@ impl State {
                 }) && self.prepare(list, kind == INDEXED)
             }
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => match crate::pipeline::host_pipeline(self.pipeline as This) {
-                Some(p) if p.compute => self.bind(list, p, true),
-                _ => false,
-            },
+            DISPATCH => {
+                if host_p.compute {
+                    self.bind(list, host_p, true)
+                } else {
+                    false
+                }
+            }
             _ => false,
         };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::indirect_step(crate::copystat::IndirectStep::OtherBind, t_ob);
         if !ran {
-            crate::indirect::done(list, &clamped);
-            #[cfg(feature = "diagnostics")]
-            match crate::pipeline::host_pipeline(self.pipeline as This) {
-                None => {
-                    crate::pipeline::note_drop(self.pipeline as This);
-                    list.note_op(|| format!("DROPPED indirect kind {kind} (no host pipeline) {}", crate::pipeline::shaders_of(pipeline)));
-                }
-                Some(p) => why(&format!(
-                    "prepare failed (compute {}, mesh {}): {}",
-                    p.compute,
-                    p.mesh,
-                    NOT_RUN.with(|w| w.replace(""))
-                )),
+            if need_done {
+                crate::indirect::done(list, &exec_buf);
             }
+            #[cfg(feature = "diagnostics")]
+            why(&format!(
+                "prepare failed (compute {}, mesh {}): {}",
+                host_p.compute,
+                host_p.mesh,
+                NOT_RUN.with(|w| w.replace(""))
+            ));
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        let t_oe = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -2631,8 +2915,8 @@ impl State {
             list.list.ExecuteIndirect(
                 &signature,
                 max,
-                &clamped,
-                0,
+                &exec_buf,
+                exec_off,
                 counter.as_ref().map(|(s, _)| &s.buffer),
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
@@ -2646,10 +2930,14 @@ impl State {
             if always || crate::capture::dump_on() {
                 let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 let name = crate::pipeline::shaders_of(pipeline);
-                crate::capture::read_indirect(list, (&clamped, 0), count, (kind, stride, max), name, always);
+                crate::capture::read_indirect(list, (&exec_buf, exec_off), count, (kind, stride, max), name, always);
             }
         }
-        crate::indirect::done(list, &clamped);
+        if need_done {
+            crate::indirect::done(list, &exec_buf);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::indirect_step(crate::copystat::IndirectStep::OtherExec, t_oe);
         if kind == DISPATCH && let Some(rgba) = gi_standin() && is_gi_final_gather(host_p) {
             self.gi_standin_clear(list, host_p, rgba);
         }
@@ -2664,11 +2952,17 @@ impl State {
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
+/// once (read-mostly `RwLock` so recording threads do not contend).
 fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
-        std::sync::Mutex::new(Vec::new());
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    static MADE: std::sync::RwLock<Vec<((u32, u32), ID3D12CommandSignature)>> =
+        std::sync::RwLock::new(Vec::new());
+    {
+        let made = MADE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+            return Some(s.clone());
+        }
+    }
+    let mut made = MADE.write().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
         return Some(s.clone());
     }
@@ -2703,10 +2997,12 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
 /// Gets what a shader reads or writes through a view ready: buffer data
 /// copied, textures moved to the state they need. `marked`: a shader's
 /// writes through the view mark their pages (every translated shader's do);
-/// the host's own (clears) do not.
-fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) {
+/// the host's own (clears) do not. Returns `true` if safe to cache in
+/// `State::readable_seen` until `list.state_epoch()` advances.
+fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) -> bool {
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
     const UNORDERED_ACCESS: u32 = 0x8;
+    let mut cacheable = true;
     let placed = crate::descriptor::host::placed_texture(view);
     // A placed view of memory the GPU writes through another title texture
     // reads that one's host copy.
@@ -2714,6 +3010,7 @@ fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) {
         && let Some(a) = crate::resource::alias_source(*b as This)
     {
         crate::texture::alias_copy(list, a, *b as This);
+        cacheable = false;
     }
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
@@ -2733,21 +3030,24 @@ fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) {
         shadow.refresh(list, address, len);
         if u.kind == ResourceType::Uav {
             shadow.gpu_writes(list, address, len, marked);
+            if !declare_once_on() {
+                cacheable = false;
+            }
         }
     }
     match (view, u.kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
-            if let Some(t) = crate::resource::host_resource(*resource as This)
-                && crate::texture::title_written(&t)
-            {
-                crate::texture::upload(list, *resource as This, &t);
-            }
-            crate::list::ensure_state(list, *resource as This, SHADER_RESOURCE);
-            #[cfg(feature = "diagnostics")]
-            if let Some(t) = crate::resource::host_resource(*resource as This) {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
-                if d.Flags.0 & 7 == 0 {
+            if let Some(copy) = crate::resource::host_copy(*resource as This) {
+                if copy.title_written() {
+                    crate::texture::upload_copy(list, *resource as This, &copy);
+                }
+                if !list.ensure_state_copy(&copy, SHADER_RESOURCE) {
+                    cacheable = false;
+                }
+                #[cfg(feature = "diagnostics")]
+                if tracing::enabled!(tracing::Level::DEBUG) && copy.title_written() {
+                    // SAFETY: a live resource.
+                    let d = unsafe { copy.texture.GetDesc() };
                     tracing::debug!(
                         resource = format_args!("{resource:#x}"),
                         ?d,
@@ -2759,10 +3059,15 @@ fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) {
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(list, *resource as This);
-            crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+            if let Some(copy) = crate::resource::host_copy(*resource as This)
+                && !list.ensure_state_copy(&copy, UNORDERED_ACCESS)
+            {
+                cacheable = false;
+            }
         }
         _ => {}
     }
+    cacheable
 }
 
 /// A view in a few words (diagnostics builds).

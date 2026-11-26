@@ -896,6 +896,9 @@ pub fn map_subresource(guest_sub: u32, guest_mips: u32, drop: u32) -> Option<u32
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
+    /// Cached `D3D12_RESOURCE_DESC::Flags.0` (immutable after creation, avoids
+    /// `ID3D12Resource::GetDesc()` COM calls on the hot recording path).
+    pub(crate) desc_flags: u32,
     /// Formats views may take besides the texture's own family: the host
     /// took them as castable formats when it made the texture.
     pub(crate) castable: Vec<u32>,
@@ -949,6 +952,7 @@ impl HostTexture {
         HostTexture {
             texture,
             state: state.into(),
+            desc_flags: td.Flags.0 as u32,
             castable,
             host_written: false.into(),
             uploaded: false.into(),
@@ -963,6 +967,13 @@ impl HostTexture {
             placement: None,
             last: [crate::queue::presented().into(), now_ms().into()],
         }
+    }
+
+    /// Whether this host texture takes its contents from title memory (no
+    /// render-target, depth-stencil, or unordered-access flag).
+    #[inline]
+    pub(crate) fn title_written(&self) -> bool {
+        self.desc_flags & 0x7 == 0
     }
 
     /// The title used it now: a list of the title's names it, or a shader
@@ -2024,8 +2035,15 @@ fn hand_out_resource(
         crate::shadow::register(at, resource.data() as u64, desc.width);
     } else if host_desc(&desc).is_some() {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        let mut map = TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
-        map.entry(resource.data() as u64).or_default().push(at);
+        let addr = resource.data() as u64;
+        {
+            let mut map = TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
+            map.entry(addr).or_default().push(at);
+        }
+        if desc.flags & 0x7 != 0 {
+            let mut wmap = WRITTEN_TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
+            wmap.entry(addr).or_default().push(at);
+        }
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -2039,6 +2057,14 @@ fn hand_out_resource(
 static TEXTURES_AT: std::sync::RwLock<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
 
+/// Subset of [`TEXTURES_AT`] containing only GPU-writable textures (render
+/// target, depth, or unordered access; `flags & 0x7 != 0`). Tiny (~100 entries)
+/// so [`alias_source`] rejects 99.99% of streamed placed textures in ~10 ns
+/// without running `texture_layout` or searching all 20,000+ textures.
+#[cfg(windows)]
+static WRITTEN_TEXTURES_AT: std::sync::RwLock<std::collections::BTreeMap<u64, Vec<usize>>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+
 /// For a texture made for a placed view (`texture_at`): a title texture
 /// the GPU writes (render target, depth or unordered access) at the same
 /// memory, in the same layout and with the same bytes per row and rows
@@ -2049,9 +2075,14 @@ static TEXTURES_AT: std::sync::RwLock<std::collections::BTreeMap<u64, Vec<usize>
 /// one memory, and views of buffers are not matched.
 #[cfg(windows)]
 pub(crate) fn alias_source(placed: This) -> Option<This> {
-    const WRITTEN: u32 = 0x7; // render target, depth, unordered access
     let b = resource(placed);
-    let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
+    let addr = b.data() as u64;
+    let wmap = WRITTEN_TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
+    let peers = wmap.get(&addr)?;
+    // Fast reject before computing RDNA2 `texture_layout` (which allocates).
+    if !peers.iter().any(|&r| r as This != placed) {
+        return None;
+    }
     let bytes = |d: &ResourceDesc| {
         let (size, block) = element(d.format)?;
         let swizzle = texture_layout(d).map_or(d.layout, |t| t.planes[0].layout.desc.swizzle.0);
@@ -2059,15 +2090,15 @@ pub(crate) fn alias_source(placed: This) -> Option<This> {
         Some((d.dimension, d.width.div_ceil(block) * size, rows, d.depth_or_array_size, d.sample_count, swizzle))
     };
     let want = bytes(&b.desc)?;
-    map.get(&(b.data() as u64))?
+    let b_made = made(b)?;
+    peers
         .iter()
         .map(|&r| r as This)
         .filter(|&r| r != placed)
         .find(|&r| {
             let a = resource(r);
-            a.desc.flags & WRITTEN != 0
-                && bytes(&a.desc) == Some(want)
-                && matches!((made(a), made(b)), (Some(x), Some(y)) if !std::sync::Arc::ptr_eq(&x, &y))
+            bytes(&a.desc) == Some(want)
+                && made(a).is_some_and(|x| !std::sync::Arc::ptr_eq(&x, &b_made))
         })
 }
 
@@ -2096,12 +2127,24 @@ impl Drop for Resource {
         }
         crate::bindless::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension != BUFFER {
-            let mut map = TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
             let at = self.data() as u64;
-            if let Some(list) = map.get_mut(&at) {
-                list.retain(|&r| r != std::ptr::from_ref::<Resource>(self) as usize);
-                if list.is_empty() {
-                    map.remove(&at);
+            let me = std::ptr::from_ref::<Resource>(self) as usize;
+            {
+                let mut map = TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(list) = map.get_mut(&at) {
+                    list.retain(|&r| r != me);
+                    if list.is_empty() {
+                        map.remove(&at);
+                    }
+                }
+            }
+            if self.desc.flags & 0x7 != 0 {
+                let mut wmap = WRITTEN_TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(list) = wmap.get_mut(&at) {
+                    list.retain(|&r| r != me);
+                    if list.is_empty() {
+                        wmap.remove(&at);
+                    }
                 }
             }
         }

@@ -557,12 +557,6 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     if allocator.is_null() {
         return E_INVALIDARG;
     }
-    // Live toggle `thin=1 -> 0`: switch back to direct recording on reset.
-    if !on() {
-        front(this).leave();
-        super::switch_table(this, false);
-        return super::reset(this, allocator, pipeline);
-    }
     // SAFETY: the title passes one of our lists.
     let kind = unsafe { (*this.cast::<List>()).kind };
     front(this).begin(kind, pipeline);

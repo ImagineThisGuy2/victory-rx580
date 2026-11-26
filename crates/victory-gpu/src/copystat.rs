@@ -191,6 +191,72 @@ pub(crate) fn take_recording_ops() -> Vec<(&'static str, u64, u64)> {
     out
 }
 
+/// Sub-step timing breakdown for indirect/draw recording (`indirect_ops:` line).
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub(crate) enum IndirectStep {
+    Setup = 0,
+    Clamp = 1,
+    MeshScratch = 2,
+    BatchP1 = 3,
+    BatchP2Bind = 4,
+    BatchP2Exec = 5,
+    BatchP3Prep = 6,
+    BatchP3Exec = 7,
+    TablesFast = 8,
+    TablesSlow = 9,
+    OtherBind = 10,
+    OtherExec = 11,
+}
+const INDIRECT_STEPS: usize = 12;
+const INDIRECT_STEP_NAMES: [&str; INDIRECT_STEPS] = [
+    "setup",
+    "clamp",
+    "mesh_scratch",
+    "batch_p1",
+    "batch_p2_bind",
+    "batch_p2_exec",
+    "batch_p3_prep",
+    "batch_p3_exec",
+    "tables_fast",
+    "tables_slow",
+    "other_bind",
+    "other_exec",
+];
+static INDIRECT_STEP_CALLS: [AtomicU64; INDIRECT_STEPS] = [const { AtomicU64::new(0) }; INDIRECT_STEPS];
+static INDIRECT_STEP_NS: [AtomicU64; INDIRECT_STEPS] = [const { AtomicU64::new(0) }; INDIRECT_STEPS];
+
+/// Adds one sub-step timing sample (`indirect_ops:` line).
+#[inline]
+pub(crate) fn indirect_step(step: IndirectStep, started: std::time::Instant) {
+    let idx = step as usize;
+    INDIRECT_STEP_CALLS[idx].fetch_add(1, Relaxed);
+    INDIRECT_STEP_NS[idx].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// Adds `calls` and `ns` directly to an indirect sub-step counter.
+#[inline]
+pub(crate) fn indirect_step_add(step: IndirectStep, calls: u64, ns: u64) {
+    let idx = step as usize;
+    INDIRECT_STEP_CALLS[idx].fetch_add(calls, Relaxed);
+    INDIRECT_STEP_NS[idx].fetch_add(ns, Relaxed);
+}
+
+/// Takes non-zero `(name, calls, ns)` indirect sub-steps since the last call,
+/// sorted by descending total time.
+pub(crate) fn take_indirect_steps() -> Vec<(&'static str, u64, u64)> {
+    let mut out = Vec::with_capacity(INDIRECT_STEPS);
+    for i in 0..INDIRECT_STEPS {
+        let calls = INDIRECT_STEP_CALLS[i].swap(0, Relaxed);
+        let ns = INDIRECT_STEP_NS[i].swap(0, Relaxed);
+        if calls > 0 {
+            out.push((INDIRECT_STEP_NAMES[i], calls, ns));
+        }
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out
+}
+
 /// How copies run: 0 guarded (as always), 1 plain, 2 not at all.
 pub(crate) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();

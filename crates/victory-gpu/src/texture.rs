@@ -385,7 +385,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // its memory the list samples.
     if is_host_written(resource) {
         #[cfg(feature = "diagnostics")]
-        {
+        if tracing::enabled!(tracing::Level::DEBUG) {
             static SEEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
             if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(resource as usize) {
                 let memory = crate::resource::texture_memory(resource).map(|(m, _)| m);
@@ -405,6 +405,30 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // Each list recorded the copy before (run perf7: 149 textures uploaded
     // 3,195 times in a frame, 17 ms of GPU time), changed or not.
     list.defer_texture(staging, copy);
+}
+
+/// Fast path of [`upload`] when the caller already holds `copy`, avoiding
+/// redundant `host_copy` locks and `GetDesc()` calls on the recording path.
+pub(crate) fn upload_copy(list: &HostList, resource: This, copy: &Arc<crate::resource::HostTexture>) {
+    if copy.host_written.load(std::sync::atomic::Ordering::Acquire) {
+        #[cfg(feature = "diagnostics")]
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            static SEEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+            if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(resource as usize) {
+                let memory = crate::resource::texture_memory(resource).map(|(m, _)| m);
+                // SAFETY: a live resource.
+                let desc = unsafe { copy.texture.GetDesc() };
+                tracing::debug!(?resource, ?memory, ?desc, "a sampled texture keeps what the host copied into it: not uploaded from title memory");
+            }
+        }
+        return;
+    }
+    if !list.first_use(copy.texture.as_raw() as usize) {
+        return;
+    }
+    if let Some(staging) = staging(resource, &copy.texture) {
+        list.defer_texture(staging, copy.clone());
+    }
 }
 
 /// Records into `list` the copy of `buffer` (laid out as `staging` says)

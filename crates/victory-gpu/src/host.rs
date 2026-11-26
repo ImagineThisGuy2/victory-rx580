@@ -1154,6 +1154,10 @@ pub(crate) struct HostList {
     /// The draw or dispatch being recorded runs a program using title
     /// memory ([`HostList::writer_uses_memory`]).
     memory_writer: std::sync::atomic::AtomicBool,
+    /// Monotonically bumped on reset, title-memory writes (`defer_copy`/`defer`),
+    /// and any actual texture state transition or depth-twin route so
+    /// `draw::State`'s per-list `readable_seen` cache invalidates safely.
+    state_epoch: std::sync::atomic::AtomicU64,
     /// The list that runs those transitions just before this one.
     prelude: (Mutex<ID3D12CommandAllocator>, ID3D12GraphicsCommandList),
     /// Prelude recordings since `prelude.0` was created.
@@ -1652,6 +1656,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Raw COM pointers already in `kept`, so repeated draws in the same list
+    /// skip redundant `QueryInterface`/`AddRef`/`Release` in [`HostList::keep`].
+    kept_ptrs: std::collections::HashSet<usize>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize)>,
@@ -1799,6 +1806,7 @@ impl Host {
                 rebind: false.into(),
                 ours: false.into(),
                 memory_writer: false.into(),
+                state_epoch: std::sync::atomic::AtomicU64::new(1),
                 prelude: (Mutex::new(prelude_allocator), prelude),
                 prelude_resets: std::sync::atomic::AtomicU64::new(0),
                 detached: false.into(),
@@ -2712,6 +2720,7 @@ impl HostList {
     fn reset_inner(&self, force_renew: bool) {
         self.list.clear();
         self.detached.store(false, Ordering::Relaxed);
+        self.state_epoch.fetch_add(1, Ordering::Relaxed);
         *self.deferred() = Deferred::default();
         let states_len = {
             let mut s = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -2824,14 +2833,69 @@ impl HostList {
         // One host texture for the whole move (`crate::resource::evict` may
         // give it up meanwhile; this list then holds it).
         let copy = crate::resource::host_copy(resource)?;
-        let texture = copy.texture.clone();
         if let Some(Some(twin)) = copy.twin.get()
             && crate::twin::route(self, &copy, twin, wanted)
         {
+            self.state_epoch.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let wanted = legal_state(&texture, wanted);
-        self.track(&copy, wanted).map(|before| (texture, before))
+        let wanted = legal_for(copy.desc_flags, wanted);
+        self.track(&copy, wanted).map(|before| {
+            self.state_epoch.fetch_add(1, Ordering::Relaxed);
+            (copy.texture.clone(), before)
+        })
+    }
+
+    /// Ensures host texture `copy` is in `wanted` state in this list, emitting
+    /// a barrier only on an actual state change and avoiding `host_copy`,
+    /// `GetDesc()`, and `ID3D12Resource::clone()` on the common no-op path.
+    /// Returns `false` if the texture has a depth twin (not safe to cache in
+    /// `draw::State::readable_seen`).
+    pub(crate) fn ensure_state_copy(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> bool {
+        if let Some(Some(twin)) = copy.twin.get() {
+            if crate::twin::route(self, copy, twin, wanted) {
+                self.state_epoch.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            let legal = legal_for(copy.desc_flags, wanted);
+            if let Some(before) = self.track(copy, legal) {
+                self.state_epoch.fetch_add(1, Ordering::Relaxed);
+                let barrier = transition(
+                    &copy.texture,
+                    D3D12_RESOURCE_STATES(before as i32),
+                    D3D12_RESOURCE_STATES(legal as i32),
+                );
+                // SAFETY: an open list and a live texture.
+                unsafe { self.list.barriers(&[barrier]) };
+            }
+            return false;
+        }
+        let legal = legal_for(copy.desc_flags, wanted);
+        if let Some(before) = self.track(copy, legal) {
+            self.state_epoch.fetch_add(1, Ordering::Relaxed);
+            let barrier = transition(
+                &copy.texture,
+                D3D12_RESOURCE_STATES(before as i32),
+                D3D12_RESOURCE_STATES(legal as i32),
+            );
+            // SAFETY: an open list and a live texture.
+            unsafe { self.list.barriers(&[barrier]) };
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn state_epoch(&self) -> u64 {
+        self.state_epoch.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn is_memory_writer(&self) -> bool {
+        self.memory_writer.load(Ordering::Relaxed)
     }
 
     /// The list's state for host texture `copy` becomes `wanted` (a legal
@@ -2862,8 +2926,9 @@ impl HostList {
         copy: &std::sync::Arc<crate::resource::HostTexture>,
         wanted: u32,
     ) -> Option<D3D12_RESOURCE_BARRIER> {
-        let wanted = legal_state(&copy.texture, wanted);
+        let wanted = legal_for(copy.desc_flags, wanted);
         let before = self.track(copy, wanted)?;
+        self.state_epoch.fetch_add(1, Ordering::Relaxed);
         Some(transition(
             &copy.texture,
             D3D12_RESOURCE_STATES(before as i32),
@@ -3080,6 +3145,7 @@ impl HostList {
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
+        self.state_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -3366,10 +3432,16 @@ impl HostList {
         Some(made)
     }
 
-    /// Keeps `object` alive until the list is reset.
+    /// Keeps `object` alive until the list is reset (deduplicated per raw
+    /// pointer so repeated draws skip COM `QueryInterface`/`AddRef`/`Release`).
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let ptr = object.as_raw() as usize;
+        let mut deferred = self.deferred();
+        if !deferred.kept_ptrs.insert(ptr) {
+            return;
+        }
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
-            self.deferred().kept.push(object);
+            deferred.kept.push(object);
         }
     }
 
@@ -3386,6 +3458,7 @@ impl HostList {
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
+        self.state_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -4339,24 +4412,44 @@ impl Meter {
                         .collect();
                     tracing::info!("recording_ops (top): {}", top.join(" | "));
                 }
+                let ind_steps = crate::copystat::take_indirect_steps();
+                if !ind_steps.is_empty() {
+                    let parts: Vec<String> = ind_steps
+                        .iter()
+                        .map(|&(name, calls, ns)| {
+                            let us = if calls > 0 { ns as f64 / 1e3 / calls as f64 } else { 0.0 };
+                            format!(
+                                "{name} {:.0}x {:.1}ms ({us:.1}us)",
+                                calls as f64 / copy_frames,
+                                ns as f64 / 1e6 / copy_frames
+                            )
+                        })
+                        .collect();
+                    tracing::info!("indirect_ops: {}", parts.join(" | "));
+                }
                 let mirror_fast = crate::descriptor::host::take_mirror_fast();
+                let (readable_fast, window_hits, window_fills) = crate::draw::take_fast_stats();
                 crate::list::thin::line(copy_frames);
                 if jb_in > 0
                     || sip_scanned > 0
                     || skip_tabled > 0
                     || of_sent > 0
                     || mirror_fast > 0
+                    || readable_fast > 0
+                    || window_hits > 0
                     || crate::live::safe_copy()
                     || crate::live::async_submit()
                     || crate::live::skip_draw_tables()
                     || crate::live::one_flight()
                     || crate::live::present_queue()
                     || crate::live::fast_record()
+                    || !crate::live::indirect_clamp()
+                    || crate::live::indirect_window()
                     || crate::live::thin()
                 {
                     tracing::info!(
                         "fps4: safe_copy={} sync_in_place={} ({:.0}/{:.0} slots/f) skip_draw_tables={} ({:.0}/f) \
-                         join_barriers={} ({:.0}->{:.0}/f) async_submit={} one_flight={} (sent {:.1}/f done {:.1}/f prewarm {:.1}/f {:.1}ms) present_queue={} fast_record={} (mirror_fast {:.0}/f) thin={}",
+                         join_barriers={} ({:.0}->{:.0}/f) async_submit={} one_flight={} (sent {:.1}/f done {:.1}/f prewarm {:.1}/f {:.1}ms) present_queue={} fast_record={} (mirror_fast {:.0}/f readable_fast {:.0}/f) indirect_clamp={} indirect_window={} ({:.0}/{:.0}/f) thin={}",
                         u8::from(crate::live::safe_copy()),
                         u8::from(crate::live::sync_in_place()),
                         sip_changed as f64 / copy_frames,
@@ -4375,6 +4468,11 @@ impl Meter {
                         u8::from(crate::live::present_queue()),
                         u8::from(crate::live::fast_record()),
                         mirror_fast as f64 / copy_frames,
+                        readable_fast as f64 / copy_frames,
+                        u8::from(crate::live::indirect_clamp()),
+                        u8::from(crate::live::indirect_window()),
+                        window_hits as f64 / copy_frames,
+                        window_fills as f64 / copy_frames,
                         u8::from(crate::live::thin()),
                     );
                 }

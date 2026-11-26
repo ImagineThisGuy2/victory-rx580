@@ -1288,6 +1288,30 @@ impl HostHeap {
         }
     }
 
+    /// Lock-free check (`fast_record=1`): returns the packed view `key` if host
+    /// slot `index` is already mirrored from the exact record at `handle`
+    /// without locking `VIEWS` or cloning `View`.
+    #[inline]
+    pub(crate) fn mirror_fast_key(&self, index: u32, handle: u64) -> Option<u64> {
+        if index >= self.count || !fast_record() {
+            return None;
+        }
+        if let Some(slot) = self.tabled.get(index as usize) {
+            slot.store(frame_stamp(), std::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if tag == VIEW_TAG
+            && key != 0
+            && self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
+        {
+            MIRROR_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(key);
+        }
+        None
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their

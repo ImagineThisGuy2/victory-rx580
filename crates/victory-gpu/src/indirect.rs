@@ -168,6 +168,77 @@ fn clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// Parses `VICTORY_INDIRECT_CLAMP`: enabled by default; explicit `"0"`,
+/// `"false"`, `"no"`, or `"off"` (ASCII case-insensitive) bypasses the
+/// argument-clamp compute pass so `ExecuteIndirect` reads the title's
+/// argument buffer directly (ported from `ka1/main 5805143d`).
+pub(crate) fn parse_clamp_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let Some(text) = value.to_str() else {
+        return true;
+    };
+    let trimmed = text.trim();
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off"))
+}
+
+/// Whether indirect arguments are copied and clamped by our compute shader
+/// before `ExecuteIndirect` (`VICTORY_INDIRECT_CLAMP=0` / live
+/// `indirect_clamp=0` disables it).
+pub(crate) fn clamp_enabled() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::indirect_clamp()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| parse_clamp_enabled(std::env::var_os("VICTORY_INDIRECT_CLAMP").as_deref()))
+    }
+}
+
+/// Minimum byte stride of one indirect argument record of `kind`.
+fn min_stride(kind: u32) -> Option<u32> {
+    match kind {
+        0 => Some(16), // DrawInstanced
+        1 => Some(20), // DrawIndexedInstanced
+        2 | 10 => Some(12), // Dispatch / DispatchMesh
+        _ => None,
+    }
+}
+
+/// Validates record alignment and returns the byte size `stride * records`.
+pub(crate) fn validate_layout(
+    (kind, stride, records): (u32, u32, u32),
+    src_offset: u64,
+    count_offset: Option<u64>,
+) -> Option<u64> {
+    let min = min_stride(kind)?;
+    if stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
+        return None;
+    }
+    if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
+        return None;
+    }
+    let bytes = u64::from(stride).checked_mul(u64::from(records.max(1)))?;
+    if bytes > u64::from(u32::MAX) {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Ensures earlier compute writes to indirect argument/count buffers are
+/// visible before a direct (unclamped) `ExecuteIndirect`, without running
+/// the clamp compute shader or invalidating compute pipeline state.
+pub(crate) fn wait_direct(list: &HostList) {
+    // SAFETY: an open command list; global UAV barrier has no resource hazards.
+    unsafe { list.list.ResourceBarrier(&[uav_barrier()]) };
+}
+
 /// Whether a record that does not fit in what is left of its list's budget
 /// takes the rest (`VICTORY_INDIRECT_REST=0` or live `indirect_rest=0`: it
 /// runs empty alone and later valid records in the same list still run).
@@ -316,6 +387,34 @@ mod tests {
             return; // no host GPU here
         }
         assert!(super::clamp().is_some());
+    }
+
+    #[test]
+    fn parse_clamp_enabled_defaults_on_and_respects_explicit_disable() {
+        use std::ffi::OsStr;
+        assert!(super::parse_clamp_enabled(None));
+        for on in ["", "1", " 1 ", "true", "TRUE", "yes", "on"] {
+            assert!(
+                super::parse_clamp_enabled(Some(OsStr::new(on))),
+                "{on:?} must keep indirect clamp enabled"
+            );
+        }
+        for off in ["0", " 0 ", "false", "FALSE", "no", "NO", "off", "OFF"] {
+            assert!(
+                !super::parse_clamp_enabled(Some(OsStr::new(off))),
+                "{off:?} must disable indirect clamp"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_layout_rejects_misaligned_or_overflowing_direct_arguments() {
+        assert_eq!(super::validate_layout((0, 16, 4), 0, None), Some(64));
+        assert_eq!(super::validate_layout((10, 12, 8), 16, Some(4)), Some(96));
+        assert_eq!(super::validate_layout((0, 12, 1), 0, None), None);
+        assert_eq!(super::validate_layout((0, 16, 1), 2, None), None);
+        assert_eq!(super::validate_layout((0, 16, 1), 0, Some(2)), None);
+        assert_eq!(super::validate_layout((0, 16, u32::MAX), 0, None), None);
     }
 
     /// Clamps `records` records of `kind`, filled by repeating `words`,

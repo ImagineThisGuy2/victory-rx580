@@ -23,7 +23,9 @@
 //! - `one_flight` = `0` | `1` (non-blocking Host::execute with 1 flight in air + landing thread copy-back)
 //! - `present_queue` = `0` | `1` (queue PresentX on worker lane with frames_most=1 so next frame overlaps)
 //! - `fast_record` = `0` | `1` (lock-free HostHeap::mirror fast path via made_fast atomics)
-//! - `thin` = `0` | `1` (thin command lists: record args to word stream, translate on worker threads)
+//! - `indirect_clamp` = `0` | `1` (clamp ExecuteIndirect arguments on GPU; default 1, 0 = bypass)
+//! - `indirect_window` = `0` | `1` (clamp consecutive single-record indirect draws in one window; default 0)
+//! - `thin` = startup-only via `VICTORY_THIN=1` (live toggle ignored to avoid reset race)
 //! - `shot` = `1` (saves `live_<n>_<settings>.png` on the next present and resets to `shot=0`)
 
 use std::path::PathBuf;
@@ -51,6 +53,7 @@ static INDIRECT_REST: AtomicU32 = AtomicU32::new(1);
 static MESH_TEST: AtomicU32 = AtomicU32::new(0);
 static SHOW_AFTER: AtomicBool = AtomicBool::new(false);
 static SKIP_SHADERS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SKIP_SHADERS_GEN: AtomicU64 = AtomicU64::new(1);
 static SKIP_SHADERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static SKIP_SHADERS_COUNT: AtomicU64 = AtomicU64::new(0);
 static GUARD_REST_US: AtomicU64 = AtomicU64::new(3000);
@@ -66,6 +69,8 @@ static SKIP_DRAW_TABLES: AtomicBool = AtomicBool::new(false);
 static ONE_FLIGHT: AtomicBool = AtomicBool::new(false);
 static PRESENT_QUEUE: AtomicBool = AtomicBool::new(false);
 static FAST_RECORD: AtomicBool = AtomicBool::new(false);
+static INDIRECT_CLAMP: AtomicBool = AtomicBool::new(true);
+static INDIRECT_WINDOW: AtomicBool = AtomicBool::new(false);
 static THIN: AtomicBool = AtomicBool::new(false);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -167,6 +172,13 @@ pub(crate) fn init() {
         let fast_record = std::env::var("VICTORY_FAST_RECORD")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         FAST_RECORD.store(fast_record, Relaxed);
+        let indirect_clamp = crate::indirect::parse_clamp_enabled(
+            std::env::var_os("VICTORY_INDIRECT_CLAMP").as_deref(),
+        );
+        INDIRECT_CLAMP.store(indirect_clamp, Relaxed);
+        let indirect_window = std::env::var("VICTORY_INDIRECT_WINDOW")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        INDIRECT_WINDOW.store(indirect_window, Relaxed);
         let thin = std::env::var("VICTORY_THIN")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         THIN.store(thin, Relaxed);
@@ -251,6 +263,12 @@ pub(crate) fn show_after() -> bool {
 
 pub(crate) fn skip_shaders_active() -> bool {
     SKIP_SHADERS_ACTIVE.load(Relaxed)
+}
+
+/// Monotonically increasing generation bumped whenever live `skip_shaders`
+/// changes, so `Pipeline` can cache its match status with lock-free atomics.
+pub(crate) fn skip_shaders_gen() -> u64 {
+    SKIP_SHADERS_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// First shader hash matching the live `skip_shaders` list (8..=16 hex prefix or full hash).
@@ -351,6 +369,16 @@ pub(crate) fn present_queue() -> bool {
 pub(crate) fn fast_record() -> bool {
     init();
     FAST_RECORD.load(Relaxed)
+}
+
+pub(crate) fn indirect_clamp() -> bool {
+    init();
+    INDIRECT_CLAMP.load(Relaxed)
+}
+
+pub(crate) fn indirect_window() -> bool {
+    init();
+    INDIRECT_WINDOW.load(Relaxed)
 }
 
 pub(crate) fn thin() -> bool {
@@ -548,6 +576,7 @@ fn apply_text(text: &str) -> bool {
                         SKIP_SHADERS_ACTIVE.store(!next.is_empty(), Relaxed);
                         *cur = next;
                         drop(cur);
+                        SKIP_SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                         tracing::info!("live: skip_shaders={summary} applied");
                     }
                 } else {
@@ -684,11 +713,34 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid fast_record ignored");
                 }
             }
+            "indirect_clamp" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = INDIRECT_CLAMP.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: indirect_clamp={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid indirect_clamp ignored");
+                }
+            }
+            "indirect_window" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = INDIRECT_WINDOW.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: indirect_window={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid indirect_window ignored");
+                }
+            }
             "thin" => {
                 if let Some(next) = parse_bool(val) {
-                    let prev = THIN.swap(next, Relaxed);
-                    if prev != next {
-                        tracing::info!("live: thin={} applied", u8::from(next));
+                    if next != THIN.load(Relaxed) {
+                        tracing::warn!(
+                            requested = u8::from(next),
+                            active = u8::from(THIN.load(Relaxed)),
+                            "live: thin is startup-only (set VICTORY_THIN=1 before launch); ignoring live toggle"
+                        );
                     }
                 } else {
                     tracing::warn!(value = val, "live: invalid thin ignored");
@@ -902,7 +954,7 @@ mod tests {
         assert_eq!(parse_mesh_batch("99"), None);
 
         apply_text(
-            "safe_copy=1\nsync_in_place=1\njoin_barriers=1\nasync_submit=1\nskip_draw_tables=1\none_flight=1\npresent_queue=1\n",
+            "safe_copy=1\nsync_in_place=1\njoin_barriers=1\nasync_submit=1\nskip_draw_tables=1\none_flight=1\npresent_queue=1\nindirect_clamp=0\nindirect_window=1\nthin=1\n",
         );
         assert!(
             safe_copy()
@@ -912,9 +964,12 @@ mod tests {
                 && skip_draw_tables()
                 && one_flight()
                 && present_queue()
+                && !indirect_clamp()
+                && indirect_window()
+                && !thin()
         );
         apply_text(
-            "safe_copy=0\nsync_in_place=0\njoin_barriers=0\nasync_submit=0\nskip_draw_tables=0\none_flight=0\npresent_queue=0\n",
+            "safe_copy=0\nsync_in_place=0\njoin_barriers=0\nasync_submit=0\nskip_draw_tables=0\none_flight=0\npresent_queue=0\nindirect_clamp=1\nindirect_window=0\n",
         );
         assert!(
             !safe_copy()
@@ -924,6 +979,8 @@ mod tests {
                 && !skip_draw_tables()
                 && !one_flight()
                 && !present_queue()
+                && indirect_clamp()
+                && !indirect_window()
         );
 
         let src = "# comment\ngi_standin=0.25\nshot=1\nindirect_rest=0\n";

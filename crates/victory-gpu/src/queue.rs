@@ -122,15 +122,22 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         {
             let mut held = held();
+            let mut thin_batch: Vec<std::sync::Arc<crate::list::thin::Recording>> = Vec::new();
             for &l in lists {
                 if let Some(recording) = crate::list::thin::take_submitted(l) {
-                    held.push(this as usize, Item::Thin(recording));
+                    thin_batch.push(recording);
                 } else {
+                    if !thin_batch.is_empty() {
+                        held.push(this as usize, Item::Thin(std::mem::take(&mut thin_batch)));
+                    }
                     for segment in crate::list::segments(l) {
                         let waits = segment.waits();
                         held.push(this as usize, Item::Segment(segment, waits));
                     }
                 }
+            }
+            if !thin_batch.is_empty() {
+                held.push(this as usize, Item::Thin(thin_batch));
             }
             account().submissions += 1;
         }
@@ -174,7 +181,7 @@ struct QueuedPresent {
 type Holding = crate::hold::Held<
     std::sync::Arc<crate::host::HostList>,
     QueuedPresent,
-    std::sync::Arc<crate::list::thin::Recording>,
+    Vec<std::sync::Arc<crate::list::thin::Recording>>,
 >;
 
 #[cfg(windows)]
@@ -359,17 +366,22 @@ fn async_worker_loop() {
                             "held work runs without its waits after {VALVE:?} (safety valve)"
                         );
                     }
-                    h.take_ready(&read, &fence, &|r| r.done())
+                    h.take_ready(&read, &fence, &|batch| batch.iter().all(|r| r.done()))
                 };
                 let check_elapsed = step_start.elapsed();
                 match step {
                     crate::hold::ReadyStep::None => {
                         let draining = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner()).drainers > 0;
                         if draining
-                            && let Some(pending) = held()
-                                .first_pending_thin(&|r: &std::sync::Arc<crate::list::thin::Recording>| r.done())
+                            && let Some(pending) = held().first_pending_thin(
+                                &|batch: &Vec<std::sync::Arc<crate::list::thin::Recording>>| {
+                                    batch.iter().all(|r| r.done())
+                                },
+                            )
                         {
-                            pending.wait();
+                            for r in &pending {
+                                r.wait();
+                            }
                             continue;
                         }
                         break;
@@ -382,7 +394,10 @@ fn async_worker_loop() {
                         if unknown > 0 {
                             account().unknown += unknown;
                         }
-                        let segs = crate::list::thin::take_segments(&thin);
+                        let mut segs = Vec::new();
+                        for rec in &thin {
+                            segs.extend(crate::list::thin::take_segments(rec));
+                        }
                         if !segs.is_empty() {
                             let mut h = held();
                             h.push_front(
@@ -503,10 +518,13 @@ fn pump(held: &mut Holding, why: Why) {
     if held.is_empty() {
         return;
     }
-    // Unfold any leftover thin items (e.g. right after live `thin=1 -> 0`).
+    // Unfold any leftover thin items synchronously.
     while let Some((q, thin)) = held.pop_head_thin() {
-        thin.wait();
-        let segs = crate::list::thin::take_segments(&thin);
+        let mut segs = Vec::new();
+        for rec in &thin {
+            rec.wait();
+            segs.extend(crate::list::thin::take_segments(rec));
+        }
         if !segs.is_empty() {
             held.push_front(
                 q,

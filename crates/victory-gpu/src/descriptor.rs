@@ -584,6 +584,12 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     (*current == generation).then(|| view.clone())
 }
 
+/// The view of a packed `(generation << 32 | index)` key, if still current.
+#[cfg(windows)]
+pub(crate) fn view_at_key(key: u64) -> Option<View> {
+    view_at(key as u32, (key >> 32) as u32)
+}
+
 /// For each record (tag, index, generation): whether it names a view that
 /// is current, as [`view_at`] would find it (one read lock for them all).
 fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
