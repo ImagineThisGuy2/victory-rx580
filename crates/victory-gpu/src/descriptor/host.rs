@@ -5,12 +5,12 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::{VIEW_TAG, View, view_at, views_current};
+use super::{VIEW_TAG, View, entries_current, view_at, views_current};
 use crate::host::host;
 
 pub(crate) struct HostHeap {
@@ -24,7 +24,7 @@ pub(crate) struct HostHeap {
     dynamic: u32,
     sampler: bool,
     /// The record (view index and generation) each slot was last made from.
-    made: Mutex<Vec<u64>>,
+    made: RwLock<Vec<u64>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -393,7 +393,7 @@ impl HostHeap {
             count,
             dynamic: extra,
             sampler,
-            made: Mutex::new(vec![0; count as usize]),
+            made: RwLock::new(vec![0; count as usize]),
             kept: Mutex::new(vec![None; (count + extra) as usize]),
             next: Mutex::new((0, vec![false; extra as usize])),
             pairs: Mutex::new((count + extra, Vec::new())),
@@ -747,7 +747,7 @@ impl HostHeap {
             let (buffer, data) = host()?.upload_buffer(u64::from(self.count) * 16)?;
             crate::host::name(&buffer, || "view addresses".into());
             let data = data as usize;
-            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            let made = self.made.read().unwrap_or_else(|e| e.into_inner());
             for (i, &key) in made.iter().enumerate() {
                 let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
                 write_address(data, i, view.as_ref());
@@ -842,7 +842,7 @@ impl HostHeap {
             (first..last).map(|i| unsafe { (at(i) as *const [u32; 3]).read_unaligned() }).collect();
         let current = views_current(&records);
         let stale: Vec<u32> = {
-            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            let made = self.made.read().unwrap_or_else(|e| e.into_inner());
             (first..last)
                 .zip(records.iter().zip(current))
                 .filter(|&(i, (&[_, view, generation], current))| match made.get(i as usize) {
@@ -855,6 +855,104 @@ impl HostHeap {
         };
         for i in stale {
             self.mirror(i, at(i), false);
+        }
+    }
+
+    /// Parallel heap sync across dirty `(from, to)` page slices: reads each
+    /// page into a copy via `read_into`, skips empty slots (`tag != VIEW_TAG`
+    /// and `made[i] == 0`) without touching `VIEWS`, checks only tagged slots
+    /// under `VIEWS.read()`, and mirrors the stale slots.
+    pub(crate) fn sync_pages(&self, pages: &[(usize, usize)], start: u64, step: u64, count: u32) {
+        let scan_chunk = |chunk: &[(usize, usize)]| -> (u64, Vec<u32>) {
+            let mut page_bytes = Vec::new();
+            let mut tagged: Vec<(u32, u32, u32)> = Vec::new();
+            let mut stale = Vec::new();
+            let mut looked = 0u64;
+            for &(from, to) in chunk {
+                let len = to - from;
+                page_bytes.resize(len, 0);
+                if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                    continue;
+                }
+                let first = ((from as u64 - start) / step) as u32;
+                let last = ((to as u64 - start).div_ceil(step)).min(u64::from(count)) as u32;
+                if first >= last {
+                    continue;
+                }
+                looked += u64::from(last - first);
+                tagged.clear();
+                {
+                    let made = self.made.read().unwrap_or_else(|e| e.into_inner());
+                    for i in first..last {
+                        let slot_addr = (start + u64::from(i) * step) as usize;
+                        let [tag, view, generation] = if slot_addr >= from && slot_addr + 12 <= to {
+                            let off = slot_addr - from;
+                            let b = &page_bytes[off..off + 12];
+                            [
+                                u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                                u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                                u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                            ]
+                        } else {
+                            // SAFETY: record straddling page boundary on mapped heap.
+                            unsafe { (slot_addr as *const [u32; 3]).read_unaligned() }
+                        };
+                        let m = made.get(i as usize).copied();
+                        if tag != VIEW_TAG {
+                            if m.is_none_or(|v| v != 0) {
+                                stale.push(i);
+                            }
+                        } else {
+                            tagged.push((i, view, generation));
+                        }
+                    }
+                }
+                if !tagged.is_empty() {
+                    let pairs: Vec<(u32, u32)> = tagged.iter().map(|&(_, v, g)| (v, g)).collect();
+                    let current = entries_current(&pairs);
+                    let made = self.made.read().unwrap_or_else(|e| e.into_inner());
+                    for (&(i, view, generation), cur) in tagged.iter().zip(current) {
+                        let need = match made.get(i as usize) {
+                            Some(&m) if cur => m != (u64::from(generation) << 32 | u64::from(view)),
+                            Some(&m) => m != 0,
+                            None => true,
+                        };
+                        if need {
+                            stale.push(i);
+                        }
+                    }
+                }
+            }
+            (looked, stale)
+        };
+
+        const CHUNK: usize = 4;
+        let stale: Vec<u32> = if pages.len() >= CHUNK * 2 {
+            let chunks: Vec<&[(usize, usize)]> = pages.chunks(CHUNK).collect();
+            let results: Vec<Mutex<(u64, Vec<u32>)>> =
+                (0..chunks.len()).map(|_| Mutex::new((0, Vec::new()))).collect();
+            crate::texture::in_parallel(chunks.len(), |c| {
+                let res = scan_chunk(chunks[c]);
+                *results[c].lock().unwrap_or_else(|e| e.into_inner()) = res;
+            });
+            let mut all = Vec::new();
+            for r in results {
+                let (looked, s) = r.into_inner().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::SyncSlots, looked);
+                let _ = looked;
+                all.extend(s);
+            }
+            all
+        } else {
+            let (looked, s) = scan_chunk(pages);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::SyncSlots, looked);
+            let _ = looked;
+            s
+        };
+        for i in stale {
+            self.mirror(i, start + u64::from(i) * step, false);
         }
     }
 
@@ -881,8 +979,21 @@ impl HostHeap {
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // Fast read-only check when slot is already up to date (avoids write lock).
+        if let Some(ref view) = view {
+            let made = self.made.read().unwrap_or_else(|e| e.into_inner());
+            if made[index as usize] == key
+                && !(for_draw
+                    && is_texture(view)
+                    && self.kept.lock().unwrap_or_else(|e| e.into_inner())[index as usize].is_none())
+            {
+                return Some(view.clone());
+            }
+        } else if self.made.read().unwrap_or_else(|e| e.into_inner())[index as usize] == 0 {
+            return None;
+        }
+        let mut made = self.made.write().unwrap_or_else(|e| e.into_inner());
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -920,7 +1031,7 @@ impl HostHeap {
             // binding and writing views wait on (run evict5).
             drop(made);
             prepare(&view);
-            made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            made = self.made.write().unwrap_or_else(|e| e.into_inner());
             // The title may have written another record there meanwhile (and
             // another thread made it): that one is the slot's.
             // SAFETY: as above.
@@ -983,7 +1094,7 @@ impl HostHeap {
         for (index, handle, key) in items {
             let cur_key = self
                 .made
-                .lock()
+                .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(index as usize)
                 .copied()
@@ -1014,7 +1125,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let key = *self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize)?;
+        let key = *self.made.read().unwrap_or_else(|e| e.into_inner()).get(index as usize)?;
         // A view the host could not make leaves a null view, its record
         // noted all the same; it keeps no resource.
         let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).is_some_and(Option::is_some);
@@ -1052,7 +1163,7 @@ impl HostHeap {
                 })
                 .collect()
         };
-        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = self.made.read().unwrap_or_else(|e| e.into_inner());
         for index in slots {
             let key = made.get(index as usize).copied().unwrap_or(0);
             let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
@@ -1081,7 +1192,7 @@ impl HostHeap {
     /// The view of slot `index` if it is a placed texture's left without a
     /// host view (made when read).
     pub(crate) fn unmade_placed(&self, index: u32) -> Option<View> {
-        let key = *self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize)?;
+        let key = *self.made.read().unwrap_or_else(|e| e.into_inner()).get(index as usize)?;
         let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten()?;
         let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).is_some_and(Option::is_some);
         (is_placed_texture(&view) && !kept).then_some(view)
@@ -1090,7 +1201,7 @@ impl HostHeap {
     /// A shader read slot `index` through the heap: the texture it views
     /// was used now.
     pub(crate) fn stamp_read(&self, index: u32) {
-        let key = self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).copied().unwrap_or(0);
+        let key = self.made.read().unwrap_or_else(|e| e.into_inner()).get(index as usize).copied().unwrap_or(0);
         let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else {
             return;
         };
@@ -1105,7 +1216,7 @@ impl HostHeap {
     /// Whether slot `index` was made from a record (tests).
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {
-        self.made.lock().unwrap_or_else(|e| e.into_inner())[index as usize] != 0
+        self.made.read().unwrap_or_else(|e| e.into_inner())[index as usize] != 0
     }
 
     /// Whether slot `index` holds a host view of a resource (tests).

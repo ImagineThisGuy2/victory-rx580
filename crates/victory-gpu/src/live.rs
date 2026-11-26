@@ -10,6 +10,10 @@
 //! - `mesh_test` = `all` | `skip` | `keep:<hex-digits>`
 //! - `show_after` = `0` | `1` (show neutral 1x1 grey until new texture's upload submission finishes)
 //! - `skip_shaders` = `` | `off` | `<hex>,<hex>,...` (live shader skip list; 8..=16 hex prefix or full hash)
+//! - `guard_rest` = `0` | `1` (3000 us) | `<microseconds>` (leave faulted guard page open during rest)
+//! - `open_one_view` = `0` | `1` (write fault opens faulting view only, leaving aliases read-only)
+//! - `same_records` = `0` | `1` (skip writing identical descriptor records onto guarded heap pages)
+//! - `declare_once` = `0` | `1` (deduplicate HostList::defer_gpu_write until title memory is written)
 //! - `shot` = `1` (saves `live_<n>_<settings>.png` on the next present and resets to `shot=0`)
 
 use std::path::PathBuf;
@@ -39,6 +43,10 @@ static SHOW_AFTER: AtomicBool = AtomicBool::new(false);
 static SKIP_SHADERS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SKIP_SHADERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static SKIP_SHADERS_COUNT: AtomicU64 = AtomicU64::new(0);
+static GUARD_REST_US: AtomicU64 = AtomicU64::new(3000);
+static OPEN_ONE_VIEW: AtomicBool = AtomicBool::new(true);
+static SAME_RECORDS: AtomicBool = AtomicBool::new(true);
+static DECLARE_ONCE: AtomicBool = AtomicBool::new(true);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -96,6 +104,20 @@ pub(crate) fn init() {
         let show_after = std::env::var("VICTORY_SHOW_AFTER")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         SHOW_AFTER.store(show_after, Relaxed);
+        let guard_rest_us = std::env::var("VICTORY_GUARD_REST")
+            .ok()
+            .and_then(|v| parse_guard_rest_us(&v))
+            .unwrap_or(3000);
+        GUARD_REST_US.store(guard_rest_us, Relaxed);
+        let open_one_view = std::env::var("VICTORY_OPEN_ONE_VIEW")
+            .map_or(true, |v| parse_bool(&v).unwrap_or(true));
+        OPEN_ONE_VIEW.store(open_one_view, Relaxed);
+        let same_records = std::env::var("VICTORY_SAME_RECORDS")
+            .map_or(true, |v| parse_bool(&v).unwrap_or(true));
+        SAME_RECORDS.store(same_records, Relaxed);
+        let declare_once = std::env::var("VICTORY_DECLARE_ONCE")
+            .map_or(true, |v| parse_bool(&v).unwrap_or(true));
+        DECLARE_ONCE.store(declare_once, Relaxed);
         let path = default_path();
         tracing::info!(path = %path.display(), "live tuning file watching");
         let _ = POLL.set(Mutex::new(PollState {
@@ -211,6 +233,26 @@ pub(crate) fn skip_shaders_summary() -> String {
     } else {
         pats.join(",")
     }
+}
+
+pub(crate) fn guard_rest_us() -> u64 {
+    init();
+    GUARD_REST_US.load(Relaxed)
+}
+
+pub(crate) fn open_one_view() -> bool {
+    init();
+    OPEN_ONE_VIEW.load(Relaxed)
+}
+
+pub(crate) fn same_records() -> bool {
+    init();
+    SAME_RECORDS.load(Relaxed)
+}
+
+pub(crate) fn declare_once() -> bool {
+    init();
+    DECLARE_ONCE.load(Relaxed)
 }
 
 /// Consumes a pending live screenshot request and returns `(name, fallback_dir)`.
@@ -409,6 +451,46 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid skip_shaders ignored (expect 8..=16 hex hashes)");
                 }
             }
+            "guard_rest" => {
+                if let Some(next) = parse_guard_rest_us(val) {
+                    let prev = GUARD_REST_US.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: guard_rest={next}us applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid guard_rest ignored");
+                }
+            }
+            "open_one_view" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = OPEN_ONE_VIEW.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: open_one_view={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid open_one_view ignored");
+                }
+            }
+            "same_records" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = SAME_RECORDS.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: same_records={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid same_records ignored");
+                }
+            }
+            "declare_once" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = DECLARE_ONCE.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: declare_once={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid declare_once ignored");
+                }
+            }
             "shot" => {
                 if parse_bool(val) == Some(true) {
                     SHOT_PENDING.store(true, Relaxed);
@@ -527,6 +609,15 @@ fn format_mesh_test(mode: u32) -> String {
         }
     }
     s
+}
+
+fn parse_guard_rest_us(s: &str) -> Option<u64> {
+    let t = s.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "0" | "off" | "false" | "no" => Some(0),
+        "1" | "on" | "true" | "yes" => Some(3000),
+        _ => t.parse::<u64>().ok().filter(|&us| us <= 100_000),
+    }
 }
 
 fn parse_skip_shaders(s: &str) -> Option<Vec<String>> {

@@ -21,6 +21,20 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCSTR, PCWSTR, s, w};
 
+/// Whether `HostList::defer_gpu_write` deduplicates identical ranges until a
+/// title write intervenes (`VICTORY_DECLARE_ONCE`, live `declare_once`, default on).
+fn declare_once() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::declare_once()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DECLARE_ONCE").is_none_or(|v| v != "0"))
+    }
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -1332,6 +1346,9 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize)>,
+    /// Buffer ranges already declared as GPU-written since the last title copy
+    /// (`VICTORY_DECLARE_ONCE`): `(shadow, address, len, marked, memory)`.
+    gpu_written: std::collections::HashSet<(usize, usize, usize, bool, bool)>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -2517,6 +2534,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.refreshed.clear();
+        deferred.gpu_written.clear();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -2556,7 +2574,20 @@ impl HostList {
         marked: bool,
     ) {
         let memory = self.memory_writer.load(Ordering::Relaxed);
-        self.deferred()
+        let mut deferred = self.deferred();
+        if declare_once() {
+            let key = (
+                std::sync::Arc::as_ptr(shadow) as usize,
+                address,
+                len,
+                marked,
+                memory,
+            );
+            if !deferred.gpu_written.insert(key) {
+                return;
+            }
+        }
+        deferred
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len, marked, memory));
     }
@@ -2777,8 +2808,10 @@ impl HostList {
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Run(Box::new(work)));
-        self.deferred().refreshed.clear();
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.refreshed.clear();
+        deferred.gpu_written.clear();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.

@@ -395,15 +395,7 @@ impl Shadow {
                 if host != old && crate::host::read_into((start + at) as *const u8, title) {
                     // Title memory with the GPU's bytes put in; the copy
                     // takes the title's bytes in turn.
-                    let mut changed = false;
-                    for ((t, h), o) in title.iter_mut().zip(host.iter_mut()).zip(old) {
-                        if *h != *o && *t != *h {
-                            *t = *h;
-                            changed = true;
-                        }
-                        *h = *t;
-                    }
-                    if changed {
+                    if merge_gpu_writes(title, host, old) {
                         let _writing = crate::watch::writing(start + at, n);
                         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
                         written += n;
@@ -478,15 +470,7 @@ impl Shadow {
             None => (*host != title[..]).then_some(host.as_ptr()),
             Some(before) => {
                 let before = &before[from - page..to - page];
-                let mut changed = false;
-                for ((t, h), b) in title.iter_mut().zip(host.iter_mut()).zip(before) {
-                    if *h != *b && *t != *h {
-                        *t = *h;
-                        changed = true;
-                    }
-                    *h = *t;
-                }
-                changed.then_some(title.as_ptr())
+                merge_gpu_writes(&mut title, host, before).then_some(title.as_ptr())
             }
         };
         if let Some(bytes) = written {
@@ -1713,4 +1697,106 @@ pub(crate) fn let_go_idle() {
     tracing::debug!(windows = gone.len(), bytes, "idle copies of loose title memory let go");
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| tracing::info!(windows = gone.len(), bytes, "idle copies of loose title memory let go (first time)"));
+}
+
+/// Merges GPU-written bytes from `host` (relative to pre-submission `old`) into
+/// `title`, and updates `host` to match the merged `title`. Returns true if any
+/// byte of `title` changed. Uses AVX2 (32 bytes/iter) when available.
+fn merge_gpu_writes(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
+    let len = title.len().min(host.len()).min(old.len());
+    #[cfg(target_arch = "x86_64")]
+    if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified at runtime above; slices have at least `len` bytes.
+        return unsafe { merge_gpu_writes_avx2(&mut title[..len], &mut host[..len], &old[..len]) };
+    }
+    merge_gpu_writes_scalar(&mut title[..len], &mut host[..len], &old[..len])
+}
+
+fn merge_gpu_writes_scalar(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
+    let mut changed = false;
+    for ((t, h), o) in title.iter_mut().zip(host.iter_mut()).zip(old) {
+        if *h != *o && *t != *h {
+            *t = *h;
+            changed = true;
+        }
+        *h = *t;
+    }
+    changed
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_gpu_writes_avx2(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
+    use std::arch::x86_64::*;
+    let len = title.len();
+    let chunks = len / 32;
+    let mut changed = false;
+    let t_base = title.as_mut_ptr();
+    let h_base = host.as_mut_ptr();
+    let o_base = old.as_ptr();
+    for i in 0..chunks {
+        let off = i * 32;
+        // SAFETY: `off + 32 <= len` for all three slices.
+        unsafe {
+            let tp = t_base.add(off).cast::<__m256i>();
+            let hp = h_base.add(off).cast::<__m256i>();
+            let op = o_base.add(off).cast::<__m256i>();
+            let h = _mm256_loadu_si256(hp);
+            let o = _mm256_loadu_si256(op);
+            let t = _mm256_loadu_si256(tp);
+            let eq_ho = _mm256_cmpeq_epi8(h, o);
+            if _mm256_movemask_epi8(eq_ho) == -1i32 {
+                // GPU wrote nothing in these 32 bytes; host takes title's bytes.
+                _mm256_storeu_si256(hp, t);
+            } else {
+                // Where h == o (mask 0xFF): take t; where h != o (mask 0x00): take h.
+                let merged = _mm256_blendv_epi8(h, t, eq_ho);
+                let eq_mt = _mm256_cmpeq_epi8(merged, t);
+                if _mm256_movemask_epi8(eq_mt) != -1i32 {
+                    changed = true;
+                    _mm256_storeu_si256(tp, merged);
+                }
+                _mm256_storeu_si256(hp, merged);
+            }
+        }
+    }
+    let tail = chunks * 32;
+    if tail < len {
+        changed |= merge_gpu_writes_scalar(&mut title[tail..], &mut host[tail..], &old[tail..]);
+    }
+    changed
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[test]
+    fn avx2_merge_matches_scalar_across_lengths() {
+        for &len in &[0usize, 1, 7, 31, 32, 33, 63, 64, 65, 257, 4096] {
+            let old: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) & 0xff) as u8).collect();
+            let mut host_a = old.clone();
+            let mut title_a = old.clone();
+            for i in 0..len {
+                if i % 5 == 0 {
+                    host_a[i] = host_a[i].wrapping_add(13); // GPU wrote
+                }
+                if i % 7 == 0 {
+                    title_a[i] = title_a[i].wrapping_add(29); // title wrote
+                }
+                if i % 11 == 0 {
+                    let v = old[i].wrapping_add(5);
+                    host_a[i] = v;
+                    title_a[i] = v; // both wrote same byte
+                }
+            }
+            let mut host_b = host_a.clone();
+            let mut title_b = title_a.clone();
+            let c_fast = merge_gpu_writes(&mut title_a, &mut host_a, &old);
+            let c_ref = merge_gpu_writes_scalar(&mut title_b, &mut host_b, &old);
+            assert_eq!(c_fast, c_ref, "changed flag mismatch at len={len}");
+            assert_eq!(title_a, title_b, "title mismatch at len={len}");
+            assert_eq!(host_a, host_b, "host mismatch at len={len}");
+        }
+    }
 }
