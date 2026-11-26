@@ -916,13 +916,9 @@ pub(crate) struct HostTexture {
     /// Its uploads from title memory (`crate::texture`), made on first use.
     pub(crate) staging: std::sync::Mutex<Option<std::sync::Arc<crate::texture::Staging>>>,
     /// Dense `watch::clean_bit` index of `staging`'s tracker once created
-    /// (`u32::MAX` while unmade/untracked, `STAGING_UNSUPPORTED` when staging
-    /// cannot be created), for lock-free clean skips in `bindless::uploads`.
+    /// (`u32::MAX` while unmade or untracked), for lock-free clean skips in
+    /// `bindless::uploads`.
     pub(crate) staging_clean_bit: std::sync::atomic::AtomicU32,
-    /// Set once `shared_texture` replaces this host texture in `MEMORY` with a
-    /// newer one (more uses or another format), so `current()` checks it in
-    /// one atomic load without locking `MEMORY` or computing `texture_layout`.
-    pub(crate) superseded: std::sync::atomic::AtomicBool,
     /// A depth texture's writable twin (`crate::twin`), made with its first
     /// unordered access view; `None` inside if it has none.
     pub(crate) twin: std::sync::OnceLock<Option<crate::twin::Twin>>,
@@ -970,7 +966,6 @@ impl HostTexture {
             mip_drop: 0,
             staging: std::sync::Mutex::new(None),
             staging_clean_bit: std::sync::atomic::AtomicU32::new(u32::MAX),
-            superseded: std::sync::atomic::AtomicBool::new(false),
             twin: std::sync::OnceLock::new(),
             bytes,
             used: false.into(),
@@ -988,25 +983,14 @@ impl HostTexture {
         self.desc_flags & 0x7 == 0
     }
 
-    /// Sentinel in `staging_clean_bit`: texture layout cannot be uploaded.
-    pub(crate) const STAGING_UNSUPPORTED: u32 = u32::MAX - 1;
-
-    /// Lock-free check: true iff this texture needs no upload check in
-    /// `bindless::uploads` (either staging is tracked & clean, or layout is
-    /// permanently unsupported).
+    /// Lock-free check: true iff a tracked `Staging` exists and its watched
+    /// title pages have not been modified since the last upload.
     #[inline]
-    pub(crate) fn staging_skip_upload(&self) -> bool {
+    pub(crate) fn staging_clean(&self) -> bool {
         let bit = self
             .staging_clean_bit
             .load(std::sync::atomic::Ordering::Acquire);
-        bit == Self::STAGING_UNSUPPORTED || (bit != u32::MAX && crate::watch::clean_bit(Some(bit)))
-    }
-
-    #[inline]
-    pub(crate) fn is_staging_unsupported(&self) -> bool {
-        self.staging_clean_bit
-            .load(std::sync::atomic::Ordering::Acquire)
-            == Self::STAGING_UNSUPPORTED
+        bit != u32::MAX && crate::watch::clean_bit(Some(bit))
     }
 
     /// The title used it now: a list of the title's names it, or a shader
@@ -1120,7 +1104,7 @@ pub(crate) fn texture_census() -> [[u64; 3]; 2] {
     let mut bytes = [[0; 3]; 2];
     let map = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     for t in map.iter().flat_map(|m| m.values()).filter_map(std::sync::Weak::upgrade) {
-        let gpu = usize::from(!t.title_written());
+        let gpu = usize::from(!crate::texture::title_written(&t.texture));
         let reach = if t.used.load(Relaxed) { 0 } else if t.viewed.load(Relaxed) { 1 } else { 2 };
         bytes[1 - gpu][reach] += t.bytes;
     }
@@ -1524,8 +1508,7 @@ fn shared_texture(
     let t = std::sync::Arc::new(t);
     if let Some(k) = key {
         remade(&k);
-        if let Some(old) = &live {
-            old.superseded.store(true, std::sync::atomic::Ordering::Release);
+        if live.is_some() {
             REPLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::debug!(?k, "a texture memory's host texture replaced by one with more uses or another format");
         }
@@ -1534,7 +1517,6 @@ fn shared_texture(
         }
         map.insert(k, std::sync::Arc::downgrade(&t));
     }
-    crate::descriptor::host::bump_texture_epoch();
     Some(t)
 }
 
@@ -1556,16 +1538,18 @@ fn takes(t: &HostTexture, d: &ResourceDesc) -> bool {
 }
 
 /// Whether `this`'s host texture is still its memory's (not replaced by one
-/// with more uses). Lock-free with respect to `MEMORY` (avoids `texture_layout`
-/// and global `MEMORY.lock()` on every placed-texture view lookup).
+/// with more uses).
 #[cfg(windows)]
 fn current(this: This) -> bool {
     let r = resource(this);
-    let guard = r.host.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_ref().and_then(|o| o.as_ref()) {
-        Some(h) => !h.superseded.load(std::sync::atomic::Ordering::Acquire),
-        None => true,
-    }
+    let made = r.host.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (Some(Some(h)), Some(k)) = (made, memory_key(r.data() as u64, &r.desc)) else {
+        return true;
+    };
+    let map = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|m| m.get(&k)?.upgrade())
+        .is_none_or(|live| std::sync::Arc::ptr_eq(&live, &h))
 }
 
 /// A host texture of host description `d` in GPU memory, castable to

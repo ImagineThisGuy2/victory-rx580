@@ -1027,7 +1027,27 @@ struct FindCache {
     entries: Vec<(u64, u64, Arc<Shadow>)>,
 }
 
-const FIND_CACHE_MAX: usize = 16;
+const FIND_CACHE_MAX: usize = 64;
+
+#[cfg(feature = "diagnostics")]
+static FIND_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+static EXACT_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_find_stats() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| FIND_STATS[i].swap(0, Relaxed))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_exact_stats() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| EXACT_STATS[i].swap(0, Relaxed))
+}
 
 thread_local! {
     static FIND_CACHE: std::cell::RefCell<FindCache> = const {
@@ -1064,6 +1084,8 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
         None
     });
     if cached.is_some() {
+        #[cfg(feature = "diagnostics")]
+        FIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return cached;
     }
     // Fast path under shared read lock (nearly every call during recording).
@@ -1104,6 +1126,8 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
                         cache.entries.insert(0, (safe_start, safe_end, shadow.clone()));
                     });
                 }
+                #[cfg(feature = "diagnostics")]
+                FIND_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Some(shadow);
             }
             Some((k, _)) => Some(*k),
@@ -1111,6 +1135,8 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
         }
     };
     let Some(key) = key else {
+        #[cfg(feature = "diagnostics")]
+        FIND_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return loose(address, end);
     };
     let mut map = buffers_write();
@@ -1254,14 +1280,20 @@ fn exact(address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
     {
         let guard = EXACT.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = guard.1.get(&(address, len, element)).and_then(std::sync::Weak::upgrade) {
+            #[cfg(feature = "diagnostics")]
+            EXACT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(shadow);
         }
     }
     let mut guard = EXACT.write().unwrap_or_else(|e| e.into_inner());
     let (prune_at, map) = &mut *guard;
     if let Some(shadow) = map.get(&(address, len, element)).and_then(std::sync::Weak::upgrade) {
+        #[cfg(feature = "diagnostics")]
+        EXACT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Some(shadow);
     }
+    #[cfg(feature = "diagnostics")]
+    EXACT_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Ring positions change every frame: entries die by the hundred.
     if map.len() >= *prune_at {
         map.retain(|_, w| w.strong_count() > 0);

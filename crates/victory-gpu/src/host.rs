@@ -4477,6 +4477,31 @@ impl Meter {
                         m_ns[5] as f64 / 1e6 / copy_frames,
                     );
                 }
+                let (p_cnt, p_ns) = crate::descriptor::host::take_prepare_diag();
+                let f_st = crate::shadow::take_find_stats();
+                let e_st = crate::shadow::take_exact_stats();
+                if p_cnt.iter().any(|&c| c > 0) || f_st.iter().any(|&c| c > 0) {
+                    tracing::info!(
+                        "prepare_diag: const={:.0}({:.1}ms) placed={:.0}({:.1}ms) tex={:.0}({:.1}ms) buf={:.0}({:.1}ms) \
+                         own={:.0} buf_cache[hit={:.0} miss={:.0}] find[tls={:.0} map={:.0} loose={:.0}] exact[hit={:.0} alloc={:.0}]",
+                        p_cnt[0] as f64 / copy_frames,
+                        p_ns[0] as f64 / 1e6 / copy_frames,
+                        p_cnt[1] as f64 / copy_frames,
+                        p_ns[1] as f64 / 1e6 / copy_frames,
+                        p_cnt[2] as f64 / copy_frames,
+                        p_ns[2] as f64 / 1e6 / copy_frames,
+                        p_cnt[3] as f64 / copy_frames,
+                        p_ns[3] as f64 / 1e6 / copy_frames,
+                        p_cnt[4] as f64 / copy_frames,
+                        p_cnt[5] as f64 / copy_frames,
+                        p_cnt[6] as f64 / copy_frames,
+                        f_st[0] as f64 / copy_frames,
+                        f_st[1] as f64 / copy_frames,
+                        f_st[2] as f64 / copy_frames,
+                        e_st[0] as f64 / copy_frames,
+                        e_st[1] as f64 / copy_frames,
+                    );
+                }
                 let mirror_fast = crate::descriptor::host::take_mirror_fast();
                 let (readable_fast, window_hits, window_fills) = crate::draw::take_fast_stats();
                 crate::list::thin::line(copy_frames);

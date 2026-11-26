@@ -307,18 +307,30 @@ pub(crate) fn uploads(
         for shard in &viewed.shards {
             let inner = shard.lock().unwrap_or_else(|e| e.into_inner());
             for (&r, (_, weak)) in &inner.textures {
-                // Fast lock-free rejections BEFORE touching `done` HashSet:
-                // 99%+ of heap textures are either idle or clean since last upload.
+                if !done.insert(r) {
+                    continue;
+                }
+                // Not made (given up, or never read): nothing to bring up.
                 let Some(texture) = weak.upgrade() else {
                     continue;
                 };
-                if !texture.used_recently()
-                    || texture.host_written.load(Relaxed)
-                    || texture.staging_skip_upload()
-                {
+                // Only what shaders read lately (the eviction pass's stamps):
+                // the heaps view thousands of textures a frame never reads, and
+                // bringing each up whenever its pages change re-uploaded about
+                // 4 GB in 30-46 world frames (runs evict2, noevict1).
+                // shortcut: a texture read again after a gap is brought up after
+                // the submission that read it, which can see bytes one refresh
+                // old (a slot the title rewrites is made fresh anyway); upload on
+                // the mark itself if that shows.
+                if !texture.used_recently() {
                     continue;
                 }
-                if !done.insert(r) {
+                // Its contents are the host's since a host copy wrote it.
+                if texture.host_written.load(Relaxed) {
+                    continue;
+                }
+                // Lock-free fast skip: already staged and clean since last upload.
+                if texture.staging_clean() {
                     continue;
                 }
                 if let Some(staging) = crate::texture::staging_for_copy(r as This, &texture)

@@ -855,10 +855,6 @@ pub(crate) fn staging_for_copy(
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
-        copy.staging_clean_bit.store(
-            crate::resource::HostTexture::STAGING_UNSUPPORTED,
-            std::sync::atomic::Ordering::Release,
-        );
         once!(
             ?desc,
             "texture contents without a console layout not uploaded"
@@ -866,10 +862,6 @@ pub(crate) fn staging_for_copy(
         return None;
     };
     if layout.desc.swizzle.xor() {
-        copy.staging_clean_bit.store(
-            crate::resource::HostTexture::STAGING_UNSUPPORTED,
-            std::sync::atomic::Ordering::Release,
-        );
         once!(?desc, "texture contents in an XOR mode not uploaded");
         return None;
     }
