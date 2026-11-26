@@ -57,6 +57,15 @@ impl Object {
             refs: AtomicU32::new(0),
         }
     }
+
+    /// Replaces this object's vtable pointer in place.
+    ///
+    /// # Safety
+    /// The caller must have exclusive access to `this` (e.g. inside `list::reset`).
+    pub(crate) unsafe fn set_table<const N: usize>(this: This, table: &'static Table<N>) {
+        // SAFETY: caller guarantees exclusive access to `this`.
+        unsafe { (*this.cast_mut()).functions = table.0.as_ptr() };
+    }
 }
 
 pub(crate) type This = *const Object;

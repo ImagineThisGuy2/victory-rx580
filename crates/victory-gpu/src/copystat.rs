@@ -115,10 +115,57 @@ pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
 }
 
-/// Notes one command-list recording call that began at `started`.
-pub(crate) fn recorded(started: std::time::Instant) {
+/// Per-operation breakdown of command-list recording calls (`recording_ops:` line).
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub(crate) enum RecordOp {
+    Pipeline = 0,
+    RootTable = 1,
+    RootConst = 2,
+    RootView = 3,
+    Draw = 4,
+    DrawIndexed = 5,
+    Dispatch = 6,
+    DispatchMesh = 7,
+    Indirect = 8,
+    Targets = 9,
+    VbIb = 10,
+    State = 11,
+    ClearUav = 12,
+    Barrier = 13,
+    ClearRtvDsv = 14,
+    Copy = 15,
+}
+const RECORD_OPS: usize = 16;
+const RECORD_OP_NAMES: [&str; RECORD_OPS] = [
+    "Pipeline",
+    "RootTable",
+    "RootConst",
+    "RootView",
+    "Draw",
+    "DrawIndexed",
+    "Dispatch",
+    "DispatchMesh",
+    "Indirect",
+    "Targets",
+    "VbIb",
+    "State",
+    "ClearUav",
+    "Barrier",
+    "ClearRtvDsv",
+    "Copy",
+];
+static RECORD_OP_CALLS: [AtomicU64; RECORD_OPS] = [const { AtomicU64::new(0) }; RECORD_OPS];
+static RECORD_OP_NS: [AtomicU64; RECORD_OPS] = [const { AtomicU64::new(0) }; RECORD_OPS];
+
+/// Notes one command-list recording call of kind `op` that began at `started`.
+pub(crate) fn recorded_op(op: RecordOp, started: std::time::Instant) {
+    let ns = started.elapsed().as_nanos() as u64;
     add(C::RecordCalls, 1);
-    add(C::RecordNs, started.elapsed().as_nanos() as u64);
+    add(C::RecordNs, ns);
+    let idx = op as usize;
+    RECORD_OP_CALLS[idx].fetch_add(1, Relaxed);
+    RECORD_OP_NS[idx].fetch_add(ns, Relaxed);
 }
 
 /// Takes `(calls, nanoseconds)` of command-list recording since the last call.
@@ -127,6 +174,21 @@ pub(crate) fn take_recording() -> (u64, u64) {
         COUNT[C::RecordCalls as usize].swap(0, Relaxed),
         COUNT[C::RecordNs as usize].swap(0, Relaxed),
     )
+}
+
+/// Takes non-zero `(name, calls, ns)` recording ops since the last call, sorted
+/// by descending total time.
+pub(crate) fn take_recording_ops() -> Vec<(&'static str, u64, u64)> {
+    let mut out = Vec::with_capacity(RECORD_OPS);
+    for i in 0..RECORD_OPS {
+        let calls = RECORD_OP_CALLS[i].swap(0, Relaxed);
+        let ns = RECORD_OP_NS[i].swap(0, Relaxed);
+        if calls > 0 {
+            out.push((RECORD_OP_NAMES[i], calls, ns));
+        }
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out
 }
 
 /// How copies run: 0 guarded (as always), 1 plain, 2 not at all.

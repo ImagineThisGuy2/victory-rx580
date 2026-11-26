@@ -63,7 +63,7 @@ impl ValueWait {
 }
 
 /// What a queue holds, in its order.
-pub(crate) enum Item<S, P = ()> {
+pub(crate) enum Item<S, P = (), T = ()> {
     /// A list segment and the waits at its start.
     Segment(S, Vec<ValueWait>),
     /// A fence Signal: the fence and its value.
@@ -73,6 +73,10 @@ pub(crate) enum Item<S, P = ()> {
     /// A queued PresentX (`VICTORY_PRESENT_QUEUE=1`), strictly ordered behind
     /// earlier work on its queue and ahead of the next frame's work.
     Present(P),
+    /// A thin command list recording (`VICTORY_THIN=1` / live `thin=1`) still
+    /// being translated by worker threads; unfolded to segments at the front of
+    /// its queue once `done`.
+    Thin(T),
 }
 
 /// What a pump did, for the frame's accounting.
@@ -90,7 +94,7 @@ pub(crate) struct Pumped {
 
 /// One ready step popped by [`Held::take_ready`] so callers (async submission
 /// worker) can execute it without holding the `Held` lock.
-pub(crate) enum ReadyStep<S, P = ()> {
+pub(crate) enum ReadyStep<S, P = (), T = ()> {
     None,
     Piece {
         #[allow(dead_code)]
@@ -108,24 +112,29 @@ pub(crate) enum ReadyStep<S, P = ()> {
         present: P,
         unknown: u32,
     },
+    Thin {
+        queue: usize,
+        thin: T,
+        unknown: u32,
+    },
 }
 
 /// Every queue's held work.
-pub(crate) struct Held<S, P = ()> {
-    queues: Vec<(usize, Fifo<S, P>)>,
+pub(crate) struct Held<S, P = (), T = ()> {
+    queues: Vec<(usize, Fifo<S, P, T>)>,
 }
 
 /// A queue's items, each with when it was pushed and whether it is fresh
 /// (not yet found waiting).
-type Fifo<S, P> = VecDeque<(Item<S, P>, Instant, bool)>;
+type Fifo<S, P, T> = VecDeque<(Item<S, P, T>, Instant, bool)>;
 
-impl<S, P> Default for Held<S, P> {
+impl<S, P, T> Default for Held<S, P, T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<S, P> Held<S, P> {
+impl<S, P, T> Held<S, P, T> {
     pub(crate) const fn new() -> Self {
         Held { queues: Vec::new() }
     }
@@ -144,15 +153,67 @@ pub(crate) struct World<'a, S> {
     pub(crate) signal: &'a mut dyn FnMut(usize, u64),
 }
 
-impl<S, P> Held<S, P> {
+impl<S, P, T> Held<S, P, T> {
     /// Appends `item` to `queue`'s FIFO, marked fresh: whether it waited is
     /// decided by its first test.
-    pub(crate) fn push(&mut self, queue: usize, item: Item<S, P>) {
+    pub(crate) fn push(&mut self, queue: usize, item: Item<S, P, T>) {
         let now = Instant::now();
         match self.queues.iter_mut().find(|(q, _)| *q == queue) {
             Some((_, items)) => items.push_back((item, now, true)),
             None => self.queues.push((queue, VecDeque::from([(item, now, true)]))),
         }
+    }
+
+    /// Prepends `items` (in their iterator order) to the front of `queue`'s
+    /// FIFO, used when unfolding a finished `Item::Thin` into its segments.
+    pub(crate) fn push_front(
+        &mut self,
+        queue: usize,
+        items: impl DoubleEndedIterator<Item = Item<S, P, T>>,
+    ) {
+        let now = Instant::now();
+        let fifo = match self.queues.iter_mut().find(|(q, _)| *q == queue) {
+            Some((_, fifo)) => fifo,
+            None => {
+                self.queues.push((queue, VecDeque::new()));
+                &mut self.queues.last_mut().unwrap().1
+            }
+        };
+        for item in items.rev() {
+            fifo.push_front((item, now, true));
+        }
+        self.queues.retain(|(_, it)| !it.is_empty());
+    }
+
+    /// Returns a clone of the first head `Item::Thin` across all queues that is
+    /// not yet `ready` (used by `drain_async` and synchronous `pump` fallback).
+    pub(crate) fn first_pending_thin(&self, ready: &dyn Fn(&T) -> bool) -> Option<T>
+    where
+        T: Clone,
+    {
+        for (_, items) in &self.queues {
+            if let Some((Item::Thin(t), ..)) = items.front()
+                && !ready(t)
+            {
+                return Some(t.clone());
+            }
+        }
+        None
+    }
+
+    /// Pops the first head `Item::Thin` across all queues (regardless of
+    /// readiness, for synchronous `pump` fallback).
+    pub(crate) fn pop_head_thin(&mut self) -> Option<(usize, T)> {
+        for (queue, items) in &mut self.queues {
+            if matches!(items.front(), Some((Item::Thin(_), ..)))
+                && let Some((Item::Thin(t), ..)) = items.pop_front()
+            {
+                let q = *queue;
+                self.queues.retain(|(_, it)| !it.is_empty());
+                return Some((q, t));
+            }
+        }
+        None
     }
 
     /// Runs every queue's heads that may run, until none can (stops before any
@@ -165,7 +226,7 @@ impl<S, P> Held<S, P> {
                 let mut piece = Vec::new();
                 loop {
                     let ready = match items.front_mut() {
-                        None | Some((Item::Present(_), ..)) => false,
+                        None | Some((Item::Present(_), ..)) | Some((Item::Thin(_), ..)) => false,
                         Some((Item::Segment(_, waits), since, fresh)) => {
                             let mut ok = true;
                             for wait in waits.iter() {
@@ -209,7 +270,10 @@ impl<S, P> Held<S, P> {
                             done.segments += 1;
                         }
                         Some(Item::Signal(fence, value)) => (w.signal)(fence, value),
-                        Some(Item::FenceWait(..)) | Some(Item::Present(..)) | None => {}
+                        Some(Item::FenceWait(..))
+                        | Some(Item::Present(..))
+                        | Some(Item::Thin(..))
+                        | None => {}
                     }
                 }
                 if !piece.is_empty() {
@@ -232,7 +296,8 @@ impl<S, P> Held<S, P> {
         &mut self,
         read: &dyn Fn(u64, u8) -> Option<u64>,
         fence: &dyn Fn(usize) -> u64,
-    ) -> ReadyStep<S, P> {
+        thin_ready: &dyn Fn(&T) -> bool,
+    ) -> ReadyStep<S, P, T> {
         let mut unknown = 0u32;
         for (queue, items) in &mut self.queues {
             let mut piece = Vec::new();
@@ -294,6 +359,30 @@ impl<S, P> Held<S, P> {
                         if let Some((Item::Present(present), ..)) = items.pop_front() {
                             self.queues.retain(|(_, it)| !it.is_empty());
                             return ReadyStep::Present { present, unknown };
+                        }
+                    }
+                    Some((Item::Thin(t), ..)) => {
+                        if !piece.is_empty() {
+                            let q = *queue;
+                            self.queues.retain(|(_, it)| !it.is_empty());
+                            return ReadyStep::Piece {
+                                queue: q,
+                                segments: piece,
+                                waited,
+                                unknown,
+                            };
+                        }
+                        if !thin_ready(t) {
+                            break;
+                        }
+                        if let Some((Item::Thin(thin), ..)) = items.pop_front() {
+                            let q = *queue;
+                            self.queues.retain(|(_, it)| !it.is_empty());
+                            return ReadyStep::Thin {
+                                queue: q,
+                                thin,
+                                unknown,
+                            };
                         }
                     }
                     Some((Item::FenceWait(f, value), _, fresh)) => {
@@ -584,7 +673,7 @@ mod tests {
         loop {
             let read = |a: u64, _| Some(*fake.borrow().memory.get(&a).unwrap_or(&0));
             let fence = |f: usize| *fake.borrow().fences.get(&f).unwrap_or(&0);
-            match held.take_ready(&read, &fence) {
+            match held.take_ready(&read, &fence, &|_| true) {
                 ReadyStep::None => break,
                 ReadyStep::Piece { queue, segments, .. } => {
                     let mut f = fake.borrow_mut();
@@ -600,7 +689,7 @@ mod tests {
                     f.fences.insert(fence, value);
                     f.log.push(format!("signal {fence} {value}"));
                 }
-                ReadyStep::Present { .. } => {}
+                ReadyStep::Present { .. } | ReadyStep::Thin { .. } => {}
             }
         }
         assert_eq!(
@@ -619,13 +708,57 @@ mod tests {
         held.push(1, Item::Segment("f2_a", vec![]));
         let mut order = Vec::new();
         loop {
-            match held.take_ready(&|_, _| Some(0), &|_| 0) {
+            match held.take_ready(&|_, _| Some(0), &|_| 0, &|_| true) {
                 ReadyStep::None => break,
                 ReadyStep::Piece { segments, .. } => order.push(segments.join(" ")),
-                ReadyStep::Signal { .. } => {}
+                ReadyStep::Signal { .. } | ReadyStep::Thin { .. } => {}
                 ReadyStep::Present { present, .. } => order.push(format!("present {present}")),
             }
         }
         assert_eq!(order, ["f1_a f1_b", "present 1", "f2_a"]);
+    }
+
+    #[test]
+    fn thin_item_blocks_its_queue_until_ready_and_unfolds_in_order() {
+        let mut held: Held<&'static str, u64, (&'static str, bool)> = Held::new();
+        held.push(1, Item::Segment("before", vec![]));
+        held.push(1, Item::Thin(("t1", false)));
+        held.push(1, Item::Segment("after", vec![]));
+        held.push(2, Item::Segment("other_q", vec![]));
+        // `before` runs first on q1.
+        match held.take_ready(&|_, _| Some(0), &|_| 0, &|t| t.1) {
+            ReadyStep::Piece { queue, segments, .. } => {
+                assert_eq!((queue, segments), (1, vec!["before"]));
+            }
+            _ => panic!("expected before"),
+        }
+        // q1 is blocked on unready thin item, so q2 can proceed.
+        match held.take_ready(&|_, _| Some(0), &|_| 0, &|t| t.1) {
+            ReadyStep::Piece { queue, segments, .. } => {
+                assert_eq!((queue, segments), (2, vec!["other_q"]));
+            }
+            _ => panic!("expected other_q"),
+        }
+        assert!(matches!(
+            held.take_ready(&|_, _| Some(0), &|_| 0, &|t| t.1),
+            ReadyStep::None
+        ));
+        // Once ready, unfold into two segments ahead of `after`.
+        match held.take_ready(&|_, _| Some(0), &|_| 0, &|_| true) {
+            ReadyStep::Thin { queue, thin, .. } => {
+                assert_eq!((queue, thin.0), (1, "t1"));
+                held.push_front(
+                    queue,
+                    [Item::Segment("s1", vec![]), Item::Segment("s2", vec![])].into_iter(),
+                );
+            }
+            _ => panic!("expected thin"),
+        }
+        match held.take_ready(&|_, _| Some(0), &|_| 0, &|_| true) {
+            ReadyStep::Piece { queue, segments, .. } => {
+                assert_eq!((queue, segments), (1, vec!["s1", "s2", "after"]));
+            }
+            _ => panic!("expected unfolded piece"),
+        }
     }
 }

@@ -12,6 +12,9 @@
 
 use std::mem::offset_of;
 
+#[cfg(windows)]
+pub(crate) mod thin;
+
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
@@ -126,22 +129,57 @@ struct List {
     segment: std::sync::atomic::AtomicUsize,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
+    /// Thin recording stream (`VICTORY_THIN=1` / live `thin=1`).
+    #[cfg(windows)]
+    thin: thin::Front,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
+/// is a host GPU, attributing the call to `op` in diagnostics builds.
 #[cfg(windows)]
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+#[cfg(feature = "diagnostics")]
+pub(crate) fn with_state_op(
+    this: This,
+    op: crate::copystat::RecordOp,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
     let Some(list) = host_list(this) else { return };
-    #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
+    crate::copystat::recorded_op(op, started);
+}
+
+#[cfg(windows)]
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    let Some(list) = host_list(this) else { return };
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Runs `f` with the host list and draw state of a title list (attributes to
+/// `RecordOp::State` in diagnostics builds).
+#[cfg(windows)]
+#[cfg(feature = "diagnostics")]
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_op(this, crate::copystat::RecordOp::State, f);
+}
+
+/// Helper that routes through `with_state_op` in diagnostics builds and plain
+/// `with_state` otherwise.
+#[cfg(windows)]
+macro_rules! rec_state {
+    ($this:expr, $op:ident, $f:expr) => {{
+        #[cfg(feature = "diagnostics")]
+        crate::list::with_state_op($this, crate::copystat::RecordOp::$op, $f);
+        #[cfg(not(feature = "diagnostics"))]
+        crate::list::with_state($this, $f);
+    }};
 }
 
 /// Flushes any queued batched indirect mesh fallback draws onto the list's
@@ -217,6 +255,34 @@ pub(crate) fn segments(this: This) -> Vec<std::sync::Arc<crate::host::HostList>>
     let k = list.segment.load(std::sync::atomic::Ordering::Relaxed);
     let hosts = list.hosts.lock().unwrap_or_else(|e| e.into_inner());
     hosts.iter().take(k + 1).cloned().collect()
+}
+
+/// Detaches all recorded segments from a backing list (`thin::take_segments`),
+/// moving its `uploads` and `draw::State` onto the last segment via [`leave`]
+/// so the backing list returns empty to `BACKS` and each segment has refcount 1.
+#[cfg(windows)]
+pub(super) fn take_and_detach(this: This) -> Vec<std::sync::Arc<crate::host::HostList>> {
+    if this.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `this` is a closed backing `List` owned exclusively by the caller.
+    let list = unsafe { &*this.cast::<List>() };
+    let k = list.segment.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let mut segs: Vec<_> = list
+        .hosts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect();
+    if segs.len() > k + 1 {
+        segs.truncate(k + 1);
+    }
+    let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(last) = segs.last().cloned() {
+        leave(Some(last), uploads, state);
+    }
+    segs
 }
 
 /// Waits recorded after commands: the title list goes on in a new host
@@ -470,23 +536,39 @@ pub(crate) extern "system" fn create_list_x(
     new_list(desc.kind, allocator, pipeline, iid, out)
 }
 
-fn new_list(
-    kind: u32,
-    allocator: This,
-    pipeline: This,
-    iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    if allocator.is_null() {
-        return E_INVALIDARG;
-    }
-    tracing::debug!(kind, "command list");
-    let list = Box::new(List {
-        object: if crate::device::newer() {
+#[cfg(windows)]
+fn switch_table(this: This, thin_mode: bool) {
+    let newer = crate::device::newer();
+    let table = match (thin_mode, newer) {
+        (true, true) => &NEWER_THIN_FUNCTIONS,
+        (true, false) => &THIN_FUNCTIONS,
+        (false, true) => &NEWER_LIST_FUNCTIONS,
+        (false, false) => &LIST_FUNCTIONS,
+    };
+    // SAFETY: called only on `reset`, when the title owns the list exclusively.
+    unsafe { Object::set_table(this, table) };
+}
+
+fn boxed(kind: u32, pipeline: This, thin_mode: bool) -> Box<List> {
+    let newer = crate::device::newer();
+    #[cfg(windows)]
+    let object = match (thin_mode, newer) {
+        (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+        (true, false) => Object::new(&THIN_FUNCTIONS),
+        (false, true) => Object::new(&NEWER_LIST_FUNCTIONS),
+        (false, false) => Object::new(&LIST_FUNCTIONS),
+    };
+    #[cfg(not(windows))]
+    let object = {
+        let _ = thin_mode;
+        if newer {
             Object::new(&NEWER_LIST_FUNCTIONS)
         } else {
             Object::new(&LIST_FUNCTIONS)
-        },
+        }
+    };
+    let mut list = Box::new(List {
+        object,
         kind,
         put: [0; 5],
         reserved: [0; 64],
@@ -502,12 +584,39 @@ fn new_list(
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
-            state.set_pipeline(pipeline);
+            if !thin_mode {
+                state.set_pipeline(pipeline);
+            }
             std::sync::Mutex::new(state)
         },
+        #[cfg(windows)]
+        thin: thin::Front::default(),
     });
+    #[cfg(windows)]
+    if thin_mode {
+        list.thin.begin(kind, pipeline);
+    }
+    list
+}
+
+fn new_list(
+    kind: u32,
+    allocator: This,
+    pipeline: This,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if allocator.is_null() {
+        return E_INVALIDARG;
+    }
+    tracing::debug!(kind, "command list");
+    #[cfg(windows)]
+    let thin_mode = thin::on();
+    #[cfg(not(windows))]
+    let thin_mode = false;
+    let list = boxed(kind, pipeline, thin_mode);
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
-    if hr == S_OK {
+    if hr == S_OK && !thin_mode {
         crate::pipeline::bound(pipeline);
     }
     hr
@@ -569,10 +678,8 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     S_OK
 }
-extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
-    if allocator.is_null() {
-        return E_INVALIDARG;
-    }
+/// Resets a direct/backing list without switching it to thin mode.
+fn reset_direct(this: This, pipeline: This) {
     // A queue may still hold what the list recorded (`restart`, `leave`).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -581,7 +688,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     {
         let held = restart(this);
         // SAFETY: the title passes one of our lists.
-        let mut state = unsafe { &(*this.cast::<List>()).state }.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = unsafe { &(*this.cast::<List>()).state }
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let old = std::mem::take(&mut *state);
         state.reset(pipeline);
         drop(state);
@@ -592,6 +701,21 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;
+}
+
+extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    if allocator.is_null() {
+        return E_INVALIDARG;
+    }
+    reset_direct(this, pipeline);
+    // Live toggle `thin=0 -> 1`: switch this list into thin mode on reset.
+    #[cfg(windows)]
+    if thin::on() {
+        switch_table(this, true);
+        // SAFETY: the title owns this list exclusively during `reset`.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.thin.begin(list.kind, pipeline);
+    }
     S_OK
 }
 
@@ -674,6 +798,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         flush_mesh(this);
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
@@ -704,6 +830,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // SAFETY: an open list and live resources.
             unsafe { list.list.barriers(host) };
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::recorded_op(crate::copystat::RecordOp::Barrier, started);
     }
     0
 }
@@ -752,8 +880,12 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         flush_mesh(this);
         list.defer_copy(to, from, len as usize);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::recorded_op(crate::copystat::RecordOp::Copy, started);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -1323,6 +1455,8 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(windows)]
     {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         flush_mesh(this);
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
         else {
@@ -1356,6 +1490,8 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::recorded_op(crate::copystat::RecordOp::ClearRtvDsv, started);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1374,6 +1510,8 @@ extern "system" fn clear_dsv(
 ) {
     #[cfg(windows)]
     {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         flush_mesh(this);
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -1398,6 +1536,8 @@ extern "system" fn clear_dsv(
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::recorded_op(crate::copystat::RecordOp::ClearRtvDsv, started);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -1508,7 +1648,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    rec_state!(this, Pipeline, |_, state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
     let _ = this;
 }
@@ -1650,7 +1790,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_state};
+    use super::This;
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -1665,27 +1805,27 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        rec_state!(this, State, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
-        with_state(this, |list, s| s.viewports(list, items(viewports, count)));
+        rec_state!(this, State, |list, s| s.viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.scissors(list, items(rects, count)));
+        rec_state!(this, State, |list, s| s.scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
         // SAFETY: the title passes four floats or null.
-        with_state(this, |list, s| s.blend_factor(list, unsafe { factor.as_ref() }));
+        rec_state!(this, State, |list, s| s.blend_factor(list, unsafe { factor.as_ref() }));
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.stencil_ref(list, reference));
+        rec_state!(this, State, |list, s| s.stencil_ref(list, reference));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        rec_state!(this, State, |_, s| s.set_heaps(items(heaps, count)));
     }
     /// `ClearUnorderedAccessViewUint(GPU handle, CPU handle, resource,
     /// values, rectangle count, rectangles)`.
@@ -1717,18 +1857,18 @@ mod state {
         let Some(&values) = (unsafe { values.as_ref() }) else {
             return;
         };
-        with_state(this, |list, s| {
+        rec_state!(this, ClearUav, |list, s| {
             s.clear_unordered(list, cpu, values, float, rects);
         });
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        rec_state!(this, RootTable, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        rec_state!(this, RootTable, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        rec_state!(this, RootConst, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -1736,7 +1876,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        rec_state!(this, RootConst, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -1745,7 +1885,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        rec_state!(this, RootConst, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
@@ -1756,20 +1896,20 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        rec_state!(this, RootConst, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(true, slot, address));
+        rec_state!(this, RootView, |_, s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(false, slot, address));
+        rec_state!(this, RootView, |_, s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        rec_state!(this, VbIb, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -1777,7 +1917,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        with_state(this, |_, s| {
+        rec_state!(this, VbIb, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -1803,7 +1943,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        rec_state!(this, Targets, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -1813,13 +1953,13 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
-        with_state(this, |list, s| {
+        rec_state!(this, Draw, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z));
+        rec_state!(this, Dispatch, |list, s| s.dispatch(list, x, y, z));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -1829,7 +1969,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        rec_state!(this, DispatchMesh, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -1847,7 +1987,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        rec_state!(this, DispatchMesh, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -1858,7 +1998,7 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
-        with_state(this, |list, s| {
+        rec_state!(this, DrawIndexed, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -1937,7 +2077,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
+        rec_state!(this, Indirect, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
@@ -2171,6 +2311,10 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+#[cfg(windows)]
+static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
+#[cfg(windows)]
+static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(test)]
 mod tests {

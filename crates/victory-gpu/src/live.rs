@@ -22,6 +22,8 @@
 //! - `skip_draw_tables` = `0` | `1` (leave per-draw table descriptor slots to their draws in sync_heaps)
 //! - `one_flight` = `0` | `1` (non-blocking Host::execute with 1 flight in air + landing thread copy-back)
 //! - `present_queue` = `0` | `1` (queue PresentX on worker lane with frames_most=1 so next frame overlaps)
+//! - `fast_record` = `0` | `1` (lock-free HostHeap::mirror fast path via made_fast atomics)
+//! - `thin` = `0` | `1` (thin command lists: record args to word stream, translate on worker threads)
 //! - `shot` = `1` (saves `live_<n>_<settings>.png` on the next present and resets to `shot=0`)
 
 use std::path::PathBuf;
@@ -63,6 +65,8 @@ static ASYNC_SUBMIT: AtomicBool = AtomicBool::new(false);
 static SKIP_DRAW_TABLES: AtomicBool = AtomicBool::new(false);
 static ONE_FLIGHT: AtomicBool = AtomicBool::new(false);
 static PRESENT_QUEUE: AtomicBool = AtomicBool::new(false);
+static FAST_RECORD: AtomicBool = AtomicBool::new(false);
+static THIN: AtomicBool = AtomicBool::new(false);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -160,6 +164,12 @@ pub(crate) fn init() {
         let present_queue = std::env::var("VICTORY_PRESENT_QUEUE")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         PRESENT_QUEUE.store(present_queue, Relaxed);
+        let fast_record = std::env::var("VICTORY_FAST_RECORD")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        FAST_RECORD.store(fast_record, Relaxed);
+        let thin = std::env::var("VICTORY_THIN")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        THIN.store(thin, Relaxed);
         let path = default_path();
         tracing::info!(path = %path.display(), "live tuning file watching");
         let _ = POLL.set(Mutex::new(PollState {
@@ -336,6 +346,16 @@ pub(crate) fn one_flight() -> bool {
 pub(crate) fn present_queue() -> bool {
     init();
     PRESENT_QUEUE.load(Relaxed)
+}
+
+pub(crate) fn fast_record() -> bool {
+    init();
+    FAST_RECORD.load(Relaxed)
+}
+
+pub(crate) fn thin() -> bool {
+    init();
+    THIN.load(Relaxed)
 }
 
 /// Consumes a pending live screenshot request and returns `(name, fallback_dir)`.
@@ -652,6 +672,26 @@ fn apply_text(text: &str) -> bool {
                     }
                 } else {
                     tracing::warn!(value = val, "live: invalid present_queue ignored");
+                }
+            }
+            "fast_record" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = FAST_RECORD.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: fast_record={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid fast_record ignored");
+                }
+            }
+            "thin" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = THIN.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: thin={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid thin ignored");
                 }
             }
             "shot" => {

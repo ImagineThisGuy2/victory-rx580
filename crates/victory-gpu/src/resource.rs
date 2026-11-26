@@ -1465,7 +1465,7 @@ fn shared_texture(
     if let Some(k) = key
         && !read_only
     {
-        let at = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
         for r in at.get(&address).into_iter().flatten().map(|&r| resource(r as This)) {
             if memory_key(address, &r.desc) == Some(k) {
                 d.flags |= host_desc(&r.desc).map_or(0, |h| h.flags & USES);
@@ -1905,7 +1905,7 @@ pub(crate) fn evict_among(
 /// title textures holding it.
 #[cfg(windows)]
 fn candidates() -> Vec<Owned> {
-    let at = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
     let mut by: std::collections::HashMap<usize, Owned> = std::collections::HashMap::new();
     for &r in at.values().flatten() {
         if let Some(t) = made(resource(r as This)).filter(|t| evictable(t)) {
@@ -1953,7 +1953,7 @@ fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
         let raws = gone.iter().map(|(t, _)| t.texture.as_raw() as usize).collect();
         crate::descriptor::evict(&raws);
     }
-    let at = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
     let live: std::collections::HashSet<usize> = at.values().flatten().copied().collect();
     let mut given = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
     let given = given.get_or_insert_with(Default::default);
@@ -2024,7 +2024,7 @@ fn hand_out_resource(
         crate::shadow::register(at, resource.data() as u64, desc.width);
     } else if host_desc(&desc).is_some() {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        let mut map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
         map.entry(resource.data() as u64).or_default().push(at);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -2036,8 +2036,8 @@ fn hand_out_resource(
 /// plain formats, a cast the host refused, a host texture replaced),
 /// [`alias_source`] finds the one the GPU writes.
 #[cfg(windows)]
-static TEXTURES_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TEXTURES_AT: std::sync::RwLock<std::collections::BTreeMap<u64, Vec<usize>>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// For a texture made for a placed view (`texture_at`): a title texture
 /// the GPU writes (render target, depth or unordered access) at the same
@@ -2051,7 +2051,7 @@ static TEXTURES_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>
 pub(crate) fn alias_source(placed: This) -> Option<This> {
     const WRITTEN: u32 = 0x7; // render target, depth, unordered access
     let b = resource(placed);
-    let map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
     let bytes = |d: &ResourceDesc| {
         let (size, block) = element(d.format)?;
         let swizzle = texture_layout(d).map_or(d.layout, |t| t.planes[0].layout.desc.swizzle.0);
@@ -2096,7 +2096,7 @@ impl Drop for Resource {
         }
         crate::bindless::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension != BUFFER {
-            let mut map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
             let at = self.data() as u64;
             if let Some(list) = map.get_mut(&at) {
                 list.retain(|&r| r != std::ptr::from_ref::<Resource>(self) as usize);
@@ -2275,8 +2275,8 @@ pub(crate) extern "system" fn create_at_address(
 /// description viewed); release them when the title unmaps or reuses the
 /// memory once streaming grows VRAM use.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// Console bytes of the placed textures [`texture_at`] made (they are never
 /// released).
@@ -2300,7 +2300,7 @@ pub(crate) fn made_texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut d = *desc;
     (d[1], d[13]) = (0, 0);
     let r = {
-        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
         *map.get(&(address, d))?
     };
     let this = r as This;
@@ -2311,11 +2311,20 @@ pub(crate) fn made_texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // Words 1 and 13 are padding (stack bytes in the title's records).
     let mut desc = *desc;
     (desc[1], desc[13]) = (0, 0);
     let desc = &desc;
+    // Fast read-only lookup (nearly every call during recording).
+    {
+        let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = map.get(&(address, *desc))
+            && current(r as This)
+        {
+            return Some(r as This);
+        }
+    }
+    let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
     // A resource whose memory's host texture was replaced since (one with
     // more uses) is made again, sharing the new one.
     // shortcut: the old one is kept (view heap slots made from it view its

@@ -114,29 +114,82 @@ static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-/// Submitting thread busy time (`[0]` cumulative us, `[1]` start `now_us + 1` or 0).
-static WORKING: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
+/// Submitting thread busy time, depth-counted so concurrent `execute` (e.g.
+/// `PresentX` copy) and `execute_segments` (`one_flight` prewarm/prep) never
+/// clobber the active start timestamp and stick it permanently on.
+struct WorkClock {
+    depth: u32,
+    since: u64,
+    total: u64,
+}
 
-fn working(on: bool) -> bool {
-    let now = now_us() + 1;
-    let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
-    if since != 0 {
-        WORKING[0].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+static WORKING: Mutex<WorkClock> = Mutex::new(WorkClock {
+    depth: 0,
+    since: 0,
+    total: 0,
+});
+
+fn work_push() {
+    let now = now_us();
+    let mut w = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+    if w.depth == 0 {
+        w.since = now;
     }
-    since != 0
+    w.depth = w.depth.saturating_add(1);
+}
+
+fn work_pop() {
+    let now = now_us();
+    let mut w = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+    if w.depth > 0 {
+        w.depth -= 1;
+        if w.depth == 0 {
+            w.total = w.total.saturating_add(now.saturating_sub(w.since));
+            w.since = 0;
+        }
+    }
+}
+
+struct WorkGuard(bool);
+
+impl WorkGuard {
+    fn enter() -> Self {
+        work_push();
+        Self(true)
+    }
+
+    fn pause(&mut self) {
+        if self.0 {
+            work_pop();
+            self.0 = false;
+        }
+    }
+
+    fn resume(&mut self) {
+        if !self.0 {
+            work_push();
+            self.0 = true;
+        }
+    }
+}
+
+impl Drop for WorkGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            work_pop();
+        }
+    }
 }
 
 fn worked() -> u64 {
-    let since = WORKING[1].load(Ordering::Relaxed);
-    let now = if since != 0 {
-        (now_us() + 1).saturating_sub(since)
+    let now = now_us();
+    let w = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+    let live = if w.depth > 0 {
+        now.saturating_sub(w.since)
     } else {
         0
     };
-    WORKING[0].load(Ordering::Relaxed) + now
+    w.total.saturating_add(live)
 }
 
 fn stood(since: Instant) {
@@ -1870,9 +1923,10 @@ impl Host {
                 let s = FLIGHT_MU.lock().unwrap_or_else(|e| e.into_inner());
                 (s.target, s.writes.clone())
             };
-            let was = working(true);
-            prewarm(&segments, &writes);
-            working(was);
+            {
+                let _work = WorkGuard::enter();
+                prewarm(&segments, &writes);
+            }
             // SAFETY: plain fence query.
             if target != 0 && unsafe { self.fence.GetCompletedValue() } >= target {
                 ONE_FLIGHT_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -1880,7 +1934,7 @@ impl Host {
             self.settle_flight();
         }
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let was_working = working(true);
+        let _work = WorkGuard::enter();
         let started = Instant::now();
         #[cfg(feature = "diagnostics")]
         let faults = crate::copystat::page_faults();
@@ -1981,7 +2035,7 @@ impl Host {
         }
         self.card_sent();
         drop(submitted);
-        working(was_working);
+        drop(_work);
         ensure_land_thread();
         {
             let mut s = FLIGHT_MU.lock().unwrap_or_else(|e| e.into_inner());
@@ -2006,7 +2060,7 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let was_working = working(true);
+        let mut work = WorkGuard::enter();
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let faults = crate::copystat::page_faults();
@@ -2138,11 +2192,11 @@ impl Host {
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 match waited {
                     Ok(()) => {
-                        working(false);
+                        work.pause();
                         let wait_at = Instant::now();
                         WaitForSingleObject(self.event, INFINITE);
                         stood(wait_at);
-                        working(true);
+                        work.resume();
                     }
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
                 }
@@ -2194,7 +2248,7 @@ impl Host {
             ));
         }
         self.finish_submission(runs, batch, heaps);
-        working(was_working);
+        drop(work);
         // A listed frame: what this submission's lists drew, as it is now
         // (the dumps submit lists of their own).
         #[cfg(feature = "diagnostics")]
@@ -4269,19 +4323,40 @@ impl Meter {
                     rec_ns as f64 / 1e6 / copy_frames,
                     rec_calls as f64 / copy_frames,
                 );
+                let rec_ops = crate::copystat::take_recording_ops();
+                if !rec_ops.is_empty() {
+                    let top: Vec<String> = rec_ops
+                        .iter()
+                        .take(8)
+                        .map(|&(name, calls, ns)| {
+                            let us = if calls > 0 { ns as f64 / 1e3 / calls as f64 } else { 0.0 };
+                            format!(
+                                "{name} {:.0}x {:.1}ms ({us:.1}us)",
+                                calls as f64 / copy_frames,
+                                ns as f64 / 1e6 / copy_frames
+                            )
+                        })
+                        .collect();
+                    tracing::info!("recording_ops (top): {}", top.join(" | "));
+                }
+                let mirror_fast = crate::descriptor::host::take_mirror_fast();
+                crate::list::thin::line(copy_frames);
                 if jb_in > 0
                     || sip_scanned > 0
                     || skip_tabled > 0
                     || of_sent > 0
+                    || mirror_fast > 0
                     || crate::live::safe_copy()
                     || crate::live::async_submit()
                     || crate::live::skip_draw_tables()
                     || crate::live::one_flight()
                     || crate::live::present_queue()
+                    || crate::live::fast_record()
+                    || crate::live::thin()
                 {
                     tracing::info!(
                         "fps4: safe_copy={} sync_in_place={} ({:.0}/{:.0} slots/f) skip_draw_tables={} ({:.0}/f) \
-                         join_barriers={} ({:.0}->{:.0}/f) async_submit={} one_flight={} (sent {:.1}/f done {:.1}/f prewarm {:.1}/f {:.1}ms) present_queue={}",
+                         join_barriers={} ({:.0}->{:.0}/f) async_submit={} one_flight={} (sent {:.1}/f done {:.1}/f prewarm {:.1}/f {:.1}ms) present_queue={} fast_record={} (mirror_fast {:.0}/f) thin={}",
                         u8::from(crate::live::safe_copy()),
                         u8::from(crate::live::sync_in_place()),
                         sip_changed as f64 / copy_frames,
@@ -4298,6 +4373,9 @@ impl Meter {
                         of_prewarms as f64 / copy_frames,
                         of_prewarm_us as f64 / 1000.0 / copy_frames,
                         u8::from(crate::live::present_queue()),
+                        u8::from(crate::live::fast_record()),
+                        mirror_fast as f64 / copy_frames,
+                        u8::from(crate::live::thin()),
                     );
                 }
                 if let Some([(local, budget), (system, system_budget)]) = video_memory() {

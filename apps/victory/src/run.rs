@@ -81,6 +81,72 @@ fn apply_byte_patches(prepared: &mut victory_loader::PreparedImage) -> Result<()
     Ok(())
 }
 
+/// Applies `VICTORY_FSR=quality|balanced|performance|ultra-performance` render
+/// scale (and on Series X, upscaler picker) through the user's external title
+/// profile (`VICTORY_FSR_PROFILE`, `[paths].fsr_profile`, `<exe dir>/fsr_profile.txt`,
+/// or `%LOCALAPPDATA%\RpfViewer\boot\fsr_profile.txt`).
+#[cfg(windows)]
+fn select_fsr(
+    prepared: &mut victory_loader::PreparedImage,
+    cfg: &victory_core::Config,
+    request: victory_hle::modules::fidelityfx::Request,
+    console: Console,
+) -> Result<()> {
+    use victory_hle::modules::fidelityfx::{Request, expect_preset, serving};
+    let Request::Preset(preset) = request else {
+        return Ok(());
+    };
+    if !serving() {
+        println!(
+            "fsr            {}: no host upscaler (see the FidelityFX line of the log): leaving title alone",
+            preset.name()
+        );
+        return Ok(());
+    }
+    let profile_path = cfg
+        .fsr_profile
+        .clone()
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("fsr_profile.txt")))
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|d| std::path::PathBuf::from(d).join("RpfViewer").join("boot").join("fsr_profile.txt"))
+                .filter(|p| p.is_file())
+        });
+    let Some(path) = profile_path else {
+        println!(
+            "fsr            {}: no title profile (VICTORY_FSR_PROFILE or boot/fsr_profile.txt); title keeps its own render size",
+            preset.name()
+        );
+        return Ok(());
+    };
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading the title profile {}", path.display()))?;
+    let profile = crate::title_profile::Profile::parse(&text)
+        .with_context(|| format!("parsing the title profile {}", path.display()))?;
+    let need_picker = matches!(console, Console::SeriesX);
+    match crate::title_profile::apply(prepared, &profile, preset.scale(), need_picker) {
+        crate::title_profile::Outcome::Applied { picker, scale } => {
+            expect_preset(preset);
+            println!(
+                "fsr            {}: applied (picker={picker}, scale={scale}, ratio={}x, scale={:.6}, profile={})",
+                preset.name(),
+                preset.ratio(),
+                preset.scale(),
+                path.display()
+            );
+        }
+        crate::title_profile::Outcome::Skipped(why) => {
+            println!("fsr            {}: skipped ({why})", preset.name());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -99,12 +165,20 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    let fsr = victory_hle::modules::fidelityfx::Request::from_env()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     // Before the import registry is first used: it holds the module only
-    // when the host's FidelityFX serves.
-    victory_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
+    // when the host's FidelityFX serves (and not disabled by VICTORY_FSR=off).
+    let ffx_dir = if matches!(fsr, victory_hle::modules::fidelityfx::Request::Off) {
+        None
+    } else {
+        cfg.fidelityfx_dir.as_deref()
+    };
+    victory_hle::modules::fidelityfx::use_host_dir(ffx_dir);
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     apply_byte_patches(&mut prepared)?;
+    select_fsr(&mut prepared, &cfg, fsr, console)?;
     let hash = prepared.original_hash.to_hex();
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     match victory_game::identify(&hash) {

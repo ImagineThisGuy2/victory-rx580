@@ -47,6 +47,108 @@ const GET_VERSIONS: u64 = 4;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
 
+/// Named AMD FidelityFX scaling modes (`VICTORY_FSR=quality|balanced|performance|ultra-performance|off`,
+/// ported from `ka1qux cea1b44d + 55e9c246`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    Quality,
+    Balanced,
+    Performance,
+    UltraPerformance,
+}
+
+impl Preset {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "quality" => Some(Self::Quality),
+            "balanced" => Some(Self::Balanced),
+            "performance" => Some(Self::Performance),
+            "ultra-performance" | "ultra_performance" | "ultra" => Some(Self::UltraPerformance),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Quality => "quality",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+            Self::UltraPerformance => "ultra-performance",
+        }
+    }
+
+    /// FidelityFX SDK quality mode constant (1..=4).
+    pub fn quality_mode(self) -> u32 {
+        match self {
+            Self::Quality => 1,
+            Self::Balanced => 2,
+            Self::Performance => 3,
+            Self::UltraPerformance => 4,
+        }
+    }
+
+    /// Per-dimension upscaling ratio.
+    pub fn ratio(self) -> f32 {
+        match self {
+            Self::Quality => 1.5,
+            Self::Balanced => 1.7,
+            Self::Performance => 2.0,
+            Self::UltraPerformance => 3.0,
+        }
+    }
+
+    /// Render scale multiplier (`1.0 / ratio`).
+    pub fn scale(self) -> f32 {
+        1.0 / self.ratio()
+    }
+
+    /// Expected render size for `output` at this preset's ratio.
+    pub fn render_size(self, output: [u32; 2]) -> [u32; 2] {
+        let s = self.scale();
+        [(output[0] as f32 * s) as u32, (output[1] as f32 * s) as u32]
+    }
+}
+
+/// Parsed `VICTORY_FSR` request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    Auto,
+    Off,
+    Preset(Preset),
+}
+
+impl Request {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let v = value.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false") {
+            return Ok(Self::Off);
+        }
+        Preset::from_name(v).map(Self::Preset).ok_or_else(|| {
+            format!(
+                "VICTORY_FSR={v}: expected quality, balanced, performance, ultra-performance or off"
+            )
+        })
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("VICTORY_FSR") {
+            Ok(v) => Self::parse(&v),
+            Err(_) => Ok(Self::Auto),
+        }
+    }
+}
+
+static EXPECTED: OnceLock<Preset> = OnceLock::new();
+
+/// Records the active `VICTORY_FSR` preset so context creation reports whether
+/// the title is rendering at the preset's expected size.
+pub fn expect_preset(preset: Preset) {
+    let _ = EXPECTED.set(preset);
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Header {
@@ -169,10 +271,10 @@ pub fn use_host_dir(dir: Option<&Path>) {
     }
 }
 
-/// Whether the host's FidelityFX serves the title's.
-pub(crate) fn serving() -> bool {
-    HOST.get().is_some()
-}
+    /// Whether the host's FidelityFX serves the title's.
+    pub fn serving() -> bool {
+        HOST.get().is_some()
+    }
 
 fn load(dir: &Path) -> Result<(Host, String), String> {
     use std::os::windows::ffi::OsStrExt;
@@ -344,6 +446,25 @@ extern "C" fn ffxCreateContext(
         flags = format_args!("{:#x}", upscale.flags),
         "FidelityFX: upscaler context on the host"
     );
+    if let Some(&preset) = EXPECTED.get() {
+        let expected = preset.render_size(upscale.max_output);
+        if upscale.max_render == expected {
+            tracing::info!(
+                preset = preset.name(),
+                render = ?upscale.max_render,
+                output = ?upscale.max_output,
+                "FidelityFX: the title renders at the preset's size"
+            );
+        } else {
+            tracing::warn!(
+                preset = preset.name(),
+                render = ?upscale.max_render,
+                ?expected,
+                output = ?upscale.max_output,
+                "FidelityFX: the title renders at another size than the preset implies"
+            );
+        }
+    }
     OK
 }
 
@@ -522,5 +643,29 @@ mod tests {
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
         assert_eq!(host_state(0x14), None);
+    }
+
+    #[test]
+    fn fsr_presets_match_sdk_modes_and_render_sizes() {
+        for (preset, ratio, mode) in [
+            (Preset::Quality, 1.5, 1),
+            (Preset::Balanced, 1.7, 2),
+            (Preset::Performance, 2.0, 3),
+            (Preset::UltraPerformance, 3.0, 4),
+        ] {
+            assert_eq!(preset.ratio(), ratio);
+            assert_eq!(preset.quality_mode(), mode);
+            assert_eq!(Preset::from_name(preset.name()), Some(preset));
+        }
+        assert_eq!(Preset::Quality.render_size([1920, 1080]), [1280, 720]);
+        assert_eq!(Preset::Balanced.render_size([1920, 1080]), [1129, 635]);
+        assert_eq!(Preset::Performance.render_size([1920, 1080]), [960, 540]);
+        assert_eq!(Preset::UltraPerformance.render_size([1920, 1080]), [640, 360]);
+        assert_eq!(Preset::UltraPerformance.render_size([3840, 2160]), [1280, 720]);
+        assert_eq!(Request::parse("ultra-performance"), Ok(Request::Preset(Preset::UltraPerformance)));
+        assert_eq!(Request::parse("ultra"), Ok(Request::Preset(Preset::UltraPerformance)));
+        assert_eq!(Request::parse("off"), Ok(Request::Off));
+        assert_eq!(Request::parse(""), Ok(Request::Auto));
+        assert!(Request::parse("invalid").is_err());
     }
 }

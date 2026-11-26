@@ -10,6 +10,7 @@ mod mesh_census;
 mod prebuild;
 mod run;
 mod shader;
+mod title_profile;
 mod translate;
 
 use std::path::PathBuf;

@@ -123,9 +123,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         {
             let mut held = held();
             for &l in lists {
-                for segment in crate::list::segments(l) {
-                    let waits = segment.waits();
-                    held.push(this as usize, Item::Segment(segment, waits));
+                if let Some(recording) = crate::list::thin::take_submitted(l) {
+                    held.push(this as usize, Item::Thin(recording));
+                } else {
+                    for segment in crate::list::segments(l) {
+                        let waits = segment.waits();
+                        held.push(this as usize, Item::Segment(segment, waits));
+                    }
                 }
             }
             account().submissions += 1;
@@ -167,7 +171,11 @@ struct QueuedPresent {
 
 /// Every queue's held work.
 #[cfg(windows)]
-type Holding = crate::hold::Held<std::sync::Arc<crate::host::HostList>, QueuedPresent>;
+type Holding = crate::hold::Held<
+    std::sync::Arc<crate::host::HostList>,
+    QueuedPresent,
+    std::sync::Arc<crate::list::thin::Recording>,
+>;
 
 #[cfg(windows)]
 static HELD: std::sync::Mutex<Holding> = std::sync::Mutex::new(crate::hold::Held::new());
@@ -215,7 +223,7 @@ fn present_queue() -> bool {
 
 #[cfg(windows)]
 fn lane_active() -> bool {
-    async_submit() || present_queue()
+    async_submit() || present_queue() || crate::list::thin::on()
 }
 
 #[cfg(windows)]
@@ -224,6 +232,7 @@ struct AsyncState {
     done: u64,
     busy: bool,
     presents_queued: u32,
+    drainers: u32,
     why: Why,
 }
 
@@ -233,6 +242,7 @@ static ASYNC_MU: std::sync::Mutex<AsyncState> = std::sync::Mutex::new(AsyncState
     done: 0,
     busy: false,
     presents_queued: 0,
+    drainers: 0,
     why: Why::Submission,
 });
 #[cfg(windows)]
@@ -279,6 +289,16 @@ pub(crate) fn on_flight_landed() {
     pump_held_if_free(Why::Fence);
 }
 
+/// Called by a `"victory-list-*"` worker thread when a thin command list
+/// finishes translating (`CLOSE`), waking the async submission worker to unfold
+/// and run it.
+#[cfg(windows)]
+pub(crate) fn on_thin_ready() {
+    if ASYNC_STARTED.load(Ordering::Acquire) || lane_active() {
+        wake_async(Why::Submission);
+    }
+}
+
 /// Waits until the async worker has tested and executed all currently ready
 /// items in `HELD` (no-op if the worker has never been started).
 #[cfg(windows)]
@@ -287,6 +307,7 @@ fn drain_async(why: Why) {
         return;
     }
     let mut s = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
+    s.drainers += 1;
     s.wake += 1;
     s.why = why;
     let target = s.wake;
@@ -294,6 +315,7 @@ fn drain_async(why: Why) {
     while s.busy || s.done < target {
         s = ASYNC_DONE.wait(s).unwrap_or_else(|e| e.into_inner());
     }
+    s.drainers = s.drainers.saturating_sub(1);
 }
 
 #[cfg(windows)]
@@ -337,11 +359,41 @@ fn async_worker_loop() {
                             "held work runs without its waits after {VALVE:?} (safety valve)"
                         );
                     }
-                    h.take_ready(&read, &fence)
+                    h.take_ready(&read, &fence, &|r| r.done())
                 };
                 let check_elapsed = step_start.elapsed();
                 match step {
-                    crate::hold::ReadyStep::None => break,
+                    crate::hold::ReadyStep::None => {
+                        let draining = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner()).drainers > 0;
+                        if draining
+                            && let Some(pending) = held()
+                                .first_pending_thin(&|r: &std::sync::Arc<crate::list::thin::Recording>| r.done())
+                        {
+                            pending.wait();
+                            continue;
+                        }
+                        break;
+                    }
+                    crate::hold::ReadyStep::Thin {
+                        queue: q,
+                        thin,
+                        unknown,
+                    } => {
+                        if unknown > 0 {
+                            account().unknown += unknown;
+                        }
+                        let segs = crate::list::thin::take_segments(&thin);
+                        if !segs.is_empty() {
+                            let mut h = held();
+                            h.push_front(
+                                q,
+                                segs.into_iter().map(|s| {
+                                    let waits = s.waits();
+                                    Item::Segment(s, waits)
+                                }),
+                            );
+                        }
+                    }
                     crate::hold::ReadyStep::Piece {
                         segments,
                         waited,
@@ -450,6 +502,20 @@ const VALVE: std::time::Duration = std::time::Duration::from_secs(10);
 fn pump(held: &mut Holding, why: Why) {
     if held.is_empty() {
         return;
+    }
+    // Unfold any leftover thin items (e.g. right after live `thin=1 -> 0`).
+    while let Some((q, thin)) = held.pop_head_thin() {
+        thin.wait();
+        let segs = crate::list::thin::take_segments(&thin);
+        if !segs.is_empty() {
+            held.push_front(
+                q,
+                segs.into_iter().map(|s| {
+                    let waits = s.waits();
+                    Item::Segment(s, waits)
+                }),
+            );
+        }
     }
     let Some(host) = crate::host::host() else { return };
     let read = read_value;
