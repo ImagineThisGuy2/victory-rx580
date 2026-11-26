@@ -19,6 +19,9 @@
 //! - `sync_in_place` = `0` | `1` (AVX2 32-byte in-place descriptor heap diff instead of full page scan)
 //! - `join_barriers` = `0` | `1` (coalesce consecutive ResourceBarrier calls on host command lists)
 //! - `async_submit` = `0` | `1` (run host GPU submissions on a background worker thread)
+//! - `skip_draw_tables` = `0` | `1` (leave per-draw table descriptor slots to their draws in sync_heaps)
+//! - `one_flight` = `0` | `1` (non-blocking Host::execute with 1 flight in air + landing thread copy-back)
+//! - `present_queue` = `0` | `1` (queue PresentX on worker lane with frames_most=1 so next frame overlaps)
 //! - `shot` = `1` (saves `live_<n>_<settings>.png` on the next present and resets to `shot=0`)
 
 use std::path::PathBuf;
@@ -57,6 +60,9 @@ static SAFE_COPY: AtomicBool = AtomicBool::new(false);
 static SYNC_IN_PLACE: AtomicBool = AtomicBool::new(false);
 static JOIN_BARRIERS: AtomicBool = AtomicBool::new(false);
 static ASYNC_SUBMIT: AtomicBool = AtomicBool::new(false);
+static SKIP_DRAW_TABLES: AtomicBool = AtomicBool::new(false);
+static ONE_FLIGHT: AtomicBool = AtomicBool::new(false);
+static PRESENT_QUEUE: AtomicBool = AtomicBool::new(false);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -145,6 +151,15 @@ pub(crate) fn init() {
         let async_submit = std::env::var("VICTORY_ASYNC_SUBMIT")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_SUBMIT.store(async_submit, Relaxed);
+        let skip_draw_tables = std::env::var("VICTORY_SKIP_DRAW_TABLES")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        SKIP_DRAW_TABLES.store(skip_draw_tables, Relaxed);
+        let one_flight = std::env::var("VICTORY_ONE_FLIGHT")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        ONE_FLIGHT.store(one_flight, Relaxed);
+        let present_queue = std::env::var("VICTORY_PRESENT_QUEUE")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        PRESENT_QUEUE.store(present_queue, Relaxed);
         let path = default_path();
         tracing::info!(path = %path.display(), "live tuning file watching");
         let _ = POLL.set(Mutex::new(PollState {
@@ -306,6 +321,21 @@ pub(crate) fn join_barriers() -> bool {
 pub(crate) fn async_submit() -> bool {
     init();
     ASYNC_SUBMIT.load(Relaxed)
+}
+
+pub(crate) fn skip_draw_tables() -> bool {
+    init();
+    SKIP_DRAW_TABLES.load(Relaxed)
+}
+
+pub(crate) fn one_flight() -> bool {
+    init();
+    ONE_FLIGHT.load(Relaxed)
+}
+
+pub(crate) fn present_queue() -> bool {
+    init();
+    PRESENT_QUEUE.load(Relaxed)
 }
 
 /// Consumes a pending live screenshot request and returns `(name, fallback_dir)`.
@@ -594,6 +624,36 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid async_submit ignored");
                 }
             }
+            "skip_draw_tables" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = SKIP_DRAW_TABLES.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: skip_draw_tables={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid skip_draw_tables ignored");
+                }
+            }
+            "one_flight" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = ONE_FLIGHT.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: one_flight={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid one_flight ignored");
+                }
+            }
+            "present_queue" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = PRESENT_QUEUE.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: present_queue={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid present_queue ignored");
+                }
+            }
             "shot" => {
                 if parse_bool(val) == Some(true) {
                     SHOT_PENDING.store(true, Relaxed);
@@ -718,7 +778,7 @@ fn parse_mesh_batch(s: &str) -> Option<u32> {
     let t = s.trim().to_ascii_lowercase();
     match t.as_str() {
         "0" | "off" | "false" | "no" => Some(0),
-        "1" | "on" | "true" | "yes" => Some(8),
+        "1" | "on" | "true" | "yes" => Some(4),
         _ => t.parse::<u32>().ok().filter(|&n| (2..=32).contains(&n)),
     }
 }
@@ -797,14 +857,34 @@ mod tests {
 
         assert_eq!(parse_mesh_batch("0"), Some(0));
         assert_eq!(parse_mesh_batch("off"), Some(0));
-        assert_eq!(parse_mesh_batch("1"), Some(8));
+        assert_eq!(parse_mesh_batch("1"), Some(4));
         assert_eq!(parse_mesh_batch("16"), Some(16));
         assert_eq!(parse_mesh_batch("99"), None);
 
-        apply_text("safe_copy=1\nsync_in_place=1\njoin_barriers=1\nasync_submit=1\n");
-        assert!(safe_copy() && sync_in_place() && join_barriers() && async_submit());
-        apply_text("safe_copy=0\nsync_in_place=0\njoin_barriers=0\nasync_submit=0\n");
-        assert!(!safe_copy() && !sync_in_place() && !join_barriers() && !async_submit());
+        apply_text(
+            "safe_copy=1\nsync_in_place=1\njoin_barriers=1\nasync_submit=1\nskip_draw_tables=1\none_flight=1\npresent_queue=1\n",
+        );
+        assert!(
+            safe_copy()
+                && sync_in_place()
+                && join_barriers()
+                && async_submit()
+                && skip_draw_tables()
+                && one_flight()
+                && present_queue()
+        );
+        apply_text(
+            "safe_copy=0\nsync_in_place=0\njoin_barriers=0\nasync_submit=0\nskip_draw_tables=0\none_flight=0\npresent_queue=0\n",
+        );
+        assert!(
+            !safe_copy()
+                && !sync_in_place()
+                && !join_barriers()
+                && !async_submit()
+                && !skip_draw_tables()
+                && !one_flight()
+                && !present_queue()
+        );
 
         let src = "# comment\ngi_standin=0.25\nshot=1\nindirect_rest=0\n";
         assert_eq!(

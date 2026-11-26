@@ -130,7 +130,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             }
             account().submissions += 1;
         }
-        if async_submit() {
+        if lane_active() {
             wake_async(Why::Submission);
         } else {
             drain_async(Why::Submission);
@@ -159,9 +159,15 @@ pub(crate) enum Why {
 #[cfg(windows)]
 use crate::hold::Item;
 
+#[cfg(windows)]
+struct QueuedPresent {
+    frame: u64,
+    planes: Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>,
+}
+
 /// Every queue's held work.
 #[cfg(windows)]
-type Holding = crate::hold::Held<std::sync::Arc<crate::host::HostList>>;
+type Holding = crate::hold::Held<std::sync::Arc<crate::host::HostList>, QueuedPresent>;
 
 #[cfg(windows)]
 static HELD: std::sync::Mutex<Holding> = std::sync::Mutex::new(crate::hold::Held::new());
@@ -189,11 +195,35 @@ fn async_submit() -> bool {
     }
 }
 
+/// Whether `PresentX` is queued onto the background submission lane with
+/// `frames_most = 1` so Frame N+1 recording overlaps Frame N's GPU tail
+/// (`VICTORY_PRESENT_QUEUE=1` or live `present_queue=1`; off by default).
+#[cfg(windows)]
+fn present_queue() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::present_queue()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_PRESENT_QUEUE").is_some_and(|v| v != "0")
+        })
+    }
+}
+
+#[cfg(windows)]
+fn lane_active() -> bool {
+    async_submit() || present_queue()
+}
+
 #[cfg(windows)]
 struct AsyncState {
     wake: u64,
     done: u64,
     busy: bool,
+    presents_queued: u32,
     why: Why,
 }
 
@@ -202,6 +232,7 @@ static ASYNC_MU: std::sync::Mutex<AsyncState> = std::sync::Mutex::new(AsyncState
     wake: 0,
     done: 0,
     busy: false,
+    presents_queued: 0,
     why: Why::Submission,
 });
 #[cfg(windows)]
@@ -229,7 +260,7 @@ fn async_is_busy() -> bool {
         return false;
     }
     let s = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
-    s.busy || s.wake != s.done
+    s.busy || s.wake != s.done || s.presents_queued > 0
 }
 
 #[cfg(windows)]
@@ -239,6 +270,13 @@ fn wake_async(why: Why) {
     s.wake += 1;
     s.why = why;
     ASYNC_WAKE.notify_one();
+}
+
+/// Called by `"victory land"` after a `one_flight` submission finishes its GPU
+/// work, copy-back, bottom-of-pipe writes, and fence signals.
+#[cfg(windows)]
+pub(crate) fn on_flight_landed() {
+    pump_held_if_free(Why::Fence);
 }
 
 /// Waits until the async worker has tested and executed all currently ready
@@ -311,11 +349,7 @@ fn async_worker_loop() {
                         ..
                     } => {
                         let seg_count = segments.len() as u32;
-                        let lists: Vec<&crate::host::HostList> =
-                            segments.iter().map(|s| &**s).collect();
-                        host.execute(&lists);
-                        drop(lists);
-                        segments.into_iter().for_each(crate::list::recycle);
+                        host.execute_segments(segments, true);
                         let mut a = account();
                         a.pump += check_elapsed;
                         a.pieces += 1;
@@ -330,11 +364,23 @@ fn async_worker_loop() {
                         value,
                         unknown,
                     } => {
-                        crate::fence::set(f as This, value);
-                        crate::fence::let_go(f as This);
+                        if !host.attach_signal(f, value) {
+                            crate::fence::set(f as This, value);
+                            crate::fence::let_go(f as This);
+                        }
                         if unknown > 0 {
                             account().unknown += unknown;
                         }
+                    }
+                    crate::hold::ReadyStep::Present { present, unknown } => {
+                        if unknown > 0 {
+                            account().unknown += unknown;
+                        }
+                        host.settle_flight();
+                        run_present(host, present.frame, &present.planes);
+                        let mut s = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
+                        s.presents_queued = s.presents_queued.saturating_sub(1);
+                        ASYNC_DONE.notify_all();
                     }
                 }
             }
@@ -359,10 +405,13 @@ pub(crate) fn pump_held(why: Why) {
     {
         if matches!(why, Why::Present) {
             drain_async(why);
-            if !async_submit() {
+            if let Some(host) = crate::host::host() {
+                host.settle_flight();
+            }
+            if !lane_active() {
                 pump(&mut held(), why);
             }
-        } else if async_submit() {
+        } else if lane_active() {
             wake_async(why);
         } else {
             drain_async(why);
@@ -378,7 +427,7 @@ pub(crate) fn pump_held(why: Why) {
 pub(crate) fn pump_held_if_free(why: Why) {
     #[cfg(windows)]
     {
-        if async_submit() {
+        if lane_active() {
             wake_async(why);
         } else if !async_is_busy()
             && let Ok(mut held) = HELD.try_lock()
@@ -412,16 +461,15 @@ fn pump(held: &mut Holding, why: Why) {
     let started = std::time::Instant::now();
     let mut ran = std::time::Duration::ZERO;
     let mut run = |_: usize, segments: Vec<std::sync::Arc<crate::host::HostList>>| {
-        let lists: Vec<&crate::host::HostList> = segments.iter().map(|s| &**s).collect();
         let at = std::time::Instant::now();
-        host.execute(&lists);
+        host.execute_segments(segments, true);
         ran += at.elapsed();
-        drop(lists);
-        segments.into_iter().for_each(crate::list::recycle);
     };
     let mut signal = |f: usize, value: u64| {
-        crate::fence::set(f as This, value);
-        crate::fence::let_go(f as This);
+        if !host.attach_signal(f, value) {
+            crate::fence::set(f as This, value);
+            crate::fence::let_go(f as This);
+        }
     };
     let pumped = held.pump(&mut crate::hold::World {
         read: &read,
@@ -581,7 +629,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     #[cfg(windows)]
-    if async_submit() {
+    if lane_active() {
         {
             let mut h = held();
             crate::fence::keep(fence);
@@ -594,6 +642,12 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         if held.holds_work(this as usize) {
             crate::fence::keep(fence);
             held.push(this as usize, Item::Signal(fence as usize, value));
+        } else if let Some(host) = crate::host::host() {
+            crate::fence::keep(fence);
+            if !host.attach_signal(fence as usize, value) {
+                crate::fence::set(fence, value);
+                crate::fence::let_go(fence);
+            }
         } else {
             crate::fence::set(fence, value);
         }
@@ -617,9 +671,11 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     #[cfg(windows)]
     if crate::host::host().is_some()
-        && (crate::fence::value(fence) < value || async_is_busy())
+        && (crate::fence::value(fence) < value
+            || async_is_busy()
+            || crate::host::host().is_some_and(|h| h.has_flight()))
     {
-        if async_submit() {
+        if lane_active() {
             {
                 let mut h = held();
                 h.push(this as usize, Item::FenceWait(fence as usize, value));
@@ -627,6 +683,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             wake_async(Why::Wait);
         } else {
             drain_async(Why::Wait);
+            if let Some(host) = crate::host::host() {
+                host.settle_flight();
+            }
             if crate::fence::value(fence) < value {
                 let mut held = held();
                 held.push(this as usize, Item::FenceWait(fence as usize, value));
@@ -702,28 +761,41 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the first plane's first resource in our window.
-///
-/// shortcut: one plane, no scaling or placement, the source expected in
-/// the common state.
-extern "system" fn present(
-    _: This,
+#[cfg(windows)]
+fn collect_present_planes(
     planes: u32,
     plane_parameters: *const Plane,
-    _parameters: *const u8,
-) -> HRESULT {
-    // What may run before the frame is shown does.
-    // shortcut: PresentX does not wait behind work the queue still holds (it
-    // shows the frame as far as it ran); the frame line names such work.
-    pump_held(Why::Present);
-    let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    #[cfg(windows)]
+) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
+    if planes == 0 || plane_parameters.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes `planes` plane descriptions.
+    let slice = unsafe { std::slice::from_raw_parts(plane_parameters, planes.min(8) as usize) };
+    let mut out = Vec::with_capacity(slice.len());
+    for plane in slice {
+        if plane.count == 0 || plane.resources.is_null() {
+            continue;
+        }
+        // SAFETY: the plane lists `count` resources.
+        let resource = unsafe { *plane.resources };
+        if let Some(copy) = crate::resource::host_copy(resource) {
+            out.push((resource as usize, copy));
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn run_present(
+    host: &crate::host::Host,
+    frame: u64,
+    planes: &[(usize, std::sync::Arc<crate::resource::HostTexture>)],
+) {
     account_frame(frame);
     #[cfg(feature = "diagnostics")]
     crate::frame::presented();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
-        #[cfg(windows)]
         let (drawn, dispatched) = {
             static DRAWN: AtomicU64 = AtomicU64::new(0);
             static DISPATCHED: AtomicU64 = AtomicU64::new(0);
@@ -733,8 +805,6 @@ extern "system" fn present(
                 since(&DISPATCHED, crate::draw::dispatched()),
             )
         };
-        #[cfg(not(windows))]
-        let (drawn, dispatched) = (0, 0);
         tracing::info!(
             frame,
             draws,
@@ -743,57 +813,94 @@ extern "system" fn present(
             dispatched,
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
-        #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
         }
     }
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(feature = "diagnostics")]
     {
         crate::capture::presented(frame);
         if crate::capture::listed(frame) || crate::capture::has_targets() {
             crate::capture::dump_targets(frame);
         }
     }
+    if !planes.is_empty() {
+        let sources: Vec<(&_, u32)> = planes
+            .iter()
+            .map(|(_, copy)| (&copy.texture, copy.state.load(Ordering::Relaxed)))
+            .collect();
+        let shown = host.present(&sources, frame);
+        #[cfg(feature = "diagnostics")]
+        blinks(frame, planes[0].0 as This, sources[0].1, shown);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = shown;
+    }
+}
+
+/// Shows the first plane's first resource in our window.
+///
+/// shortcut: one plane, no scaling or placement, the source expected in
+/// the common state.
+extern "system" fn present(
+    this: This,
+    planes: u32,
+    plane_parameters: *const Plane,
+    _parameters: *const u8,
+) -> HRESULT {
     #[cfg(windows)]
-    if planes > 0
-        && !plane_parameters.is_null()
-        && let Some(host) = crate::host::host()
-    {
-        const COPY_SOURCE: u32 = 0x800;
-        // SAFETY: the title passes `planes` plane descriptions.
-        let slice = unsafe { std::slice::from_raw_parts(plane_parameters, planes.min(8) as usize) };
-        let mut resources = Vec::with_capacity(slice.len());
-        for plane in slice {
-            if plane.count == 0 || plane.resources.is_null() {
-                continue;
+    if let Some(host) = crate::host::host() {
+        let captured = collect_present_planes(planes, plane_parameters);
+        if present_queue() {
+            ensure_async_worker();
+            // `frames_most = 1`: wait only if the *previous* frame's PresentX
+            // has not finished yet, letting Frame N+1 overlap Frame N's GPU tail.
+            {
+                let mut s = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
+                while s.presents_queued >= 1 {
+                    s = ASYNC_DONE.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+                s.presents_queued += 1;
             }
-            // SAFETY: the plane lists `count` resources.
-            let resource = unsafe { *plane.resources };
-            if let Some(texture) = crate::resource::host_resource(resource) {
-                let state = crate::resource::host_transition(resource, COPY_SOURCE)
-                    .map_or(COPY_SOURCE, |(_, before)| before);
-                resources.push((resource, texture, state));
+            let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            {
+                let mut h = held();
+                h.push(
+                    this as usize,
+                    Item::Present(QueuedPresent {
+                        frame,
+                        planes: captured,
+                    }),
+                );
             }
+            wake_async(Why::Present);
+            return S_OK;
         }
-        if !resources.is_empty() {
-            let sources: Vec<(&_, u32)> = resources
-                .iter()
-                .map(|(_, tex, state)| (tex, *state))
-                .collect();
-            let shown = host.present(&sources, frame);
-            for &(resource, _, state) in &resources {
-                crate::resource::host_transition(resource, state);
-            }
-            #[cfg(feature = "diagnostics")]
-            blinks(frame, resources[0].0, resources[0].2, shown);
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = shown;
-        }
+        // Synchronous present: drain async worker, settle any flight, run present.
+        pump_held(Why::Present);
+        let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        run_present(host, frame, &captured);
+        return S_OK;
     }
     #[cfg(not(windows))]
-    let _ = (planes, plane_parameters);
+    {
+        let _ = (this, planes, plane_parameters);
+        pump_held(Why::Present);
+        let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        #[cfg(feature = "diagnostics")]
+        crate::frame::presented();
+        if frame.is_power_of_two() {
+            let (draws, dispatches) = crate::list::take_counts();
+            tracing::info!(
+                frame,
+                draws,
+                drawn = 0u64,
+                dispatches,
+                dispatched = 0u64,
+                "frame presented (since the last line: draws and dispatches, and those run on the host)"
+            );
+        }
+    }
     S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was

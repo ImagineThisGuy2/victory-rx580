@@ -63,6 +63,14 @@ pub(crate) struct HostHeap {
     /// Shadow of the title heap's 32-byte records for `sync_in_place` (AVX2 diff);
     /// lazily allocated when `sync_in_place` is enabled and freed if toggled off.
     seen: Mutex<Vec<u8>>,
+    /// Non-zero wrapping frame stamp (`(frame % 65535) + 1`) when slot `i` was
+    /// last read through a draw's descriptor table (`mirror(..., for_draw=true)`).
+    /// Used by `skip_draw_tables` (`fxceless 9376fd60`) so `sync_heaps` leaves
+    /// per-frame draw-table ring slots to their draws.
+    tabled: Vec<std::sync::atomic::AtomicU16>,
+    /// Tracks `skip_draw_tables` state on the previous `sync_pages_in_place`
+    /// call so toggling `1 -> 0` invalidates `seen` cleanly.
+    last_skip_tables: std::sync::atomic::AtomicBool,
 }
 
 /// Whether newly created / unuploaded texture slots show a neutral 1x1 gray
@@ -111,6 +119,44 @@ pub(crate) fn take_sync_in_place_stats() -> (u64, u64) {
         SYNC_IN_PLACE_STATS[0].swap(0, Relaxed),
         SYNC_IN_PLACE_STATS[1].swap(0, Relaxed),
     )
+}
+
+/// Whether `sync_heaps` skips slots that draws read through descriptor tables
+/// lately (`VICTORY_SKIP_DRAW_TABLES=1` or live `skip_draw_tables=1`; default off).
+pub(crate) fn skip_draw_tables() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::skip_draw_tables()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_SKIP_DRAW_TABLES").is_some_and(|v| v != "0")
+        })
+    }
+}
+
+static SKIP_TABLED_STATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn take_skip_tabled() -> u64 {
+    SKIP_TABLED_STATS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn frame_stamp() -> u16 {
+    ((crate::frame::current() % 65_535) + 1) as u16
+}
+
+fn stamp_within(now: u16, seen: u16, window: u16) -> bool {
+    if seen == 0 {
+        return false;
+    }
+    let diff = if now >= seen {
+        now - seen
+    } else {
+        (65_535 - seen) + now
+    };
+    diff <= window
 }
 
 /// A 1x1 neutral gray texture (0x80 RGBA8), shown by `show_after` in place of
@@ -425,6 +471,14 @@ impl HostHeap {
             viewed: Default::default(),
             pending_show: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
+            tabled: if sampler {
+                Vec::new()
+            } else {
+                (0..count as usize)
+                    .map(|_| std::sync::atomic::AtomicU16::new(0))
+                    .collect()
+            },
+            last_skip_tables: std::sync::atomic::AtomicBool::new(false),
         };
         if !sampler {
             crate::bindless::register(&h.viewed);
@@ -894,11 +948,14 @@ impl HostHeap {
             seen.clear();
             seen.shrink_to_fit();
         }
-        let scan_chunk = |chunk: &[(usize, usize)]| -> (u64, Vec<u32>) {
+        let skip_tables = !self.sampler && skip_draw_tables();
+        let now_stamp = if skip_tables { frame_stamp() } else { 0 };
+        let scan_chunk = |chunk: &[(usize, usize)]| -> (u64, u64, Vec<u32>) {
             let mut page_bytes = Vec::new();
             let mut tagged: Vec<(u32, u32, u32)> = Vec::new();
             let mut stale = Vec::new();
             let mut looked = 0u64;
+            let mut skipped_tabled = 0u64;
             for &(from, to) in chunk {
                 let len = to - from;
                 page_bytes.resize(len, 0);
@@ -915,6 +972,10 @@ impl HostHeap {
                 {
                     let made = self.made.read().unwrap_or_else(|e| e.into_inner());
                     for i in first..last {
+                        if skip_tables && self.tabled_lately(i, now_stamp) {
+                            skipped_tabled += 1;
+                            continue;
+                        }
                         let slot_addr = (start + u64::from(i) * step) as usize;
                         let [tag, view, generation] = if slot_addr >= from && slot_addr + 12 <= to {
                             let off = slot_addr - from;
@@ -954,21 +1015,24 @@ impl HostHeap {
                     }
                 }
             }
-            (looked, stale)
+            (looked, skipped_tabled, stale)
         };
 
         const CHUNK: usize = 4;
         let stale: Vec<u32> = if pages.len() >= CHUNK * 2 {
             let chunks: Vec<&[(usize, usize)]> = pages.chunks(CHUNK).collect();
-            let results: Vec<Mutex<(u64, Vec<u32>)>> =
-                (0..chunks.len()).map(|_| Mutex::new((0, Vec::new()))).collect();
+            let results: Vec<Mutex<(u64, u64, Vec<u32>)>> =
+                (0..chunks.len()).map(|_| Mutex::new((0, 0, Vec::new()))).collect();
             crate::texture::in_parallel(chunks.len(), |c| {
                 let res = scan_chunk(chunks[c]);
                 *results[c].lock().unwrap_or_else(|e| e.into_inner()) = res;
             });
             let mut all = Vec::new();
             for r in results {
-                let (looked, s) = r.into_inner().unwrap_or_else(|e| e.into_inner());
+                let (looked, skipped, s) = r.into_inner().unwrap_or_else(|e| e.into_inner());
+                if skipped > 0 {
+                    SKIP_TABLED_STATS.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::SyncSlots, looked);
                 let _ = looked;
@@ -976,7 +1040,10 @@ impl HostHeap {
             }
             all
         } else {
-            let (looked, s) = scan_chunk(pages);
+            let (looked, skipped, s) = scan_chunk(pages);
+            if skipped > 0 {
+                SKIP_TABLED_STATS.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SyncSlots, looked);
             let _ = looked;
@@ -985,6 +1052,14 @@ impl HostHeap {
         for i in stale {
             self.mirror(i, start + u64::from(i) * step, false);
         }
+    }
+
+    fn tabled_lately(&self, index: u32, now_stamp: u16) -> bool {
+        let Some(slot) = self.tabled.get(index as usize) else {
+            return false;
+        };
+        let seen = slot.load(std::sync::atomic::Ordering::Relaxed);
+        stamp_within(now_stamp, seen, 16)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1019,20 +1094,30 @@ impl HostHeap {
             }
             ranges = merged;
         }
+        let skip_tables = !self.sampler && skip_draw_tables();
+        let was_skip = self
+            .last_skip_tables
+            .swap(skip_tables, std::sync::atomic::Ordering::Relaxed);
+        let now_stamp = if skip_tables { frame_stamp() } else { 0 };
         let stale: Vec<u32> = {
             let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
             let need_bytes = (self.count as usize) * 32;
+            if was_skip && !skip_tables {
+                // Toggled skip_draw_tables 1 -> 0: force re-check of skipped slots once.
+                seen.fill(0xFF);
+            }
             if seen.len() < need_bytes {
                 seen.resize(need_bytes, 0xFF);
             }
             let seen_base = seen.as_mut_ptr() as usize;
 
-            let scan_chunk = |chunk: &[(usize, usize)]| -> (u64, u64, Vec<u32>) {
+            let scan_chunk = |chunk: &[(usize, usize)]| -> (u64, u64, u64, Vec<u32>) {
                 let mut bits: Vec<u64> = Vec::new();
                 let mut tagged: Vec<(u32, u32, u32)> = Vec::new();
                 let mut stale: Vec<u32> = Vec::new();
                 let mut scanned = 0u64;
                 let mut changed = 0u64;
+                let mut skipped_tabled = 0u64;
                 for &(first, last) in chunk {
                     let n = last - first;
                     scanned += n as u64;
@@ -1061,6 +1146,10 @@ impl HostHeap {
                                 }
                                 changed += 1;
                                 let slot = (first + rel) as u32;
+                                if skip_tables && self.tabled_lately(slot, now_stamp) {
+                                    skipped_tabled += 1;
+                                    continue;
+                                }
                                 // SAFETY: `rel < n`, `seen_ptr + rel * 32` holds the
                                 // 32-byte record just copied from title memory.
                                 let [tag, view, generation] = unsafe {
@@ -1093,32 +1182,39 @@ impl HostHeap {
                         }
                     }
                 }
-                (scanned, changed, stale)
+                (scanned, changed, skipped_tabled, stale)
             };
 
             const CHUNK: usize = 4;
             if ranges.len() >= CHUNK * 2 {
                 let chunks: Vec<&[(usize, usize)]> = ranges.chunks(CHUNK).collect();
-                let results: Vec<Mutex<(u64, u64, Vec<u32>)>> =
-                    (0..chunks.len()).map(|_| Mutex::new((0, 0, Vec::new()))).collect();
+                let results: Vec<Mutex<(u64, u64, u64, Vec<u32>)>> =
+                    (0..chunks.len()).map(|_| Mutex::new((0, 0, 0, Vec::new()))).collect();
                 crate::texture::in_parallel(chunks.len(), |c| {
                     let res = scan_chunk(chunks[c]);
                     *results[c].lock().unwrap_or_else(|e| e.into_inner()) = res;
                 });
                 let mut all = Vec::new();
                 for r in results {
-                    let (scanned, changed, s) = r.into_inner().unwrap_or_else(|e| e.into_inner());
+                    let (scanned, changed, skipped, s) =
+                        r.into_inner().unwrap_or_else(|e| e.into_inner());
                     SYNC_IN_PLACE_STATS[0].fetch_add(changed, std::sync::atomic::Ordering::Relaxed);
                     SYNC_IN_PLACE_STATS[1].fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+                    if skipped > 0 {
+                        SKIP_TABLED_STATS.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::SyncSlots, scanned);
                     all.extend(s);
                 }
                 all
             } else {
-                let (scanned, changed, s) = scan_chunk(&ranges);
+                let (scanned, changed, skipped, s) = scan_chunk(&ranges);
                 SYNC_IN_PLACE_STATS[0].fetch_add(changed, std::sync::atomic::Ordering::Relaxed);
                 SYNC_IN_PLACE_STATS[1].fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+                if skipped > 0 {
+                    SKIP_TABLED_STATS.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::SyncSlots, scanned);
                 s
@@ -1147,6 +1243,11 @@ impl HostHeap {
                 );
             }
             return None;
+        }
+        if for_draw
+            && let Some(slot) = self.tabled.get(index as usize)
+        {
+            slot.store(frame_stamp(), std::sync::atomic::Ordering::Relaxed);
         }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };

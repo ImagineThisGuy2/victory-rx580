@@ -63,13 +63,16 @@ impl ValueWait {
 }
 
 /// What a queue holds, in its order.
-pub(crate) enum Item<S> {
+pub(crate) enum Item<S, P = ()> {
     /// A list segment and the waits at its start.
     Segment(S, Vec<ValueWait>),
     /// A fence Signal: the fence and its value.
     Signal(usize, u64),
     /// A fence Wait: until the fence reaches the value.
     FenceWait(usize, u64),
+    /// A queued PresentX (`VICTORY_PRESENT_QUEUE=1`), strictly ordered behind
+    /// earlier work on its queue and ahead of the next frame's work.
+    Present(P),
 }
 
 /// What a pump did, for the frame's accounting.
@@ -87,9 +90,10 @@ pub(crate) struct Pumped {
 
 /// One ready step popped by [`Held::take_ready`] so callers (async submission
 /// worker) can execute it without holding the `Held` lock.
-pub(crate) enum ReadyStep<S> {
+pub(crate) enum ReadyStep<S, P = ()> {
     None,
     Piece {
+        #[allow(dead_code)]
         queue: usize,
         segments: Vec<S>,
         waited: Vec<(usize, Duration)>,
@@ -100,24 +104,28 @@ pub(crate) enum ReadyStep<S> {
         value: u64,
         unknown: u32,
     },
+    Present {
+        present: P,
+        unknown: u32,
+    },
 }
 
 /// Every queue's held work.
-pub(crate) struct Held<S> {
-    queues: Vec<(usize, Fifo<S>)>,
+pub(crate) struct Held<S, P = ()> {
+    queues: Vec<(usize, Fifo<S, P>)>,
 }
 
 /// A queue's items, each with when it was pushed and whether it is fresh
 /// (not yet found waiting).
-type Fifo<S> = VecDeque<(Item<S>, Instant, bool)>;
+type Fifo<S, P> = VecDeque<(Item<S, P>, Instant, bool)>;
 
-impl<S> Default for Held<S> {
+impl<S, P> Default for Held<S, P> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<S> Held<S> {
+impl<S, P> Held<S, P> {
     pub(crate) const fn new() -> Self {
         Held { queues: Vec::new() }
     }
@@ -136,10 +144,10 @@ pub(crate) struct World<'a, S> {
     pub(crate) signal: &'a mut dyn FnMut(usize, u64),
 }
 
-impl<S> Held<S> {
+impl<S, P> Held<S, P> {
     /// Appends `item` to `queue`'s FIFO, marked fresh: whether it waited is
     /// decided by its first test.
-    pub(crate) fn push(&mut self, queue: usize, item: Item<S>) {
+    pub(crate) fn push(&mut self, queue: usize, item: Item<S, P>) {
         let now = Instant::now();
         match self.queues.iter_mut().find(|(q, _)| *q == queue) {
             Some((_, items)) => items.push_back((item, now, true)),
@@ -147,7 +155,8 @@ impl<S> Held<S> {
         }
     }
 
-    /// Runs every queue's heads that may run, until none can.
+    /// Runs every queue's heads that may run, until none can (stops before any
+    /// queued `Item::Present`, which is drained via [`Held::take_ready`]).
     pub(crate) fn pump(&mut self, w: &mut World<S>) -> Pumped {
         let mut done = Pumped::default();
         loop {
@@ -156,7 +165,7 @@ impl<S> Held<S> {
                 let mut piece = Vec::new();
                 loop {
                     let ready = match items.front_mut() {
-                        None => false,
+                        None | Some((Item::Present(_), ..)) => false,
                         Some((Item::Segment(_, waits), since, fresh)) => {
                             let mut ok = true;
                             for wait in waits.iter() {
@@ -200,7 +209,7 @@ impl<S> Held<S> {
                             done.segments += 1;
                         }
                         Some(Item::Signal(fence, value)) => (w.signal)(fence, value),
-                        Some(Item::FenceWait(..)) | None => {}
+                        Some(Item::FenceWait(..)) | Some(Item::Present(..)) | None => {}
                     }
                 }
                 if !piece.is_empty() {
@@ -216,14 +225,14 @@ impl<S> Held<S> {
         done
     }
 
-    /// Pops the next ready piece (consecutive runnable segments of one queue)
-    /// or fence `Signal` without executing it, so an async submission worker
-    /// can drop the `Held` mutex while running the host GPU submission.
+    /// Pops the next ready piece (consecutive runnable segments of one queue),
+    /// fence `Signal`, or queued `Present` without executing it, so an async
+    /// submission worker can drop the `Held` mutex while executing.
     pub(crate) fn take_ready(
         &mut self,
         read: &dyn Fn(u64, u8) -> Option<u64>,
         fence: &dyn Fn(usize) -> u64,
-    ) -> ReadyStep<S> {
+    ) -> ReadyStep<S, P> {
         let mut unknown = 0u32;
         for (queue, items) in &mut self.queues {
             let mut piece = Vec::new();
@@ -269,6 +278,22 @@ impl<S> Held<S> {
                                 value,
                                 unknown,
                             };
+                        }
+                    }
+                    Some((Item::Present(..), ..)) => {
+                        if !piece.is_empty() {
+                            let q = *queue;
+                            self.queues.retain(|(_, it)| !it.is_empty());
+                            return ReadyStep::Piece {
+                                queue: q,
+                                segments: piece,
+                                waited,
+                                unknown,
+                            };
+                        }
+                        if let Some((Item::Present(present), ..)) = items.pop_front() {
+                            self.queues.retain(|(_, it)| !it.is_empty());
+                            return ReadyStep::Present { present, unknown };
                         }
                     }
                     Some((Item::FenceWait(f, value), _, fresh)) => {
@@ -548,7 +573,7 @@ mod tests {
             f.writes.insert("c1", vec![(0x10, 1)]);
             f.writes.insert("g1", vec![(0x20, 1)]);
         }
-        let mut held = Held::default();
+        let mut held: Held<&'static str> = Held::default();
         held.push(2, Item::Segment("c1", vec![ge(0x08, 1)]));
         held.push(2, Item::Signal(9, 1));
         held.push(2, Item::Segment("c2", vec![ge(0x20, 1)]));
@@ -575,6 +600,7 @@ mod tests {
                     f.fences.insert(fence, value);
                     f.log.push(format!("signal {fence} {value}"));
                 }
+                ReadyStep::Present { .. } => {}
             }
         }
         assert_eq!(
@@ -582,5 +608,24 @@ mod tests {
             ["q1: g0", "q2: c1", "signal 9 1", "q1: g1", "q2: c2"]
         );
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn queued_present_stays_between_frame_segments() {
+        let mut held: Held<&'static str, u64> = Held::new();
+        held.push(1, Item::Segment("f1_a", vec![]));
+        held.push(1, Item::Segment("f1_b", vec![]));
+        held.push(1, Item::Present(1));
+        held.push(1, Item::Segment("f2_a", vec![]));
+        let mut order = Vec::new();
+        loop {
+            match held.take_ready(&|_, _| Some(0), &|_| 0) {
+                ReadyStep::None => break,
+                ReadyStep::Piece { segments, .. } => order.push(segments.join(" ")),
+                ReadyStep::Signal { .. } => {}
+                ReadyStep::Present { present, .. } => order.push(format!("present {present}")),
+            }
+        }
+        assert_eq!(order, ["f1_a f1_b", "present 1", "f2_a"]);
     }
 }

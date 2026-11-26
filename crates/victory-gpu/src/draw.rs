@@ -1648,8 +1648,13 @@ impl State {
         if f.signatures.is_none() || crate::mesh_indirect::convert().is_none() {
             return None;
         }
-        let slice_bytes = (crate::mesh_indirect::bytes() / u64::from(batch_max)).max(512 << 10);
-        let regions = crate::mesh_indirect::regions_capped(&f.layout, slice_bytes);
+        // Keep the full `mesh_indirect::regions(&f.layout)` capacity (same as
+        // unbatched `indirect_mesh_fallback`) so large character/vehicle meshes
+        // are NEVER starved (`mesh_cap_refused`). Batched draws get up to
+        // `batch_max * regions.bytes` (capped at 32 MiB, shared across lists via
+        // `MESH_SPARE`) without wrapping over earlier items in the same batch.
+        let regions = crate::mesh_indirect::regions(&f.layout);
+        let batch_data_cap = (u64::from(batch_max) * regions.bytes).min(32 << 20);
         let draws = (u64::from(records) * u64::from(COMPUTE_STRIDE)).next_multiple_of(256);
         let commands_len = draws + u64::from(records) * u64::from(draw_stride(f.expanded));
         let (Ok(draws32), Ok(index_bytes)) =
@@ -1661,11 +1666,14 @@ impl State {
             self.flush_mesh_batch(list);
         }
         let pair = if self.mesh_batch.is_empty() {
-            list.mesh_scratch(regions.bytes, ScratchPool::Data)
-                .and_then(|d| list.mesh_scratch(commands_len, ScratchPool::Commands).map(|c| (d, c)))
+            list.mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, true)
+                .and_then(|d| {
+                    list.mesh_scratch(commands_len, ScratchPool::Commands)
+                        .map(|c| (d, c))
+                })
         } else {
             match list
-                .mesh_scratch_no_wrap(regions.bytes, ScratchPool::Data)
+                .mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, false)
                 .and_then(|d| {
                     list.mesh_scratch_no_wrap(commands_len, ScratchPool::Commands)
                         .map(|c| (d, c))
@@ -1674,10 +1682,11 @@ impl State {
                 None => {
                     // Pool would wrap over offsets still in use by pending batch: flush first.
                     self.flush_mesh_batch(list);
-                    list.mesh_scratch(regions.bytes, ScratchPool::Data).and_then(|d| {
-                        list.mesh_scratch(commands_len, ScratchPool::Commands)
-                            .map(|c| (d, c))
-                    })
+                    list.mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, true)
+                        .and_then(|d| {
+                            list.mesh_scratch(commands_len, ScratchPool::Commands)
+                                .map(|c| (d, c))
+                        })
                 }
             }
         };

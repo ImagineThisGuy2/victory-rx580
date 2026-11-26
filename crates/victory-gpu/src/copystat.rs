@@ -104,12 +104,29 @@ pub(crate) enum C {
     /// Title threads writing a view into a shader-visible heap: time
     /// waiting for the heaps' lock (held by heap syncs and other writers).
     MirrorWaitUs,
+    /// Title command list recording calls (`list::with_state`) and summed ns.
+    RecordCalls,
+    RecordNs,
 }
-const COUNTERS: usize = 61;
+const COUNTERS: usize = 63;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
+}
+
+/// Notes one command-list recording call that began at `started`.
+pub(crate) fn recorded(started: std::time::Instant) {
+    add(C::RecordCalls, 1);
+    add(C::RecordNs, started.elapsed().as_nanos() as u64);
+}
+
+/// Takes `(calls, nanoseconds)` of command-list recording since the last call.
+pub(crate) fn take_recording() -> (u64, u64) {
+    (
+        COUNT[C::RecordCalls as usize].swap(0, Relaxed),
+        COUNT[C::RecordNs as usize].swap(0, Relaxed),
+    )
 }
 
 /// How copies run: 0 guarded (as always), 1 plain, 2 not at all.

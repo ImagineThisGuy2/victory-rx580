@@ -199,20 +199,22 @@ pub(crate) fn uploads(
     heaps: &[Arc<Viewed>],
     textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
 ) -> Option<Uploads> {
-    static LIST: Mutex<Holder> = Mutex::new(Holder(None));
-    let mut guard = LIST.lock().unwrap_or_else(|e| e.into_inner());
     crate::texture::recycle();
-    match &guard.0 {
+    let list = match UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()).0.take() {
         // Closed by the last submission, which has run.
-        Some(list) => list.reset(),
-        // Made open.
+        Some(list) => {
+            list.reset();
+            list
+        }
+        // Made open (first use, or previous upload list is still in flight).
         None => {
             let list = crate::host::host()?.new_list().ok()?;
             list.set_ours();
-            guard.0 = Some(list);
+            list
         }
-    }
-    let list = guard.0.as_ref()?;
+    };
+    let uploads = Uploads(Some(list));
+    let list = uploads.list();
     // What to bring up: the textures lists read through tables, and those
     // the heaps view that shaders read lately. Collected under the heaps'
     // locks and brought up without them, several at a time: reading title
@@ -281,21 +283,35 @@ pub(crate) fn uploads(
     }
     list.close();
     // A list recording nothing is not run (its reset next time is fine).
-    recorded.then_some(Uploads(guard))
+    recorded.then_some(uploads)
 }
 
-/// The upload list, used under its lock only.
-pub(crate) struct Holder(Option<HostList>);
-// SAFETY: D3D12 objects are free-threaded; the list is used by one
-// submission at a time, under the lock.
+/// Reusable closed upload list between submissions.
+struct Holder(Option<HostList>);
+// SAFETY: D3D12 objects are free-threaded; the list is taken out for one
+// submission and returned on Drop after that submission finishes on the GPU.
 unsafe impl Send for Holder {}
 
-/// The upload list of a submission, ours until it has run.
-pub(crate) struct Uploads(std::sync::MutexGuard<'static, Holder>);
+static UPLOAD_LIST: Mutex<Holder> = Mutex::new(Holder(None));
+
+/// The upload list of a submission, ours until it has run on the GPU (`Send` so
+/// `one_flight` can hand it to the landing thread).
+pub(crate) struct Uploads(Option<HostList>);
 
 impl Uploads {
     pub(crate) fn list(&self) -> &HostList {
-        self.0.0.as_ref().expect("made before it is handed out")
+        self.0.as_ref().expect("held until dropped")
+    }
+}
+
+impl Drop for Uploads {
+    fn drop(&mut self) {
+        if let Some(list) = self.0.take() {
+            let mut slot = UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.0.is_none() {
+                slot.0 = Some(list);
+            }
+        }
     }
 }
 
