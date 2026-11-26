@@ -4458,6 +4458,25 @@ impl Meter {
                         .collect();
                     tracing::info!("indirect_ops: {}", parts.join(" | "));
                 }
+                let (m_miss, m_ns) = crate::descriptor::host::take_mirror_diag();
+                if m_miss.iter().any(|&c| c > 0) || m_ns.iter().any(|&t| t > 0) {
+                    tracing::info!(
+                        "mirror_diag: miss[no_tag={:.0} key_chg={:.0} lazy_tex={:.0} neutral={:.0} failed={:.0} up_to_date={:.0}] \
+                         sub_ms[view_at={:.1} prepare={:.1} make={:.1} viewed={:.1} keep={:.1} readable={:.1}]",
+                        m_miss[0] as f64 / copy_frames,
+                        m_miss[1] as f64 / copy_frames,
+                        m_miss[2] as f64 / copy_frames,
+                        m_miss[3] as f64 / copy_frames,
+                        m_miss[4] as f64 / copy_frames,
+                        m_miss[5] as f64 / copy_frames,
+                        m_ns[0] as f64 / 1e6 / copy_frames,
+                        m_ns[1] as f64 / 1e6 / copy_frames,
+                        m_ns[2] as f64 / 1e6 / copy_frames,
+                        m_ns[3] as f64 / 1e6 / copy_frames,
+                        m_ns[4] as f64 / 1e6 / copy_frames,
+                        m_ns[5] as f64 / 1e6 / copy_frames,
+                    );
+                }
                 let mirror_fast = crate::descriptor::host::take_mirror_fast();
                 let (readable_fast, window_hits, window_fills) = crate::draw::take_fast_stats();
                 crate::list::thin::line(copy_frames);

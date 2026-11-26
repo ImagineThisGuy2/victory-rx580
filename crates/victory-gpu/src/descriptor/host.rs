@@ -33,10 +33,14 @@ pub(crate) struct HostHeap {
     /// mirroring different draw-table ring slots never contend on one heap-wide lock.
     slot_locks: Box<[Mutex<()>]>,
     /// Lock-free mirror of `made` for `fast_record=1` (`ka1/main 31a9fd2e`):
-    /// written under `made.write()`, cleared before modifying/nulling/evicting
-    /// and published `Release` only once the descriptor and `kept` resource are
-    /// in place (never published for deferred/neutral textures).
+    /// written under `slot_locks`, cleared before modifying/nulling/evicting
+    /// and published `Release` once the descriptor (or `show_after` neutral
+    /// stand-in, which `flush_shown` clears before flipping) is in place.
     made_fast: Vec<std::sync::atomic::AtomicU64>,
+    /// Negative cache for failed texture makes (`kept == None && !later && !hold_neutral`):
+    /// stores the non-zero [`TEXTURE_EPOCH`] at which `made[index]` failed so draws
+    /// fast-skip retrying `prepare`/`make` until a new host texture is created or evicted.
+    made_fail_epoch: Vec<std::sync::atomic::AtomicU32>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -185,6 +189,61 @@ static MIRROR_FAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 pub(crate) fn take_mirror_fast() -> u64 {
     MIRROR_FAST.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Monotonic non-zero epoch bumped whenever a new host texture is created or
+/// evicted, invalidating per-slot negative cache entries in `made_fail_epoch`.
+static TEXTURE_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+#[inline]
+fn current_texture_epoch() -> u32 {
+    TEXTURE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn bump_texture_epoch() {
+    let _ = TEXTURE_EPOCH.fetch_update(
+        std::sync::atomic::Ordering::Release,
+        std::sync::atomic::Ordering::Relaxed,
+        |v| Some(if v >= u32::MAX - 1 { 1 } else { v + 1 }),
+    );
+}
+
+/// Diagnostics (`mirror_diag:` 5s log): why draw-table slots fell into
+/// `mirror_for_draw` and where time inside `mirror_for_draw` went.
+/// Miss counts: `[0]` no_tag/empty, `[1]` key_changed, `[2]` lazy_tex,
+/// `[3]` hold_neutral, `[4]` make_failed, `[5]` already_up_to_date.
+/// Sub-step ns: `[0]` view_at, `[1]` prepare, `[2]` make, `[3]` viewed,
+/// `[4]` keep, `[5]` readable.
+#[cfg(feature = "diagnostics")]
+static MIRROR_MISS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+#[cfg(feature = "diagnostics")]
+static MIRROR_SUB_NS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "diagnostics")]
+#[inline]
+pub(crate) fn add_mirror_readable_ns(ns: u64) {
+    MIRROR_SUB_NS[5].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_mirror_diag() -> ([u64; 6], [u64; 6]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        std::array::from_fn(|i| MIRROR_MISS[i].swap(0, Relaxed)),
+        std::array::from_fn(|i| MIRROR_SUB_NS[i].swap(0, Relaxed)),
+    )
+}
+
+/// Lock-free result of [`HostHeap::mirror_fast_slot`].
+pub(crate) enum FastSlot {
+    /// Slot is already mirrored for packed `(generation << 32 | index)` key.
+    Hit(u64),
+    /// Title slot holds no view record and host slot is already null.
+    Empty,
+    /// Slow path (`mirror_for_draw`) required.
+    Miss,
 }
 
 static SKIP_TABLED_STATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -517,6 +576,9 @@ impl HostHeap {
                 .into_boxed_slice(),
             made_fast: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            made_fail_epoch: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             kept: (0..(count + extra).div_ceil(KEPT_PIECE))
                 .map(|_| Mutex::new(vec![None; KEPT_PIECE as usize]))
@@ -878,6 +940,17 @@ impl HostHeap {
     fn made_fast_set(&self, index: u32, key: u64) {
         if let Some(slot) = self.made_fast.get(index as usize) {
             slot.store(key, std::sync::atomic::Ordering::Release);
+        }
+        if key == 0
+            && let Some(ep) = self.made_fail_epoch.get(index as usize)
+        {
+            ep.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn made_fail_set(&self, index: u32, epoch: u32) {
+        if let Some(ep) = self.made_fail_epoch.get(index as usize) {
+            ep.store(epoch, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1352,28 +1425,38 @@ impl HostHeap {
         }
     }
 
-    /// Lock-free check (`fast_record=1`): returns the packed view `key` if host
-    /// slot `index` is already mirrored from the exact record at `handle`
-    /// without locking `VIEWS` or cloning `View`.
+    /// Lock-free check (`fast_record=1`): classifies host slot `index` against
+    /// the title record at `handle` without locking `VIEW_SLOTS` or cloning `View`.
     #[inline]
-    pub(crate) fn mirror_fast_key(&self, index: u32, handle: u64) -> Option<u64> {
+    pub(crate) fn mirror_fast_slot(&self, index: u32, handle: u64) -> FastSlot {
         if index >= self.count || !fast_record() {
-            return None;
+            return FastSlot::Miss;
         }
         if let Some(slot) = self.tabled.get(index as usize) {
             slot.store(frame_stamp(), std::sync::atomic::Ordering::Relaxed);
         }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        let key = u64::from(generation) << 32 | u64::from(i);
-        if tag == VIEW_TAG
-            && key != 0
-            && self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
-        {
-            MIRROR_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Some(key);
+        if tag != VIEW_TAG {
+            if self.made_load(index) == 0 {
+                MIRROR_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return FastSlot::Empty;
+            }
+            return FastSlot::Miss;
         }
-        None
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if key != 0 {
+            if self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire) == key {
+                MIRROR_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return FastSlot::Hit(key);
+            }
+            let ep = self.made_fail_epoch[index as usize].load(std::sync::atomic::Ordering::Acquire);
+            if ep != 0 && ep == current_texture_epoch() && self.made_load(index) == key {
+                MIRROR_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return FastSlot::Empty;
+            }
+        }
+        FastSlot::Miss
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -1438,16 +1521,35 @@ impl HostHeap {
             MIRROR_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some((view, Prepared::None, key));
         }
+        #[cfg(feature = "diagnostics")]
+        let t_va = for_draw.then(std::time::Instant::now);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = t_va {
+            MIRROR_SUB_NS[0].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         // Lock-free up-to-date check before preparing or taking the slot lock.
         if let Some(ref view) = view {
-            if self.made_load(index) == key
-                && !(for_draw && is_texture(view) && !self.kept_is_some(index))
-            {
-                let fast = self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire);
-                return Some((view.clone(), Prepared::None, if fast == key { key } else { 0 }));
+            if self.made_load(index) == key {
+                let fail_cached = for_draw && {
+                    let ep = self.made_fail_epoch[index as usize]
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    ep != 0 && ep == current_texture_epoch()
+                };
+                if fail_cached || !(for_draw && is_texture(view) && !self.kept_is_some(index)) {
+                    #[cfg(feature = "diagnostics")]
+                    if for_draw {
+                        MIRROR_MISS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let fast = self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire);
+                    return Some((view.clone(), Prepared::None, if fast == key { key } else { 0 }));
+                }
             }
         } else {
+            #[cfg(feature = "diagnostics")]
+            if for_draw {
+                MIRROR_MISS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if self.made_load(index) == 0 {
                 return None;
             }
@@ -1475,11 +1577,18 @@ impl HostHeap {
         // outside the slot lock, and keep the Arc alive through `make_marked`,
         // `viewed.set_seen`, and the caller's `readable` (no double `exact()`
         // arena alloc/free, no double slot lock).
+        let fail_epoch = current_texture_epoch();
+        #[cfg(feature = "diagnostics")]
+        let t_prep = for_draw.then(std::time::Instant::now);
         let prepared = if !later {
             prepare(&view)
         } else {
             Prepared::None
         };
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = t_prep {
+            MIRROR_SUB_NS[1].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let _guard = self.slot_lock(index);
         if !later {
             // The title may have written another record there meanwhile (and
@@ -1493,10 +1602,37 @@ impl HostHeap {
         // A placed texture's view left null below is made when a draw reads
         // the slot through a table; until then the slot is not made again
         // (heap syncs revisit it at every submission).
+        let prev_key = self.made_load(index);
         let lazy = for_draw && is_texture(&view) && !self.kept_is_some(index);
-        if self.made_load(index) == key && !lazy {
+        if prev_key == key && !lazy {
+            #[cfg(feature = "diagnostics")]
+            if for_draw {
+                MIRROR_MISS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let fast = self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire);
             return Some((view, prepared, if fast == key { key } else { 0 }));
+        }
+        let hold_neutral =
+            !later && !self.sampler && show_after() && needs_upload_prepared(&view, &prepared);
+        // If this exact key is already held on neutral by `show_after`, don't
+        // recreate neutral_for or push duplicate entries into `pending_show`.
+        if hold_neutral && prev_key == key {
+            #[cfg(feature = "diagnostics")]
+            if for_draw {
+                MIRROR_MISS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Some((view, prepared, 0));
+        }
+        #[cfg(feature = "diagnostics")]
+        if for_draw {
+            if prev_key != key {
+                MIRROR_MISS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if lazy {
+                MIRROR_MISS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if hold_neutral {
+                MIRROR_MISS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         // Clear `made_fast` before modifying descriptor/kept so a lock-free
         // reader never observes `key` before the new view & resource land.
@@ -1508,8 +1644,8 @@ impl HostHeap {
             crate::shadow::forget_read(index);
         }
         self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
-        let hold_neutral =
-            !later && !self.sampler && show_after() && needs_upload_prepared(&view, &prepared);
+        #[cfg(feature = "diagnostics")]
+        let t_make = for_draw.then(std::time::Instant::now);
         let (kept, mark) = if later || hold_neutral {
             (None, None)
         } else {
@@ -1517,27 +1653,50 @@ impl HostHeap {
         };
         self.set_mark(index, mark);
         if kept.is_none() && !self.sampler {
+            #[cfg(feature = "diagnostics")]
+            if for_draw && !later && !hold_neutral {
+                MIRROR_MISS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if show_after() && (later || hold_neutral) {
                 neutral_for(&view, self.cpu(index));
             } else {
                 null_for(&view, self.cpu(index));
             }
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = t_make {
+            MIRROR_SUB_NS[2].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let kept_ok = kept.is_some();
+        #[cfg(feature = "diagnostics")]
+        let t_viewed = for_draw.then(std::time::Instant::now);
         if !self.sampler {
             // Register `hold_neutral` as made in `viewed` so `bindless::uploads`
             // uploads it on the next submission, then `flush_shown` flips it.
             let seen = seen_from_prepared(&view, &prepared, kept_ok || hold_neutral);
             self.viewed.set_seen(index, seen);
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = t_viewed {
+            MIRROR_SUB_NS[3].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let kept_res = kept.flatten();
         let has_kept = kept_res.is_some();
+        #[cfg(feature = "diagnostics")]
+        let t_keep = for_draw.then(std::time::Instant::now);
         self.keep(index, kept_res);
-        let published = if !later && !hold_neutral && (self.sampler || !is_texture(&view) || has_kept)
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = t_keep {
+            MIRROR_SUB_NS[4].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let published = if !later && (hold_neutral || self.sampler || !is_texture(&view) || has_kept)
         {
             self.made_fast_set(index, key);
             key
         } else {
+            if for_draw && !later && !hold_neutral && is_texture(&view) && !has_kept {
+                self.made_fail_set(index, fail_epoch);
+            }
             0
         };
         if hold_neutral {
@@ -1567,10 +1726,19 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if show_after() && needs_upload(&view) {
-                still.push((index, handle, key));
-                continue;
+            if show_after() {
+                let (unuploaded, unsupported) = needs_upload_status(&view);
+                if unsupported {
+                    // Permanently non-uploadable layout (e.g. XOR swizzle):
+                    // keep showing neutral gray without spinning every submit.
+                    continue;
+                }
+                if unuploaded {
+                    still.push((index, handle, key));
+                    continue;
+                }
             }
+            self.made_fast_set(index, 0);
             self.mirror(index, handle, true);
             SHOW_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1651,6 +1819,7 @@ impl HostHeap {
                 crate::shadow::forget_read(index);
             }
         }
+        bump_texture_epoch();
     }
 
     /// The host textures (raw pointers) slots `slots` view.
@@ -2780,16 +2949,20 @@ fn has_made_placed_texture(view: &View) -> bool {
 }
 
 /// Whether `view` references a title-written host texture whose initial upload
-/// from title memory has not been recorded yet.
-fn needs_upload(view: &View) -> bool {
+/// from title memory has not been recorded yet, plus whether its staging layout
+/// is permanently unsupported (`(unuploaded, unsupported)`).
+fn needs_upload_status(view: &View) -> (bool, bool) {
     let resolved = placed_texture(view);
     let v = resolved.as_ref().unwrap_or(view);
     let View::Shader(r, _) = *v else {
-        return false;
+        return (false, false);
     };
     let Some(copy) = crate::resource::made_copy(r as crate::object::This) else {
-        return false;
+        return (false, false);
     };
+    if copy.is_staging_unsupported() {
+        return (false, true);
+    }
     use std::sync::atomic::Ordering::Relaxed;
     let unuploaded = copy.title_written()
         && !copy.host_written.load(Relaxed)
@@ -2798,7 +2971,13 @@ fn needs_upload(view: &View) -> bool {
         // Ensure `bindless::uploads` includes this texture on the next submission.
         copy.stamp();
     }
-    unuploaded
+    (unuploaded, false)
+}
+
+/// Whether `view` references a title-written host texture whose initial upload
+/// from title memory has not been recorded yet.
+fn needs_upload(view: &View) -> bool {
+    needs_upload_status(view).0
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view

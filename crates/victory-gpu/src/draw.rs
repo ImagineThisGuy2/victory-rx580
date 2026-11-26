@@ -2156,35 +2156,52 @@ impl State {
             ResourceType::Other(_) => 4,
         };
         let kind_tag = kind_bits | (u8::from(list.is_memory_writer()) << 4);
-        if let Some(key) = host.mirror_fast_key(index, handle) {
-            let epoch = list.state_epoch();
-            if self.readable_epoch == epoch && self.readable_seen.contains(&(key, kind_tag)) {
+        match host.mirror_fast_slot(index, handle) {
+            crate::descriptor::host::FastSlot::Empty => {
                 FAST_STATS[0].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::indirect_step_add(crate::copystat::IndirectStep::TablesFast, 1, 0);
                 return;
             }
-            #[cfg(feature = "diagnostics")]
-            let t0 = std::time::Instant::now();
-            if let Some(view) = crate::descriptor::view_at_key(key) {
-                let cacheable = readable(list, u, &view, true);
-                if cacheable {
-                    let after = list.state_epoch();
-                    if self.readable_epoch != after {
-                        self.readable_seen.clear();
-                        self.readable_epoch = after;
-                    }
-                    self.readable_seen.insert((key, kind_tag));
+            crate::descriptor::host::FastSlot::Hit(key) => {
+                let epoch = list.state_epoch();
+                if self.readable_epoch == epoch && self.readable_seen.contains(&(key, kind_tag)) {
+                    FAST_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::indirect_step_add(
+                        crate::copystat::IndirectStep::TablesFast,
+                        1,
+                        0,
+                    );
+                    return;
                 }
+                #[cfg(feature = "diagnostics")]
+                let t0 = std::time::Instant::now();
+                if let Some(view) = crate::descriptor::view_at_key(key) {
+                    let cacheable = readable(list, u, &view, true);
+                    if cacheable {
+                        let after = list.state_epoch();
+                        if self.readable_epoch != after {
+                            self.readable_seen.clear();
+                            self.readable_epoch = after;
+                        }
+                        self.readable_seen.insert((key, kind_tag));
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::ReadableSlow, t0);
+                return;
             }
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::indirect_step(crate::copystat::IndirectStep::ReadableSlow, t0);
-            return;
+            crate::descriptor::host::FastSlot::Miss => {}
         }
         #[cfg(feature = "diagnostics")]
         let t0 = std::time::Instant::now();
         if let Some((view, prepared, fast_key)) = host.mirror_for_draw(index, handle) {
+            #[cfg(feature = "diagnostics")]
+            let tr = std::time::Instant::now();
             let cacheable = readable_prepared(list, u, &view, &prepared, true);
+            #[cfg(feature = "diagnostics")]
+            crate::descriptor::host::add_mirror_readable_ns(tr.elapsed().as_nanos() as u64);
             if fast_key != 0 && cacheable {
                 let after = list.state_epoch();
                 if self.readable_epoch != after {
