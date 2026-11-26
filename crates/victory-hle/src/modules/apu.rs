@@ -320,6 +320,26 @@ pub extern "system" fn XApuEnqueueCommand(
     S_OK
 }
 
+/// Sample count at 48 kHz from an Opus packet's RFC 6716 TOC byte without
+/// running the decoder (used when `VICTORY_AUDIO=off` / live `audio=0`).
+fn opus_packet_samples(packet: &[u8]) -> usize {
+    let Some(&toc) = packet.first() else {
+        return 0;
+    };
+    let config = (toc >> 3) as usize;
+    let frame_samples: usize = match config {
+        0..=11 => [480, 960, 1920, 2880][config & 3],
+        12..=15 => [480, 960][config & 1],
+        _ => [120, 240, 480, 960][config & 3],
+    };
+    let num_frames = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => packet.get(1).map_or(1, |&b| (b & 0x3f) as usize),
+    };
+    frame_samples.saturating_mul(num_frames).min(MAX_FRAMES)
+}
+
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
@@ -335,6 +355,22 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+    if !victory_gpu::audio_enabled() {
+        let decoded = opus_packet_samples(packet);
+        let first = (command.first_frame as usize).min(decoded);
+        let frames = (decoded - first)
+            .min(command.frame_count as usize)
+            .min(output_length as usize / (4 * channels));
+        let bytes = frames * channels * 4;
+        if bytes > 0 {
+            // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes.
+            let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+            out.fill(0);
+        }
+        result.frames = frames as u32;
+        result.output_length = bytes as u32;
+        return;
+    }
     let mut pcm = vec![0f32; MAX_FRAMES * channels];
     let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
         Ok(n) => n,

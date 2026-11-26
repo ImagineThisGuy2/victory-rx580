@@ -541,12 +541,45 @@ pub(crate) fn track_copy(start: usize, len: usize, views: bool) -> Option<Tracke
     track_as(start, len, views, true)
 }
 
+/// Fast path of [`track_copy`] when `[start, start + len)` is already known to
+/// lie inside `parent` (itself created with `track_copy(..., true)`): reuses
+/// `parent`'s classified runtime/untracked pages instead of calling kernel
+/// `GetWriteWatch` / `VirtualQuery` syscalls per exact view copy.
+pub(crate) fn track_copy_from_parent(
+    start: usize,
+    len: usize,
+    parent: Option<&Tracked>,
+) -> Option<Tracked> {
+    if len == 0 {
+        return None;
+    }
+    let parent = parent?;
+    let end = start + len;
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let pages: Vec<usize> = if parent.untracked.is_empty() {
+        (first..last).collect()
+    } else {
+        (first..last)
+            .filter(|&p| {
+                let pa = p * PAGE;
+                let pb = (p + 1) * PAGE;
+                !parent.untracked.iter().any(|&(ua, ub)| ua < pb && ub > pa)
+            })
+            .collect()
+    };
+    track_from_pages(start, end, pages, true)
+}
+
 fn track_as(start: usize, len: usize, views: bool, copy: bool) -> Option<Tracked> {
     if len == 0 {
         return None;
     }
     let end = start + len;
     let pages = runtime_pages(start, end, views);
+    track_from_pages(start, end, pages, copy)
+}
+
+fn track_from_pages(start: usize, end: usize, pages: Vec<usize>, copy: bool) -> Option<Tracked> {
     if pages.is_empty() {
         return None;
     }

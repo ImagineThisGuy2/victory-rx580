@@ -434,6 +434,12 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        if !victory_gpu::audio_enabled() {
+            if let Some(voice) = &mut *slot {
+                pump_silent(context, voice);
+            }
+            return;
+        }
         drop(slot);
         wake_decoder();
     }
@@ -483,12 +489,19 @@ impl Xma {
             t.takes += 1;
             t.partial_takes += u32::from(blocks < size);
         }
+        if !victory_gpu::audio_enabled() {
+            if let Some(voice) = &mut *slot {
+                pump_silent(context, voice);
+            }
+            return;
+        }
         drop(slot);
         wake_decoder();
     }
 
     /// Fills every enabled context's output as far as it has room.
-    fn pump(&self) {
+    /// Returns true if at least one enabled voice exists.
+    fn pump(&self) -> bool {
         let start = Instant::now();
         let mut active = 0;
         for index in 0..self.voices.len() as u32 {
@@ -502,6 +515,65 @@ impl Xma {
         let took = start.elapsed();
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+        }
+        active > 0
+    }
+}
+
+/// Silence fast path when `VICTORY_AUDIO=off` / live `audio=0`: fills output
+/// ring blocks with zeros and consumes input valid flags at packet cadence so
+/// titles never stall waiting for audio blocks or voice EOF, without running
+/// the XMA decoder or spawning the decoder thread.
+fn pump_silent(context: Context, voice: &mut Voice) {
+    if voice.ended {
+        return;
+    }
+    let size = context.field(0, 22, 5);
+    if size == 0 {
+        return;
+    }
+    let channels = context.channels();
+    while context.field(1, 31, 1) == 1 {
+        let mut current = context.field(4, 31, 1);
+        let valid = context.field(0, 20, 2);
+        if valid & (1 << current) == 0 {
+            if valid & (1 << (1 - current)) == 0 {
+                voice.ended = true;
+                voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
+                context.set_field(2, 26, 5, INPUT_INVALID);
+                context.set_field(2, 31, 1, 1);
+                return;
+            }
+            current = 1 - current;
+            context.set_field(4, 31, 1, current);
+            context.set_field(2, 0, 26, 0);
+        }
+        let write = context.field(0, 27, 5) % size;
+        let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
+        let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+            return;
+        };
+        out.fill(0);
+        voice.trace.produced += SAMPLES_PER_BLOCK / channels;
+        let write = (write + 1) % size;
+        context.set_field(0, 27, 5, write);
+        if write == context.field(9, 0, 5) % size {
+            context.set_field(1, 31, 1, 0);
+        }
+        let loops = context.field(0, 12, 8);
+        if loops == 0 {
+            let packets = match current {
+                0 => context.field(0, 0, 12),
+                _ => context.field(1, 0, 12),
+            }
+            .max(1) as usize;
+            let blocks_budget = packets.saturating_mul(32);
+            let blocks_written = voice.trace.produced * channels / SAMPLES_PER_BLOCK;
+            if blocks_written >= blocks_budget {
+                context.set_field(0, 20 + current, 1, 0);
+                context.set_field(2, 0, 26, 0);
+                voice.trace.produced = 0;
+            }
         }
     }
 }
@@ -659,24 +731,43 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// Coalesces bursts of `enable`/`advance_read` wakeups into one `unpark`.
+static DECODER_AWAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
+    if !victory_gpu::audio_enabled() {
+        return;
+    }
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("victory XMA decoder".into())
-                .spawn(|| {
-                    loop {
-                        xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+    let thread = DECODER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("victory XMA decoder".into())
+            .spawn(|| {
+                loop {
+                    DECODER_AWAKE.store(false, std::sync::atomic::Ordering::Release);
+                    if !victory_gpu::audio_enabled() {
+                        std::thread::park_timeout(std::time::Duration::from_millis(100));
+                        continue;
                     }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                    let active = xma().pump();
+                    if DECODER_AWAKE.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
+                    }
+                    if active {
+                        // Event-driven via `advance_read`; 8 ms fallback instead of 2 ms polling.
+                        std::thread::park_timeout(std::time::Duration::from_millis(8));
+                    } else {
+                        std::thread::park();
+                    }
+                }
+            })
+            .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+    });
+    if !DECODER_AWAKE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        thread.unpark();
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.

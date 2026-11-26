@@ -84,3 +84,25 @@ pub use watch::{
     Writing as KernelWrite, title_memory_aliased, title_memory_remapped,
     writing as kernel_will_write,
 };
+
+/// Whether audio decoding (XMA + Opus APU) is enabled (`VICTORY_AUDIO=off|0`
+/// or live `audio=0` disables decoding and outputs silence without stalling
+/// the title).
+pub fn audio_enabled() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        live::audio_enabled()
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("VICTORY_AUDIO").map_or(true, |v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            })
+        })
+    }
+}

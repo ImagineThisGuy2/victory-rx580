@@ -72,6 +72,9 @@ static FAST_RECORD: AtomicBool = AtomicBool::new(false);
 static INDIRECT_CLAMP: AtomicBool = AtomicBool::new(true);
 static INDIRECT_WINDOW: AtomicBool = AtomicBool::new(false);
 static THIN: AtomicBool = AtomicBool::new(false);
+static AUDIO: AtomicBool = AtomicBool::new(true);
+static EXACT_PARENT_PAGES: AtomicBool = AtomicBool::new(true);
+static CACHE_LOOSE: AtomicBool = AtomicBool::new(true);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -182,6 +185,15 @@ pub(crate) fn init() {
         let thin = std::env::var("VICTORY_THIN")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         THIN.store(thin, Relaxed);
+        let audio = std::env::var("VICTORY_AUDIO")
+            .map_or(true, |v| parse_bool(&v).unwrap_or(true));
+        AUDIO.store(audio, Relaxed);
+        let exact_parent_pages = std::env::var("VICTORY_EXACT_PARENT_PAGES")
+            .map_or(true, |v| parse_bool(&v).unwrap_or(true));
+        EXACT_PARENT_PAGES.store(exact_parent_pages, Relaxed);
+        let cache_loose = std::env::var("VICTORY_CACHE_LOOSE")
+            .map_or(true, |v| parse_bool(&v).unwrap_or(true));
+        CACHE_LOOSE.store(cache_loose, Relaxed);
         let path = default_path();
         tracing::info!(path = %path.display(), "live tuning file watching");
         let _ = POLL.set(Mutex::new(PollState {
@@ -384,6 +396,21 @@ pub(crate) fn indirect_window() -> bool {
 pub(crate) fn thin() -> bool {
     init();
     THIN.load(Relaxed)
+}
+
+pub(crate) fn audio_enabled() -> bool {
+    init();
+    AUDIO.load(Relaxed)
+}
+
+pub(crate) fn exact_parent_pages() -> bool {
+    init();
+    EXACT_PARENT_PAGES.load(Relaxed)
+}
+
+pub(crate) fn cache_loose() -> bool {
+    init();
+    CACHE_LOOSE.load(Relaxed)
 }
 
 /// Consumes a pending live screenshot request and returns `(name, fallback_dir)`.
@@ -744,6 +771,36 @@ fn apply_text(text: &str) -> bool {
                     }
                 } else {
                     tracing::warn!(value = val, "live: invalid thin ignored");
+                }
+            }
+            "audio" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = AUDIO.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: audio={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid audio ignored");
+                }
+            }
+            "exact_parent_pages" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = EXACT_PARENT_PAGES.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: exact_parent_pages={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid exact_parent_pages ignored");
+                }
+            }
+            "cache_loose" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = CACHE_LOOSE.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: cache_loose={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid cache_loose ignored");
                 }
             }
             "shot" => {

@@ -231,13 +231,50 @@ impl Shadow {
     /// `gpu` are the run's).
     fn new_at(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64, slice: Option<Slice>) -> Arc<Shadow> {
         let tracked = crate::watch::track_copy(start as usize, len as usize, true);
-        let marks = tracked.as_ref().and_then(|_| marks().take(pages(start, len)));
         // SAFETY: a live buffer; width and flags are immutable after creation.
         let desc = unsafe { buffer.GetDesc() };
         let buffer_width = desc.Width;
         let uav_ok = desc.Flags.0
             & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
             != 0;
+        Shadow::new_inner(buffer, data, gpu, start, len, slice, tracked, buffer_width, uav_ok)
+    }
+
+    /// Fast constructor for [`exact`] copies inside an [`Arena`] chunk: skips
+    /// `GetDesc()` (cached on the chunk) and reuses `parent`'s classified
+    /// runtime pages when `exact_parent_pages` is enabled (avoiding per-copy
+    /// `GetWriteWatch` / `VirtualQuery` kernel syscalls).
+    fn new_exact(
+        buffer: ID3D12Resource,
+        data: *mut u8,
+        gpu: u64,
+        start: u64,
+        len: u64,
+        slice: Slice,
+        buffer_width: u64,
+        uav_ok: bool,
+        parent: &Shadow,
+    ) -> Arc<Shadow> {
+        let tracked = if exact_parent_pages_on() {
+            crate::watch::track_copy_from_parent(start as usize, len as usize, parent.tracked.as_ref())
+        } else {
+            crate::watch::track_copy(start as usize, len as usize, true)
+        };
+        Shadow::new_inner(buffer, data, gpu, start, len, Some(slice), tracked, buffer_width, uav_ok)
+    }
+
+    fn new_inner(
+        buffer: ID3D12Resource,
+        data: *mut u8,
+        gpu: u64,
+        start: u64,
+        len: u64,
+        slice: Option<Slice>,
+        tracked: Option<crate::watch::Tracked>,
+        buffer_width: u64,
+        uav_ok: bool,
+    ) -> Arc<Shadow> {
+        let marks = tracked.as_ref().and_then(|_| marks().take(pages(start, len)));
         let shadow = Arc::new(Shadow {
             buffer,
             data,
@@ -1027,6 +1064,38 @@ struct FindCache {
     entries: Vec<(u64, u64, Arc<Shadow>)>,
 }
 
+fn exact_parent_pages_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::exact_parent_pages()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("VICTORY_EXACT_PARENT_PAGES").map_or(true, |v| {
+                !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
+            })
+        })
+    }
+}
+
+fn cache_loose_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::cache_loose()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("VICTORY_CACHE_LOOSE").map_or(true, |v| {
+                !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
+            })
+        })
+    }
+}
+
 const FIND_CACHE_MAX: usize = 64;
 
 #[cfg(feature = "diagnostics")]
@@ -1089,7 +1158,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return cached;
     }
     // Fast path under shared read lock (nearly every call during recording).
-    let key = {
+    let (key, loose_bounds) = {
         let map = buffers_read();
         let mut skipped_max_end = 0u64;
         let mut found = None;
@@ -1100,17 +1169,17 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
             }
             skipped_max_end = skipped_max_end.max(e.end);
         }
+        let next_start = map
+            .range((
+                std::ops::Bound::Excluded((address, usize::MAX)),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .map_or(u64::MAX, |(&(s, _), _)| s);
         match found {
             Some((k, e)) if e.shadow.is_some() => {
                 let shadow = e.shadow.clone().unwrap();
                 let safe_start = k.0.max(skipped_max_end);
-                let next_start = map
-                    .range((
-                        std::ops::Bound::Excluded((address, usize::MAX)),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .next()
-                    .map_or(u64::MAX, |(&(s, _), _)| s);
                 let safe_end = e.end.min(next_start);
                 if safe_start <= address && end <= safe_end {
                     let cur_gen = GENERATION.load(std::sync::atomic::Ordering::Acquire);
@@ -1130,14 +1199,33 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 FIND_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Some(shadow);
             }
-            Some((k, _)) => Some(*k),
-            None => None,
+            Some((k, _)) => (Some(*k), (0, 0)),
+            None => (None, (skipped_max_end, next_start)),
         }
     };
     let Some(key) = key else {
         #[cfg(feature = "diagnostics")]
         FIND_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return loose(address, end);
+        let shadow = loose(address, end)?;
+        if cache_loose_on() {
+            let safe_start = shadow.start.max(loose_bounds.0);
+            let safe_end = (shadow.start + shadow.len).min(loose_bounds.1);
+            if safe_start <= address && end <= safe_end {
+                let cur_gen = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+                FIND_CACHE.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    if cache.generation != cur_gen {
+                        cache.entries.clear();
+                        cache.generation = cur_gen;
+                    }
+                    if cache.entries.len() >= FIND_CACHE_MAX {
+                        cache.entries.pop();
+                    }
+                    cache.entries.insert(0, (safe_start, safe_end, shadow.clone()));
+                });
+            }
+        }
+        return Some(shadow);
     };
     let mut map = buffers_write();
     let entry = map.get_mut(&key)?;
@@ -1228,7 +1316,7 @@ pub(crate) fn for_view(address: u64, len: u64, element: u64) -> Option<(Arc<Shad
     }
     #[cfg(feature = "diagnostics")]
     VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    exact(address, len, element).map(|s| (s, true))
+    exact(address, len, element, &shadow).map(|s| (s, true))
 }
 
 /// Asks for, and copies made of, views off their copy's elements, the
@@ -1250,9 +1338,7 @@ pub(crate) fn log_views(frames: f64) {
         .count();
     let (chunks, held) = {
         let a = arena();
-        // SAFETY: live buffers.
-        let size = |c: &(ID3D12Resource, usize, u64, BTreeMap<u64, u64>)| unsafe { c.0.GetDesc() }.Width;
-        let held: u64 = a.chunks.iter().map(|c| size(c) - c.3.values().sum::<u64>()).sum();
+        let held: u64 = a.chunks.iter().map(|c| c.3 - c.5.values().sum::<u64>()).sum();
         (a.chunks.len(), held)
     };
     if asks > 0 {
@@ -1276,7 +1362,7 @@ pub(crate) fn log_views(frames: f64) {
 static EXACT: std::sync::RwLock<(usize, BTreeMap<(u64, u64, u64), std::sync::Weak<Shadow>>)> =
     std::sync::RwLock::new((0, BTreeMap::new()));
 
-fn exact(address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
+fn exact(address: u64, len: u64, element: u64, parent: &Shadow) -> Option<Arc<Shadow>> {
     {
         let guard = EXACT.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = guard.1.get(&(address, len, element)).and_then(std::sync::Weak::upgrade) {
@@ -1285,32 +1371,42 @@ fn exact(address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
             return Some(shadow);
         }
     }
-    let mut guard = EXACT.write().unwrap_or_else(|e| e.into_inner());
-    let (prune_at, map) = &mut *guard;
-    if let Some(shadow) = map.get(&(address, len, element)).and_then(std::sync::Weak::upgrade) {
-        #[cfg(feature = "diagnostics")]
-        EXACT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Allocate the arena slice and construct `Shadow` OUTSIDE `EXACT.write()`
+    // so concurrent recording threads doing `EXACT.read()` never block on
+    // arena allocation, `guards()`, or `watch` setup.
+    let (buffer, data, gpu, slice, buf_width, uav_ok) = arena().take(len, element)?;
+    let made = Shadow::new_exact(buffer, data, gpu, address, len, slice, buf_width, uav_ok, parent);
+    let existing = {
+        let mut guard = EXACT.write().unwrap_or_else(|e| e.into_inner());
+        let (prune_at, map) = &mut *guard;
+        if let Some(shadow) = map.get(&(address, len, element)).and_then(std::sync::Weak::upgrade) {
+            #[cfg(feature = "diagnostics")]
+            EXACT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(shadow)
+        } else {
+            // Ring positions change every frame: entries die by the hundred.
+            if map.len() >= *prune_at {
+                map.retain(|_, w| w.strong_count() > 0);
+                *prune_at = (2 * map.len()).max(1024);
+            }
+            map.insert((address, len, element), Arc::downgrade(&made));
+            #[cfg(feature = "diagnostics")]
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                EXACT_STATS[1].fetch_add(1, Relaxed);
+                VIEWS[1].fetch_add(1, Relaxed);
+                VIEWS[2].fetch_add(len, Relaxed);
+                VIEWS[3].fetch_max(len, Relaxed);
+            }
+            None
+        }
+    };
+    if let Some(shadow) = existing {
+        // Drop our speculative copy outside `EXACT.write()`.
+        drop(made);
         return Some(shadow);
     }
-    #[cfg(feature = "diagnostics")]
-    EXACT_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // Ring positions change every frame: entries die by the hundred.
-    if map.len() >= *prune_at {
-        map.retain(|_, w| w.strong_count() > 0);
-        *prune_at = (2 * map.len()).max(1024);
-    }
-    // A run of a shared buffer, its start a whole number of elements in.
-    let (buffer, data, gpu, slice) = arena().take(len, element)?;
-    let shadow = Shadow::new_at(buffer, data, gpu, address, len, Some(slice));
-    map.insert((address, len, element), Arc::downgrade(&shadow));
-    #[cfg(feature = "diagnostics")]
-    {
-        use std::sync::atomic::Ordering::Relaxed;
-        VIEWS[1].fetch_add(1, Relaxed);
-        VIEWS[2].fetch_add(len, Relaxed);
-        VIEWS[3].fetch_max(len, Relaxed);
-    }
-    Some(shadow)
+    Some(made)
 }
 
 /// A run of an [`Arena`] buffer: the buffer, where the run starts, its
@@ -1329,9 +1425,9 @@ struct Slice {
 /// of memory each (~5,000 live).
 #[derive(Default)]
 struct Arena {
-    /// Each buffer, its mapping and host address, and its free runs
+    /// Each buffer, its mapping, host address, width, uav_ok, and its free runs
     /// (offset → bytes).
-    chunks: Vec<(ID3D12Resource, usize, u64, BTreeMap<u64, u64>)>,
+    chunks: Vec<(ID3D12Resource, usize, u64, u64, bool, BTreeMap<u64, u64>)>,
 }
 
 /// Bytes of each arena buffer (a larger copy gets one of its size).
@@ -1346,7 +1442,7 @@ fn arena() -> std::sync::MutexGuard<'static, Arena> {
 impl Arena {
     /// A run of `len` bytes starting at a multiple of `element` (and of 256)
     /// in a shared buffer: the buffer, the run's mapping and host address.
-    fn take(&mut self, len: u64, element: u64) -> Option<(ID3D12Resource, *mut u8, u64, Slice)> {
+    fn take(&mut self, len: u64, element: u64) -> Option<(ID3D12Resource, *mut u8, u64, Slice, u64, bool)> {
         let gcd = |mut a: u64, mut b: u64| {
             while b != 0 {
                 (a, b) = (b, a % b);
@@ -1361,7 +1457,7 @@ impl Arena {
                 (start + len <= at + n).then_some((at, n, start))
             })
         };
-        let found = self.chunks.iter().enumerate().find_map(|(c, chunk)| fits(&chunk.3).map(|f| (c, f)));
+        let found = self.chunks.iter().enumerate().find_map(|(c, chunk)| fits(&chunk.5).map(|f| (c, f)));
         let (chunk, (at, n, start)) = match found {
             Some(found) => found,
             None => {
@@ -1369,14 +1465,17 @@ impl Arena {
                 let (buffer, data) = host()?.shared_buffer(size)?;
                 crate::host::name(&buffer, || format!("title views {size:#x}"));
                 // SAFETY: a live buffer.
-                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                let (gpu, desc) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc()) };
+                let uav_ok = desc.Flags.0
+                    & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
+                    != 0;
                 let free = BTreeMap::from([(0, size)]);
-                self.chunks.push((buffer, data as usize, gpu, free));
+                self.chunks.push((buffer, data as usize, gpu, desc.Width, uav_ok, free));
                 let c = self.chunks.len() - 1;
-                (c, fits(&self.chunks[c].3)?)
+                (c, fits(&self.chunks[c].5)?)
             }
         };
-        let (buffer, data, gpu, free) = &mut self.chunks[chunk];
+        let (buffer, data, gpu, width, uav_ok, free) = &mut self.chunks[chunk];
         free.remove(&at);
         if start > at {
             free.insert(at, start - at);
@@ -1385,12 +1484,12 @@ impl Arena {
             free.insert(start + len, at + n - start - len);
         }
         let slice = Slice { chunk, offset: start, len };
-        Some((buffer.clone(), (*data + start as usize) as *mut u8, *gpu + start, slice))
+        Some((buffer.clone(), (*data + start as usize) as *mut u8, *gpu + start, slice, *width, *uav_ok))
     }
 
     /// A run goes back, joined to its free neighbours.
     fn give_back(&mut self, slice: Slice) {
-        let Some((_, _, _, free)) = self.chunks.get_mut(slice.chunk) else { return };
+        let Some((_, _, _, _, _, free)) = self.chunks.get_mut(slice.chunk) else { return };
         let (mut at, mut n) = (slice.offset, slice.len);
         if let Some((&before, &m)) = free.range(..at).next_back()
             && before + m == at
@@ -1565,9 +1664,9 @@ pub(crate) mod tests {
             return; // no host GPU here
         }
         let mut arena = Arena::default();
-        let (_, _, _, a) = arena.take(100, 456).unwrap();
-        let (_, _, _, b) = arena.take(5000, 16).unwrap();
-        let (_, _, _, c) = arena.take(4, 4).unwrap();
+        let (_, _, _, a, _, _) = arena.take(100, 456).unwrap();
+        let (_, _, _, b, _, _) = arena.take(5000, 16).unwrap();
+        let (_, _, _, c, _, _) = arena.take(4, 4).unwrap();
         assert!(a.offset % 456 == 0 && a.offset % 256 == 0 && b.offset % 256 == 0);
         let mut runs = [a, b, c].map(|s| (s.offset, s.offset + s.len));
         runs.sort_unstable();
@@ -1576,9 +1675,9 @@ pub(crate) mod tests {
             arena.give_back(s);
         }
         assert_eq!(arena.chunks.len(), 1);
-        assert_eq!(arena.chunks[0].3.len(), 1, "one free run again");
+        assert_eq!(arena.chunks[0].5.len(), 1, "one free run again");
         // Larger than a buffer: one of its own.
-        let (_, _, _, d) = arena.take(CHUNK + 1, 4).unwrap();
+        let (_, _, _, d, _, _) = arena.take(CHUNK + 1, 4).unwrap();
         assert_eq!((arena.chunks.len(), d.chunk), (2, 1));
     }
 
