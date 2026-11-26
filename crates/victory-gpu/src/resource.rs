@@ -902,6 +902,9 @@ pub(crate) struct HostTexture {
     /// A host copy or resolve wrote it: its contents are the host's, not
     /// title memory's (`crate::texture`).
     pub(crate) host_written: std::sync::atomic::AtomicBool,
+    /// True once at least one `CopyTextureRegion` upload from title memory has
+    /// been recorded for this host texture (`crate::texture::record_upload`).
+    pub(crate) uploaded: std::sync::atomic::AtomicBool,
     /// Number of mip levels the console requested (`mip_count(desc)`).
     pub(crate) title_mips: u16,
     /// Number of top console mips omitted when creating `texture`.
@@ -948,6 +951,7 @@ impl HostTexture {
             state: state.into(),
             castable,
             host_written: false.into(),
+            uploaded: false.into(),
             title_mips: td.MipLevels,
             mip_drop: 0,
             staging: std::sync::Mutex::new(None),
@@ -2285,6 +2289,22 @@ pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<u64> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     (d.dimension != BUFFER).then(|| footprint(&d).map(|f| f.size)).flatten()
+}
+
+/// Read-only lookup of a placed texture that already has a live host texture
+/// in VRAM (allocates nothing; used by `descriptor::host::mirror` so rewritten
+/// heap slots viewing an already-loaded texture bind immediately without a
+/// 1-frame null/black flash).
+#[cfg(windows)]
+pub(crate) fn made_texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let mut d = *desc;
+    (d[1], d[13]) = (0, 0);
+    let r = {
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        *map.get(&(address, d))?
+    };
+    let this = r as This;
+    (current(this) && made_copy(this).is_some()).then_some(this)
 }
 
 /// The resource for a texture placed at `address` with the resource

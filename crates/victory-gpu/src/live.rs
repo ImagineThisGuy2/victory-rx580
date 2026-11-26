@@ -8,6 +8,7 @@
 //! - `root_view_lenient` = `0` | `1`
 //! - `indirect_rest` = `0` | `1`
 //! - `mesh_test` = `all` | `skip` | `keep:<hex-digits>`
+//! - `show_after` = `0` | `1` (show neutral 1x1 grey until new texture's upload submission finishes)
 //! - `shot` = `1` (saves `live_<n>_<settings>.png` on the next present and resets to `shot=0`)
 
 use std::path::PathBuf;
@@ -33,6 +34,7 @@ static ROOT_VIEW_LENIENT: AtomicBool = AtomicBool::new(false);
 static INDIRECT_REST: AtomicU32 = AtomicU32::new(1);
 /// `0` = all meshes run; `0x1_0000` = skip all; `0x2_0000 | mask` = keep nibbles in `mask`.
 static MESH_TEST: AtomicU32 = AtomicU32::new(0);
+static SHOW_AFTER: AtomicBool = AtomicBool::new(false);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -87,6 +89,9 @@ pub(crate) fn init() {
         {
             MESH_TEST.store(mode, Relaxed);
         }
+        let show_after = std::env::var("VICTORY_SHOW_AFTER")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        SHOW_AFTER.store(show_after, Relaxed);
         let path = default_path();
         tracing::info!(path = %path.display(), "live tuning file watching");
         let _ = POLL.set(Mutex::new(PollState {
@@ -161,6 +166,11 @@ pub(crate) fn mesh_hash_allowed(hash: &str) -> bool {
     (mask >> nibble) & 1 != 0
 }
 
+pub(crate) fn show_after() -> bool {
+    init();
+    SHOW_AFTER.load(Relaxed)
+}
+
 /// Consumes a pending live screenshot request and returns `(name, fallback_dir)`.
 pub(crate) fn take_shot_name() -> Option<(String, PathBuf)> {
     if !SHOT_PENDING.swap(false, Relaxed) {
@@ -190,11 +200,12 @@ pub(crate) fn settings_slug() -> String {
     let skip = u8::from(gi_standin_skip());
     let len = u8::from(root_view_lenient());
     let rest = indirect_rest();
+    let show = u8::from(show_after());
     let mesh = format_mesh_test(mesh_test_mode());
     if mesh == "all" {
-        format!("{gi}_skip{skip}_len{len}_rest{rest}")
+        format!("{gi}_skip{skip}_len{len}_rest{rest}_sa{show}")
     } else {
-        format!("{gi}_skip{skip}_len{len}_rest{rest}_mesh-{mesh}")
+        format!("{gi}_skip{skip}_len{len}_rest{rest}_sa{show}_mesh-{mesh}")
     }
 }
 
@@ -310,6 +321,16 @@ fn apply_text(text: &str) -> bool {
                     }
                 } else {
                     tracing::warn!(value = val, "live: invalid mesh_test ignored");
+                }
+            }
+            "show_after" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = SHOW_AFTER.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: show_after={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid show_after ignored");
                 }
             }
             "shot" => {

@@ -57,6 +57,202 @@ pub(crate) struct HostHeap {
     addresses: std::sync::OnceLock<Option<(ID3D12Resource, usize, u64)>>,
     /// What the title slots view that title memory feeds (`crate::bindless`).
     pub(crate) viewed: std::sync::Arc<crate::bindless::Viewed>,
+    /// Slots held on neutral 1x1 gray (`show_after`) until their texture's
+    /// first upload submission completes: `(slot_index, title_handle, key)`.
+    pending_show: Mutex<Vec<(u32, u64, u64)>>,
+}
+
+/// Whether newly created / unuploaded texture slots show a neutral 1x1 gray
+/// texture until their upload submission finishes (`VICTORY_SHOW_AFTER=1` or
+/// live `show_after=1`; off by default).
+pub(crate) fn show_after() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::show_after()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
+    }
+}
+
+/// Diagnostics since last frame-rate line:
+/// `[0]` already-made placed textures rebound immediately instead of nulled,
+/// `[1]` slots held on neutral by `show_after`, `[2]` slots flipped to real SRV.
+static SHOW_STATS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+pub(crate) fn take_show_stats() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        SHOW_STATS[0].swap(0, Relaxed),
+        SHOW_STATS[1].swap(0, Relaxed),
+        SHOW_STATS[2].swap(0, Relaxed),
+    )
+}
+
+/// A 1x1 neutral gray texture (0x80 RGBA8), shown by `show_after` in place of
+/// a 2D/2DArray texture whose host copy or upload has not finished yet.
+fn neutral() -> Option<&'static ID3D12Resource> {
+    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    TEXTURE
+        .get_or_init(|| {
+            let host = host()?;
+            let device = &host.device;
+            let (from, data) = host.upload_buffer(256)?;
+            // SAFETY: persistent upload buffer mapping; copy completes before return.
+            unsafe {
+                std::ptr::write_bytes(data, 0x80, 256);
+                let mut made: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 1,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut made,
+                    )
+                    .ok()?;
+                let made = made?;
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let allocator: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+                    .ok()?;
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
+                    .ok()?;
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&made),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 1,
+                        Height: 1,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                };
+                let source = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&from),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: footprint,
+                    },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                list.Close().ok()?;
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+                queue.Signal(&fence, 1).ok()?;
+                fence
+                    .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+                    .ok()?;
+                Some(made)
+            }
+        })
+        .as_ref()
+}
+
+/// Whether DXGI format `f` is an integer (`UINT`/`SINT`) format that must not
+/// receive a float/UNORM neutral texture stand-in.
+fn is_int_format(f: u32) -> bool {
+    matches!(
+        f,
+        3 | 4
+            | 12
+            | 14
+            | 17
+            | 18
+            | 30
+            | 32
+            | 36
+            | 38
+            | 42
+            | 43
+            | 50
+            | 52
+            | 57
+            | 59
+            | 62
+            | 64
+            | 25
+    )
+}
+
+/// Writes the 1x1 neutral gray SRV for non-integer 2D/2DArray texture views,
+/// falling back to [`null_for`] for cubes, 3D, buffers, or integer formats.
+fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    const TEXTURE2D: u32 = 4;
+    const TEXTURE2D_ARRAY: u32 = 5;
+    let (fmt, dimension) = match view {
+        View::Shader(_, Some(desc)) => (crate::resource::pc_format(desc[0]), desc[1]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            (crate::resource::pc_format(desc[0]), desc[1])
+        }
+        _ => (0, 0),
+    };
+    if is_int_format(fmt) || !matches!(dimension, TEXTURE2D | TEXTURE2D_ARRAY) {
+        null_for(view, at);
+        return;
+    }
+    let (Some(host), Some(tex)) = (host(), neutral()) else {
+        null_for(view, at);
+        return;
+    };
+    let desc = if dimension == TEXTURE2D {
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        }
+    } else {
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    ..Default::default()
+                },
+            },
+        }
+    };
+    // SAFETY: live static texture and valid host CPU descriptor slot.
+    unsafe { host.device.CreateShaderResourceView(tex, Some(&desc), at) };
 }
 
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
@@ -209,6 +405,7 @@ impl HostHeap {
             marks,
             addresses: std::sync::OnceLock::new(),
             viewed: Default::default(),
+            pending_show: Mutex::new(Vec::new()),
         };
         if !sampler {
             crate::bindless::register(&h.viewed);
@@ -708,12 +905,15 @@ impl HostHeap {
             return Some(view);
         }
         // Shaders index the heap itself (`crate::bindless`): buffer views
-        // are made when written.
-        // shortcut: views of textures the title placed itself are made
-        // when a draw reads them through a table: a host texture (and a
-        // staging copy) for each of the ~20,000 the title has views of
-        // ran the host out of memory (run b2).
-        let later = !for_draw && is_placed_texture(&view);
+        // are made when written. Placed textures not yet in VRAM stay deferred
+        // until read (`later = true`), but if a host texture for that memory
+        // ALREADY exists in VRAM, bind it immediately so rewritten heap slots
+        // never flash pitch-black for 1-2 frames.
+        let already_made = !for_draw && is_placed_texture(&view) && has_made_placed_texture(&view);
+        let later = !for_draw && is_placed_texture(&view) && !already_made;
+        if already_made {
+            SHOW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if !later {
             // What the view needs (the texture it views, the copy of the
             // memory) is made without the slot lock, which title threads
@@ -740,21 +940,73 @@ impl HostHeap {
                 crate::shadow::forget_read(index);
             }
             made[index as usize] = key;
-            let (kept, mark) = if later {
+            let hold_neutral = !later && !self.sampler && show_after() && needs_upload(&view);
+            let (kept, mark) = if later || hold_neutral {
                 (None, None)
             } else {
                 make_marked(&view, self.cpu(index))
             };
             self.set_mark(index, mark);
             if kept.is_none() && !self.sampler {
-                null_for(&view, self.cpu(index));
+                if show_after() && (later || hold_neutral) {
+                    neutral_for(&view, self.cpu(index));
+                } else {
+                    null_for(&view, self.cpu(index));
+                }
             }
             if !self.sampler {
-                self.viewed.set(index, Some(&view), kept.is_some());
+                // Register `hold_neutral` as made in `viewed` so `bindless::uploads`
+                // uploads it on the next submission, then `flush_shown` flips it.
+                self.viewed.set(index, Some(&view), kept.is_some() || hold_neutral);
             }
             self.keep(index, kept.flatten());
+            if hold_neutral {
+                SHOW_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut pending = self.pending_show.lock().unwrap_or_else(|e| e.into_inner());
+                pending.push((index, handle, key));
+            }
         }
         Some(view)
+    }
+
+    /// After a submission finishes: flips any slot held on neutral by
+    /// `show_after` whose texture has now been uploaded into its real SRV.
+    pub(crate) fn flush_shown(&self) {
+        let items: Vec<(u32, u64, u64)> = {
+            let mut pending = self.pending_show.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *pending)
+        };
+        let mut still = Vec::new();
+        for (index, handle, key) in items {
+            let cur_key = self
+                .made
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(index as usize)
+                .copied()
+                .unwrap_or(0);
+            if cur_key != key {
+                continue;
+            }
+            let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
+                continue;
+            };
+            if show_after() && needs_upload(&view) {
+                still.push((index, handle, key));
+                continue;
+            }
+            self.mirror(index, handle, true);
+            SHOW_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !still.is_empty() {
+            self.pending_show
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(still);
+        }
     }
 
     /// The view host slot `index` was made from, in a few words, with the
@@ -1681,6 +1933,42 @@ fn prepare(view: &View) {
 fn is_texture(view: &View) -> bool {
     is_placed_texture(view)
         || matches!(view, View::Shader(r, _) if crate::resource::texture_memory(*r as crate::object::This).is_some())
+}
+
+/// Whether `view` is a placed texture whose host texture ALREADY exists in VRAM
+/// (read-only lookup, allocates nothing).
+fn has_made_placed_texture(view: &View) -> bool {
+    const BUFFER: u32 = 1;
+    let View::Placed(false, resource, desc) = view else {
+        return false;
+    };
+    if resource[0] == BUFFER {
+        return false;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    crate::resource::made_texture_at(address, resource).is_some()
+}
+
+/// Whether `view` references a title-written host texture whose initial upload
+/// from title memory has not been recorded yet.
+fn needs_upload(view: &View) -> bool {
+    let resolved = placed_texture(view);
+    let v = resolved.as_ref().unwrap_or(view);
+    let View::Shader(r, _) = *v else {
+        return false;
+    };
+    let Some(copy) = crate::resource::made_copy(r as crate::object::This) else {
+        return false;
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+    let unuploaded = crate::texture::title_written(&copy.texture)
+        && !copy.host_written.load(Relaxed)
+        && !copy.uploaded.load(Relaxed);
+    if unuploaded {
+        // Ensure `bindless::uploads` includes this texture on the next submission.
+        copy.stamp();
+    }
+    unuploaded
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view

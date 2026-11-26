@@ -242,6 +242,20 @@ pub(crate) fn make_read(slots: &[u32]) {
     }
 }
 
+/// After a submission finishes: flips any texture slot held on neutral gray by
+/// `show_after` whose upload has now completed into its real SRV.
+#[cfg(windows)]
+pub(crate) fn flush_shown() {
+    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (Some(Some(host)), VIEWS_KIND) = (heap.host.get(), heap.desc.kind) {
+            host.flush_shown();
+        }
+    }
+}
+
 /// The host textures (raw pointers) that slots `slots` of the
 /// shader-visible view heaps view.
 #[cfg(windows)]

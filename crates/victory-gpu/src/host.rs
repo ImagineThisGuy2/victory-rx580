@@ -1512,6 +1512,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let syncing = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SyncHeapsUs);
         crate::descriptor::sync_heaps();
+        // Clear read-mark bits for slots forgotten during sync/evict BEFORE
+        // the GPU runs, so marks set BY this submission survive to `take_reads`.
+        crate::shadow::flush_forgotten();
         #[cfg(feature = "diagnostics")]
         drop(syncing);
         // Textures heap-indexing shaders may read, uploaded first by a list
@@ -1741,6 +1744,8 @@ impl Host {
         if !read.is_empty() {
             crate::descriptor::make_read(&read);
         }
+        // Flip slots held on neutral by `show_after` once their upload ran.
+        crate::descriptor::flush_shown();
         for (shadow, address, len, goes_back) in &back {
             let (address, len) = (*address, *len);
             if *goes_back {
@@ -3634,10 +3639,12 @@ impl Meter {
             );
             let (textures, bytes, used, shared, saved, replaced) = crate::resource::texture_counts();
             let (heaps, heap_used, heap_free) = crate::placement::stats();
+            let (rebound, sa_held, sa_shown) = crate::descriptor::host::take_show_stats();
             tracing::info!(
                 "host textures: {textures} ({:.0} MB, {:.0} MB of them used by lists), title textures sharing one {shared} (saving {:.0} MB), replacing one {replaced}; \
                  heaps of textures {heaps} ({:.0} MB used, {:.0} MB free); \
-                 copies between textures of one memory {:.1}/frame, depth twin copies {:.1}/frame",
+                 copies between textures of one memory {:.1}/frame, depth twin copies {:.1}/frame; \
+                 placed rebound {:.1}/frame, show_after held/shown {sa_held}/{sa_shown}",
                 bytes as f64 / 1e6,
                 used as f64 / 1e6,
                 saved as f64 / 1e6,
@@ -3645,6 +3652,7 @@ impl Meter {
                 heap_free as f64 / 1e6,
                 crate::texture::ALIAS_COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
                 crate::twin::COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
+                rebound as f64 / frames,
             );
             #[cfg(feature = "diagnostics")]
             {

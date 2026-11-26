@@ -854,6 +854,33 @@ pub(crate) fn reads_since() -> Vec<u32> {
     slots
 }
 
+/// Before a submission runs: clears read-mark bits for slots forgotten during
+/// heap sync or eviction (`forget_read`), so read marks set BY the upcoming
+/// submission are preserved for `take_reads` instead of being erased after it.
+pub(crate) fn flush_forgotten() {
+    let words = (victory_shader::emit::HEAP_VIEWS / 32) as usize;
+    let first = (victory_shader::emit::VIEW_READS / 32) as usize;
+    let mut maps: Vec<&mut [u32]> = [false, true]
+        .into_iter()
+        .filter_map(bitmap)
+        // SAFETY: the mapped bitmap's read marks; no submission runs.
+        .map(|b| unsafe { std::slice::from_raw_parts_mut((b.data as *mut u32).add(first), words) })
+        .collect();
+    if maps.is_empty() {
+        return;
+    }
+    let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+    let (seen, forgotten) = &mut *reads;
+    seen.resize(words, 0);
+    for slot in forgotten.drain(..) {
+        let (w, bit) = ((slot / 32) as usize, 1u32 << (slot % 32));
+        if w < words {
+            maps.iter_mut().for_each(|bits| bits[w] &= !bit);
+            seen[w] &= !bit;
+        }
+    }
+}
+
 /// Heap slot `slot` now holds a texture view left null: its next read is
 /// marked again.
 pub(crate) fn forget_read(slot: u32) {
