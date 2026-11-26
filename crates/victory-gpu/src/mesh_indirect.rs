@@ -62,13 +62,14 @@ const SOURCE: &str = r#"
 cbuffer Plan : register(b0) {
     uint records; uint stride; uint counted; uint capacity;
     uint vertex_bytes; uint primitives; uint prim_bytes; uint expanded;
-    uint2 vertices; uint2 indices; uint2 prims; uint draws; uint has_budget;
+    uint2 vertices; uint2 indices; uint2 prims; uint draws; uint flags;
 };
-// The title's records (clamped: x groups, then 1, 1) and their count.
+// The title's records (clamped, or raw when flags & 2 != 0) and their count.
 RWByteAddressBuffer args : register(u0);
 RWByteAddressBuffer count : register(u1);
 RWByteAddressBuffer commands : register(u2);
 RWByteAddressBuffer budget : register(u3);
+static const uint BUDGET = 1u << 27;
 uint2 at(uint2 base, uint offset) {
     uint lo = base.x + offset;
     return uint2(lo, base.y + (lo < base.x ? 1u : 0u));
@@ -77,11 +78,31 @@ uint2 at(uint2 base, uint offset) {
 [numthreads(1, 1, 1)]
 void main() {
     uint n = counted != 0 ? min(count.Load(0), records) : records;
+    uint has_budget = flags & 1u;
+    uint do_clamp = flags & 2u;
     // Groups of the records so far: where the next record's output starts.
     uint used = 0;
     uint cap_refused = 0;
+    uint budget_refused = 0;
+    uint biggest = 0;
     for (uint i = 0; i < records; i++) {
         uint g = i < n ? args.Load(i * stride) : 0u;
+        if (do_clamp != 0 && i < n) {
+            uint gy = stride >= 8u ? args.Load(i * stride + 4u) : 1u;
+            uint gz = stride >= 12u ? args.Load(i * stride + 8u) : 1u;
+            if (g > 65535u || gy == 0u || gz == 0u) {
+                g = 0u;
+            } else if (has_budget != 0 && g > 0u) {
+                uint cost = g * 128u;
+                biggest = max(biggest, cost);
+                uint prev = 0u;
+                budget.InterlockedAdd(0, cost, prev);
+                if (prev >= BUDGET || cost > BUDGET - prev) {
+                    budget_refused += 1u;
+                    g = 0u;
+                }
+            }
+        }
         if (g > capacity - used) {
             if (g > 0) {
                 cap_refused += 1;
@@ -104,9 +125,17 @@ void main() {
         }
         used += g;
     }
-    if (has_budget != 0 && cap_refused > 0) {
+    if (has_budget != 0) {
         uint told;
-        budget.InterlockedAdd(20, cap_refused, told);
+        if (cap_refused > 0) {
+            budget.InterlockedAdd(20, cap_refused, told);
+        }
+        if (budget_refused > 0) {
+            budget.InterlockedAdd(12, budget_refused, told);
+        }
+        if (biggest >= (1u << 22)) {
+            budget.InterlockedMax(16, biggest, told);
+        }
     }
 }
 "#;
@@ -270,9 +299,15 @@ pub(crate) struct Regions {
 }
 
 pub(crate) fn regions(layout: &victory_shader::emit::MeshLayout) -> Regions {
+    regions_capped(layout, bytes())
+}
+
+/// As [`regions`], capped to `max_bytes` (for batched indirect mesh calls
+/// sharing one scratch pool chunk without wrapping).
+pub(crate) fn regions_capped(layout: &victory_shader::emit::MeshLayout, max_bytes: u64) -> Regions {
     let per_group: u64 = layout.bytes(1).iter().sum();
     // Alignment adds at most 2 * 255 bytes, the end 16.
-    let room = bytes() - 1024;
+    let room = max_bytes.min(bytes()).saturating_sub(1024).max(per_group.max(1));
     let capacity = (room / per_group.max(1)).clamp(1, u64::from(u32::MAX)) as u32;
     let [v, i, p] = layout.bytes(capacity);
     let aligned = |n: u64| n.next_multiple_of(256);
@@ -334,13 +369,33 @@ pub(crate) fn record(
     commands: u64,
     budget: Option<u64>,
 ) {
+    record_with(list, c, plan, args, count, commands, budget, true, false);
+}
+
+/// Records the conversion pass, optionally skipping PSO/root rebind (for
+/// consecutive calls in a batch) and optionally clamping raw mesh args +
+/// atomically charging `budget` inline (`do_clamp`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_with(
+    list: &ID3D12GraphicsCommandList,
+    c: &Convert,
+    plan: &[u32; 16],
+    args: u64,
+    count: Option<u64>,
+    commands: u64,
+    budget: Option<u64>,
+    bind_pso: bool,
+    do_clamp: bool,
+) {
     let mut constants = *plan;
-    constants[15] = u32::from(budget.is_some());
+    constants[15] = u32::from(budget.is_some()) | (u32::from(do_clamp) << 1);
     // SAFETY: an open list; our root signature and pipeline, and buffers
     // the caller's list keeps alive.
     unsafe {
-        list.SetComputeRootSignature(&c.root);
-        list.SetPipelineState(&c.pso);
+        if bind_pso {
+            list.SetComputeRootSignature(&c.root);
+            list.SetPipelineState(&c.pso);
+        }
         list.SetComputeRoot32BitConstants(0, 16, constants.as_ptr().cast(), 0);
         list.SetComputeRootUnorderedAccessView(1, args);
         list.SetComputeRootUnorderedAccessView(2, count.unwrap_or(args));

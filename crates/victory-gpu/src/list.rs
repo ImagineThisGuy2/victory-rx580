@@ -140,6 +140,16 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
+/// Flushes any queued batched indirect mesh fallback draws onto the list's
+/// current host command list (no-op if no host list exists or batch is empty).
+#[cfg(windows)]
+fn flush_mesh(this: This) {
+    let Some(list) = existing_host_list(this) else { return };
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    state.lock().unwrap_or_else(|e| e.into_inner()).flush_mesh_batch(list);
+}
+
 /// Takes an open host list from [`SPARE`] if available, else creates one.
 #[cfg(windows)]
 fn take_host_list() -> Option<crate::host::HostList> {
@@ -249,6 +259,7 @@ pub(crate) extern "system" fn wait64(this: This, address: u64, comparison: u32, 
 fn wait(this: This, wait: crate::hold::ValueWait) {
     #[cfg(windows)]
     {
+        flush_mesh(this);
         let Some(current) = host_list(this) else { return };
         if !current.is_empty() {
             let Some(next) = next_segment(this) else { return };
@@ -549,6 +560,7 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = existing_host_list(this) {
+        flush_mesh(this);
         host.close();
     }
     S_OK
@@ -658,6 +670,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        flush_mesh(this);
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         #[cfg(feature = "diagnostics")]
@@ -735,6 +748,7 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        flush_mesh(this);
         list.defer_copy(to, from, len as usize);
     }
     #[cfg(not(windows))]
@@ -858,6 +872,7 @@ fn copy_overlapping_mips(
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
+        flush_mesh(this);
         let Some(list) = host_list(this) else {
             return;
         };
@@ -947,6 +962,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        flush_mesh(this);
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // A footprint names the title's format; a stand-in has another.
             if dst.kind == FOOTPRINT && src.kind != FOOTPRINT && crate::resource::stands_in(src.resource) {
@@ -1211,6 +1227,7 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
+        flush_mesh(this);
         let dst_sub = if let Some(hd) = crate::resource::host_copy(dst) {
             let Some(mapped) = hd.host_subresource(dst_sub) else {
                 return;
@@ -1302,6 +1319,7 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(windows)]
     {
+        flush_mesh(this);
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
         else {
             return;
@@ -1352,6 +1370,7 @@ extern "system" fn clear_dsv(
 ) {
     #[cfg(windows)]
     {
+        flush_mesh(this);
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
         else {
@@ -1388,6 +1407,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && dst != 0
         && src != 0
     {
+        flush_mesh(this);
         let len = len as usize;
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
@@ -1976,6 +1996,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        flush_mesh(this);
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // Which kinds of barriers (0 global, 1 texture, 2 buffer) and how many.
         #[cfg(feature = "diagnostics")]

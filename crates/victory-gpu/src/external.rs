@@ -169,6 +169,7 @@ pub fn record<R>(
 ) -> Option<R> {
     let mut out = None;
     crate::list::with_state(list, |host, state| {
+        state.flush_mesh_batch(host);
         out = Some(f(&host.list));
         state.host_state_lost();
     });

@@ -47,6 +47,7 @@ static GUARD_REST_US: AtomicU64 = AtomicU64::new(3000);
 static OPEN_ONE_VIEW: AtomicBool = AtomicBool::new(true);
 static SAME_RECORDS: AtomicBool = AtomicBool::new(true);
 static DECLARE_ONCE: AtomicBool = AtomicBool::new(true);
+static MESH_BATCH: AtomicU32 = AtomicU32::new(0);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -118,6 +119,11 @@ pub(crate) fn init() {
         let declare_once = std::env::var("VICTORY_DECLARE_ONCE")
             .map_or(true, |v| parse_bool(&v).unwrap_or(true));
         DECLARE_ONCE.store(declare_once, Relaxed);
+        let mesh_batch = std::env::var("VICTORY_MESH_BATCH")
+            .ok()
+            .and_then(|v| parse_mesh_batch(&v))
+            .unwrap_or(0);
+        MESH_BATCH.store(mesh_batch, Relaxed);
         let path = default_path();
         tracing::info!(path = %path.display(), "live tuning file watching");
         let _ = POLL.set(Mutex::new(PollState {
@@ -253,6 +259,12 @@ pub(crate) fn same_records() -> bool {
 pub(crate) fn declare_once() -> bool {
     init();
     DECLARE_ONCE.load(Relaxed)
+}
+
+/// Max indirect mesh fallback calls batched together (`0` = disabled, default `0`).
+pub(crate) fn mesh_batch() -> u32 {
+    init();
+    MESH_BATCH.load(Relaxed)
 }
 
 /// Consumes a pending live screenshot request and returns `(name, fallback_dir)`.
@@ -491,6 +503,16 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid declare_once ignored");
                 }
             }
+            "mesh_batch" => {
+                if let Some(next) = parse_mesh_batch(val) {
+                    let prev = MESH_BATCH.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: mesh_batch={next} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid mesh_batch ignored (0 | 1 | 2..=32)");
+                }
+            }
             "shot" => {
                 if parse_bool(val) == Some(true) {
                     SHOT_PENDING.store(true, Relaxed);
@@ -611,6 +633,15 @@ fn format_mesh_test(mode: u32) -> String {
     s
 }
 
+fn parse_mesh_batch(s: &str) -> Option<u32> {
+    let t = s.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "0" | "off" | "false" | "no" => Some(0),
+        "1" | "on" | "true" | "yes" => Some(8),
+        _ => t.parse::<u32>().ok().filter(|&n| (2..=32).contains(&n)),
+    }
+}
+
 fn parse_guard_rest_us(s: &str) -> Option<u64> {
     let t = s.trim().to_ascii_lowercase();
     match t.as_str() {
@@ -676,6 +707,18 @@ mod tests {
         );
         assert_eq!(parse_skip_shaders("1234"), None);
         assert_eq!(parse_skip_shaders("zzzzzzzz"), None);
+
+        assert_eq!(parse_guard_rest_us("0"), Some(0));
+        assert_eq!(parse_guard_rest_us("off"), Some(0));
+        assert_eq!(parse_guard_rest_us("1"), Some(3000));
+        assert_eq!(parse_guard_rest_us("5000"), Some(5000));
+        assert_eq!(parse_guard_rest_us("bad"), None);
+
+        assert_eq!(parse_mesh_batch("0"), Some(0));
+        assert_eq!(parse_mesh_batch("off"), Some(0));
+        assert_eq!(parse_mesh_batch("1"), Some(8));
+        assert_eq!(parse_mesh_batch("16"), Some(16));
+        assert_eq!(parse_mesh_batch("99"), None);
 
         let src = "# comment\ngi_standin=0.25\nshot=1\nindirect_rest=0\n";
         assert_eq!(

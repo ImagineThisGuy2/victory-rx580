@@ -92,6 +92,51 @@ pub(crate) struct State {
     /// What was set straight onto the host list, for the next segment of
     /// the list ([`State::cut`]).
     fixed: Fixed,
+    /// Pending consecutive indirect mesh fallback calls (`mesh_batch > 0`),
+    /// executed in 3 batched phases (convert+clamp -> compute -> draw) to
+    /// amortize per-call full-GPU pipeline barriers.
+    mesh_batch: Vec<BatchedMesh>,
+}
+
+/// One queued indirect mesh fallback call awaiting a batched flush.
+struct BatchedMesh {
+    pipeline: usize,
+    heaps: [usize; 2],
+    graphics: Vec<Root>,
+    args_gpu: u64,
+    count_gpu: Option<u64>,
+    stride: u32,
+    records: u32,
+    regions: crate::mesh_indirect::Regions,
+    draws32: u32,
+    index_bytes: u32,
+    data: crate::host::ScratchRegion,
+    commands: crate::host::ScratchRegion,
+}
+
+static MESH_BATCH_STATS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+pub(crate) fn take_mesh_batch_stats() -> (u64, u64) {
+    (
+        MESH_BATCH_STATS[0].swap(0, Ordering::Relaxed),
+        MESH_BATCH_STATS[1].swap(0, Ordering::Relaxed),
+    )
+}
+
+fn mesh_batch_max() -> u32 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::mesh_batch()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MAX.get_or_init(|| match std::env::var("VICTORY_MESH_BATCH").as_deref() {
+            Ok("1" | "on" | "true") => 8,
+            Ok(v) => v.trim().parse::<u32>().ok().filter(|&n| (2..=32).contains(&n)).unwrap_or(0),
+            Err(_) => 0,
+        })
+    }
 }
 
 /// Fixed-function state the title set, as it set it.
@@ -307,6 +352,14 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if self.fixed.topology && self.topology == topology {
+            return;
+        }
+        self.flush_mesh_batch(list);
+        self.set_topology_raw(list, topology);
+    }
+
+    fn set_topology_raw(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
         self.fixed.topology = true;
         let host = match topology {
@@ -331,24 +384,40 @@ impl State {
     /// Fixed-function state, straight onto the host list (and kept for the
     /// list's next segment).
     pub(crate) fn viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if self.fixed.viewports.as_deref() == Some(viewports) {
+            return;
+        }
+        self.flush_mesh_batch(list);
         self.fixed.viewports = Some(viewports.to_vec());
         // SAFETY: an open list.
         unsafe { list.list.RSSetViewports(viewports) };
     }
 
     pub(crate) fn scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if self.fixed.scissors.as_deref() == Some(rects) {
+            return;
+        }
+        self.flush_mesh_batch(list);
         self.fixed.scissors = Some(rects.to_vec());
         // SAFETY: an open list.
         unsafe { list.list.RSSetScissorRects(rects) };
     }
 
     pub(crate) fn blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if self.fixed.blend_factor == Some(factor.copied()) {
+            return;
+        }
+        self.flush_mesh_batch(list);
         self.fixed.blend_factor = Some(factor.copied());
         // SAFETY: an open list.
         unsafe { list.list.OMSetBlendFactor(factor) };
     }
 
     pub(crate) fn stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.fixed.stencil_ref == Some(reference) {
+            return;
+        }
+        self.flush_mesh_batch(list);
         self.fixed.stencil_ref = Some(reference);
         // SAFETY: an open list.
         unsafe { list.list.OMSetStencilRef(reference) };
@@ -464,6 +533,15 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        if self
+            .fixed
+            .targets
+            .as_ref()
+            .is_some_and(|(h, d)| h.as_slice() == handles && *d == depth)
+        {
+            return;
+        }
+        self.flush_mesh_batch(list);
         self.fixed.targets = Some((handles.to_vec(), depth));
         let Some(host) = crate::host::host() else {
             return;
@@ -1092,6 +1170,7 @@ impl State {
         float: bool,
         rects: &[RECT],
     ) {
+        self.flush_mesh_batch(list);
         let Some(view) = crate::descriptor::view(cpu) else {
             once!("an unordered access clear of a slot without a view");
             return;
@@ -1142,6 +1221,7 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
+        self.flush_mesh_batch(list);
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -1546,9 +1626,317 @@ impl State {
         drawn
     }
 
+    /// Queues an indirect mesh fallback call into `self.mesh_batch` (`mesh_batch > 0`)
+    /// so consecutive calls in the same pass share 3 batched phase barriers instead
+    /// of 7 full-GPU barriers per call. Returns `None` if it should fall back to
+    /// the unbatched path (e.g. `records > 4` or missing signatures/convert).
+    fn enqueue_mesh_fallback(
+        &mut self,
+        list: &HostList,
+        f: &crate::pipeline::host::MeshFallback,
+        (args_gpu, stride, records): (u64, u32, u32),
+        count_gpu: Option<u64>,
+        batch_max: u32,
+    ) -> Option<bool> {
+        use crate::mesh_indirect::{COMPUTE_STRIDE, draw_stride};
+        if records == 0 {
+            return Some(true);
+        }
+        if records > 4 || !args_gpu.is_multiple_of(4) || !stride.is_multiple_of(4) {
+            return None;
+        }
+        if f.signatures.is_none() || crate::mesh_indirect::convert().is_none() {
+            return None;
+        }
+        let slice_bytes = (crate::mesh_indirect::bytes() / u64::from(batch_max)).max(512 << 10);
+        let regions = crate::mesh_indirect::regions_capped(&f.layout, slice_bytes);
+        let draws = (u64::from(records) * u64::from(COMPUTE_STRIDE)).next_multiple_of(256);
+        let commands_len = draws + u64::from(records) * u64::from(draw_stride(f.expanded));
+        let (Ok(draws32), Ok(index_bytes)) =
+            (u32::try_from(draws), u32::try_from(regions.index_bytes))
+        else {
+            return None;
+        };
+        if self.mesh_batch.len() >= batch_max as usize {
+            self.flush_mesh_batch(list);
+        }
+        let pair = if self.mesh_batch.is_empty() {
+            list.mesh_scratch(regions.bytes, ScratchPool::Data)
+                .and_then(|d| list.mesh_scratch(commands_len, ScratchPool::Commands).map(|c| (d, c)))
+        } else {
+            match list
+                .mesh_scratch_no_wrap(regions.bytes, ScratchPool::Data)
+                .and_then(|d| {
+                    list.mesh_scratch_no_wrap(commands_len, ScratchPool::Commands)
+                        .map(|c| (d, c))
+                }) {
+                Some(pair) => Some(pair),
+                None => {
+                    // Pool would wrap over offsets still in use by pending batch: flush first.
+                    self.flush_mesh_batch(list);
+                    list.mesh_scratch(regions.bytes, ScratchPool::Data).and_then(|d| {
+                        list.mesh_scratch(commands_len, ScratchPool::Commands)
+                            .map(|c| (d, c))
+                    })
+                }
+            }
+        };
+        let Some((data, commands)) = pair else {
+            return None;
+        };
+        list.keep(&data.buffer);
+        list.keep(&commands.buffer);
+        self.mesh_batch.push(BatchedMesh {
+            pipeline: self.pipeline,
+            heaps: self.heaps,
+            graphics: self.graphics.clone(),
+            args_gpu,
+            count_gpu,
+            stride,
+            records,
+            regions,
+            draws32,
+            index_bytes,
+            data,
+            commands,
+        });
+        Some(true)
+    }
+
+    /// Flushes all queued indirect mesh fallback calls in 3 batched phases:
+    /// 1) combined clamp+convert compute passes (one PSO bind, zero barriers between)
+    /// 2) mesh-emulation compute ExecuteIndirects (cached PSO, zero barriers between)
+    /// 3) graphics draw ExecuteIndirects (cached PSO, zero barriers between)
+    pub(crate) fn flush_mesh_batch(&mut self, list: &HostList) {
+        if self.mesh_batch.is_empty() {
+            return;
+        }
+        let mut batch = std::mem::take(&mut self.mesh_batch);
+        MESH_BATCH_STATS[0].fetch_add(batch.len() as u64, Ordering::Relaxed);
+        MESH_BATCH_STATS[1].fetch_add(1, Ordering::Relaxed);
+        let Some(convert) = crate::mesh_indirect::convert() else {
+            return;
+        };
+        let l = &list.list;
+        let read =
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        let (common, uav, argument) = (
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        );
+        // Collect unique buffers for phase transitions and first-use COMMON->UAV.
+        let mut first_seen: Vec<usize> = Vec::new();
+        let mut init_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(1 + batch.len());
+        // Order any earlier title compute passes that wrote `args` before Phase 1.
+        init_barriers.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        });
+        let mut cmd_bufs: Vec<usize> = Vec::new();
+        let mut cmd_idx: Vec<usize> = Vec::new();
+        let mut data_bufs: Vec<usize> = Vec::new();
+        let mut data_idx: Vec<usize> = Vec::new();
+        for (i, item) in batch.iter().enumerate() {
+            let dp = item.data.buffer.as_raw() as usize;
+            if item.data.first && !first_seen.contains(&dp) {
+                first_seen.push(dp);
+                init_barriers.push(transition(&item.data.buffer, common, uav));
+            }
+            if !data_bufs.contains(&dp) {
+                data_bufs.push(dp);
+                data_idx.push(i);
+            }
+            let cp = item.commands.buffer.as_raw() as usize;
+            if item.commands.first && !first_seen.contains(&cp) {
+                first_seen.push(cp);
+                init_barriers.push(transition(&item.commands.buffer, common, uav));
+            }
+            if !cmd_bufs.contains(&cp) {
+                cmd_bufs.push(cp);
+                cmd_idx.push(i);
+            }
+        }
+        // SAFETY: an open list and live buffers kept on `list`.
+        unsafe { l.ResourceBarrier(&init_barriers) };
+
+        // Phase 1: all clamp+convert dispatches back-to-back (one PSO bind).
+        let budget = list.budget();
+        let mut first_bind = true;
+        for item in &batch {
+            let Some(p) = crate::pipeline::host_pipeline(item.pipeline as This) else {
+                continue;
+            };
+            let Some(f) = &p.fallback else { continue };
+            // SAFETY: live scratch buffers.
+            let (base, commands_gpu) = unsafe {
+                (
+                    item.data.buffer.GetGPUVirtualAddress() + item.data.offset,
+                    item.commands.buffer.GetGPUVirtualAddress() + item.commands.offset,
+                )
+            };
+            let plan = crate::mesh_indirect::plan(
+                (item.records, item.stride, item.count_gpu.is_some()),
+                &f.layout,
+                &item.regions,
+                f.expanded,
+                base,
+                item.draws32,
+            );
+            crate::mesh_indirect::record_with(
+                l,
+                convert,
+                &plan,
+                item.args_gpu,
+                item.count_gpu,
+                commands_gpu,
+                budget,
+                first_bind,
+                true,
+            );
+            first_bind = false;
+        }
+        // Convert replaced compute root signature and pipeline.
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+
+        // Barrier A: all unique command buffers UAV -> INDIRECT_ARGUMENT.
+        let cmd_to_arg: Vec<_> = cmd_idx
+            .iter()
+            .map(|&i| transition(&batch[i].commands.buffer, uav, argument))
+            .collect();
+        // SAFETY: an open list and live buffers.
+        unsafe { l.ResourceBarrier(&cmd_to_arg) };
+
+        // Save caller's current state while replaying batch items.
+        let saved_pipeline = self.pipeline;
+        let saved_heaps = self.heaps;
+        let saved_graphics = std::mem::take(&mut self.graphics);
+
+        // Phase 2: all mesh-emulation compute ExecuteIndirects back-to-back.
+        let mut ran = vec![false; batch.len()];
+        for (idx, item) in batch.iter_mut().enumerate() {
+            let Some(p) = crate::pipeline::host_pipeline(item.pipeline as This) else {
+                continue;
+            };
+            let Some(f) = &p.fallback else { continue };
+            let Some(signatures) = &f.signatures else { continue };
+            self.pipeline = item.pipeline;
+            self.heaps = item.heaps;
+            std::mem::swap(&mut self.graphics, &mut item.graphics);
+            if self.bind_as(list, p, &f.compute, &p.stages[..1], false, true) {
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| {
+                    self.op_text(format!("indirect mesh {} as compute", item.records), false)
+                });
+                // SAFETY: an open list with compute pass bound and commands in INDIRECT_ARGUMENT.
+                unsafe {
+                    l.ExecuteIndirect(
+                        &signatures.compute,
+                        item.records,
+                        &item.commands.buffer,
+                        item.commands.offset,
+                        None,
+                        0,
+                    );
+                }
+                ran[idx] = true;
+            }
+            std::mem::swap(&mut self.graphics, &mut item.graphics);
+        }
+
+        // Barrier B: all unique data buffers UAV -> READ.
+        let data_to_read: Vec<_> = data_idx
+            .iter()
+            .map(|&i| transition(&batch[i].data.buffer, uav, read))
+            .collect();
+        // SAFETY: an open list and live buffers.
+        unsafe { l.ResourceBarrier(&data_to_read) };
+
+        // Phase 3: all graphics draw ExecuteIndirects back-to-back.
+        let mut set_topo = false;
+        for (idx, item) in batch.iter_mut().enumerate() {
+            if !ran[idx] {
+                continue;
+            }
+            let Some(p) = crate::pipeline::host_pipeline(item.pipeline as This) else {
+                continue;
+            };
+            let Some(f) = &p.fallback else { continue };
+            let Some(signatures) = &f.signatures else { continue };
+            self.pipeline = item.pipeline;
+            self.heaps = item.heaps;
+            std::mem::swap(&mut self.graphics, &mut item.graphics);
+            if self.prepare_for(list, false, true) {
+                // SAFETY: live scratch buffer.
+                let base = unsafe { item.data.buffer.GetGPUVirtualAddress() } + item.data.offset;
+                // SAFETY: an open list with the draw bound.
+                unsafe {
+                    for (param, at) in f
+                        .inputs
+                        .into_iter()
+                        .zip([0, item.regions.indices, item.regions.prims])
+                    {
+                        l.SetGraphicsRootShaderResourceView(param, base + at);
+                    }
+                    if !set_topo {
+                        l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)); // triangle list
+                        set_topo = true;
+                    }
+                    if !f.expanded {
+                        l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                            BufferLocation: base + item.regions.indices,
+                            SizeInBytes: item.index_bytes,
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                        }));
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| {
+                        self.op_text(format!("indirect mesh {} drawn", item.records), false)
+                    });
+                    l.ExecuteIndirect(
+                        &signatures.draw,
+                        item.records,
+                        &item.commands.buffer,
+                        item.commands.offset + u64::from(item.draws32),
+                        None,
+                        0,
+                    );
+                }
+            }
+            std::mem::swap(&mut self.graphics, &mut item.graphics);
+        }
+
+        // Restore caller's live state and topology.
+        self.pipeline = saved_pipeline;
+        self.heaps = saved_heaps;
+        self.graphics = saved_graphics;
+        if set_topo {
+            self.set_topology_raw(list, self.topology);
+        }
+
+        // Barrier C: all unique data (READ->UAV) and command (ARGUMENT->UAV) buffers back to UAV.
+        let mut restore: Vec<D3D12_RESOURCE_BARRIER> =
+            Vec::with_capacity(data_idx.len() + cmd_idx.len());
+        for &i in &data_idx {
+            restore.push(transition(&batch[i].data.buffer, read, uav));
+        }
+        for &i in &cmd_idx {
+            restore.push(transition(&batch[i].commands.buffer, argument, uav));
+        }
+        // SAFETY: an open list and live buffers.
+        unsafe { l.ResourceBarrier(&restore) };
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        self.flush_mesh_batch(list);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
@@ -1927,6 +2315,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        self.flush_mesh_batch(list);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         // Rectangles: completed by the pipeline's geometry shader, else
@@ -2031,6 +2420,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        self.flush_mesh_batch(list);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         let rects = self.topology == RECTANGLES && !self.completes_rectangles();
@@ -2137,6 +2527,25 @@ impl State {
         if let Some((s, at)) = &counter {
             s.refresh(list, *at, 4);
         }
+        // Batched indirect mesh fallback (`mesh_batch > 0`): skips separate
+        // `indirect::bound` + `done` barriers and combines clamp+convert into
+        // the batched 3-phase flush.
+        let batch_max = mesh_batch_max();
+        if batch_max > 0
+            && kind == MESH
+            && let Some(f) = &host_p.fallback
+        {
+            let count_gpu = counter.as_ref().map(|(s, at)| s.gpu(*at));
+            if let Some(ran) =
+                self.enqueue_mesh_fallback(list, f, (args.gpu(arguments), stride, max), count_gpu, batch_max)
+            {
+                if ran {
+                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                }
+                return ran;
+            }
+        }
+        self.flush_mesh_batch(list);
         // Bounded first: the clamp binds a compute pipeline of its own.
         let Some(clamped) = crate::indirect::bound(list, args.gpu(arguments), (kind, stride, max)) else {
             why("not bounded (no clamp, or arguments not 4-byte aligned)");

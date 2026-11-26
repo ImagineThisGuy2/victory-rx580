@@ -1182,9 +1182,12 @@ pub(crate) struct ScratchRegion {
 
 impl Pool {
     /// A region of at least `len` bytes; `make` makes a chunk of a size.
+    /// With `allow_wrap == false`, returns `None` instead of wrapping `used = 0`
+    /// so a batched caller can flush earlier draws before reusing offsets.
     fn region(
         &mut self,
         len: u64,
+        allow_wrap: bool,
         make: impl FnOnce(u64) -> Option<ID3D12Resource>,
     ) -> Option<ScratchRegion> {
         let len = len.max(16).next_multiple_of(256);
@@ -1208,6 +1211,9 @@ impl Pool {
                 // Over the budget: start again in the first chunk that holds
                 // it (its earlier regions are done with, see the budget).
                 Some(first) if held + size > budget => {
+                    if !allow_wrap {
+                        return None;
+                    }
                     for (_, _, used, _) in &mut self.chunks {
                         *used = 0;
                     }
@@ -2721,8 +2727,24 @@ impl HostList {
     /// read by those draws, which the transitions order before later writes.
     /// After the list runs the chunks decay to COMMON, as buffers do.
     pub(crate) fn mesh_scratch(&self, len: u64, pool: ScratchPool) -> Option<ScratchRegion> {
+        self.mesh_scratch_inner(len, pool, true)
+    }
+
+    /// As [`HostList::mesh_scratch`], returning `None` instead of wrapping to
+    /// offset 0 when the pool budget is full (so pending batched mesh draws
+    /// can flush before their offsets are reused).
+    pub(crate) fn mesh_scratch_no_wrap(&self, len: u64, pool: ScratchPool) -> Option<ScratchRegion> {
+        self.mesh_scratch_inner(len, pool, false)
+    }
+
+    fn mesh_scratch_inner(
+        &self,
+        len: u64,
+        pool: ScratchPool,
+        allow_wrap: bool,
+    ) -> Option<ScratchRegion> {
         let mut s = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner());
-        s.pools[pool as usize].region(len, |size| {
+        s.pools[pool as usize].region(len, allow_wrap, |size| {
             let buffer = host()?.uav_buffer(size)?;
             name(&buffer, || format!("mesh fallback {pool:?} {size:#x}"));
             Some(buffer)
@@ -3660,6 +3682,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         #[cfg(feature = "diagnostics")]
         let live_skipped = crate::live::take_skipped_commands() as f64 / frames;
+        let (mb_items, mb_flushes) = crate::draw::take_mesh_batch_stats();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             tracing::info!(
@@ -3695,6 +3718,20 @@ impl Meter {
                     tracing::info!(
                         "live skip_shaders: {live_skipped:.1} commands/frame ({})",
                         crate::live::skip_shaders_summary()
+                    );
+                }
+                if crate::live::mesh_batch() > 0 || mb_items > 0 {
+                    let avg = if mb_flushes > 0 {
+                        mb_items as f64 / mb_flushes as f64
+                    } else {
+                        0.0
+                    };
+                    tracing::info!(
+                        "mesh_batch (max={}): {:.0} calls/frame in {:.0} batches/frame (avg {:.1}/batch)",
+                        crate::live::mesh_batch(),
+                        mb_items as f64 / frames,
+                        mb_flushes as f64 / frames,
+                        avg
                     );
                 }
                 if let Some([(local, budget), (system, system_budget)]) = video_memory() {
@@ -4684,7 +4721,7 @@ mod mesh_scratch {
         let mut made = Vec::new();
         let mut pool = Pool::default();
         let mut region = |pool: &mut Pool, len| {
-            pool.region(len, |size| {
+            pool.region(len, true, |size| {
                 made.push(size);
                 Some(buffer(&device))
             })
@@ -4726,7 +4763,7 @@ mod mesh_scratch {
         let mut pool = Pool::default();
         // Regions of 768 KiB: one per chunk until the chunks hold more.
         for _ in 0..12 {
-            pool.region(768 << 10, |size| {
+            pool.region(768 << 10, true, |size| {
                 made.push(size);
                 Some(buffer(&device))
             })
@@ -4740,7 +4777,7 @@ mod mesh_scratch {
         let mut small = Pool::default();
         let mut one = Vec::new();
         small
-            .region(4096, |size| {
+            .region(4096, true, |size| {
                 one.push(size);
                 Some(buffer(&device))
             })
@@ -4763,7 +4800,7 @@ mod mesh_scratch {
         let mut offsets = Vec::new();
         for _ in 0..40 {
             let r = pool
-                .region(32 << 20, |size| {
+                .region(32 << 20, true, |size| {
                     made.push(size);
                     Some(buffer(&device))
                 })
@@ -4774,9 +4811,15 @@ mod mesh_scratch {
         assert!(held <= MESH_POOL_BUDGET, "{made:?}");
         // The regions came round again: the first offset recurs.
         assert!(offsets.iter().skip(1).any(|&o| o == offsets[0]));
+        // With allow_wrap=false, once the remaining room is exhausted it returns None instead of wrapping.
+        while pool.region(32 << 20, false, |_| panic!("no new chunk past the budget")).is_some() {}
+        assert!(
+            pool.region(32 << 20, false, |_| panic!("no new chunk past the budget"))
+                .is_none()
+        );
         // A reused chunk is no longer `first`: it stays a UAV.
         let r = pool
-            .region(32 << 20, |_| panic!("no new chunk past the budget"))
+            .region(32 << 20, true, |_| panic!("no new chunk past the budget"))
             .unwrap();
         assert!(!r.first);
     }
