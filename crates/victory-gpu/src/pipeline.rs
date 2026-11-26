@@ -338,6 +338,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 #[cfg(all(windows, feature = "diagnostics"))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     skip_hit(&p.shaders)
+        .or_else(|| crate::live::skip_shader_hit(p.shaders.iter().map(|s| s.hash.as_str())))
 }
 
 /// The first of `shaders` listed in `VICTORY_SKIP_PIPELINES`, if any.
@@ -359,7 +360,18 @@ pub(crate) fn skip_hit(shaders: &[Arc<Shader>]) -> Option<&str> {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    if skip_hit(&p.shaders).is_some() {
+        return true;
+    }
+    if crate::live::skip_shader_hit(p.shaders.iter().map(|s| s.hash.as_str())).is_some() {
+        crate::live::note_skipped_command();
+        return true;
+    }
+    false
 }
 
 /// The shaders of `this`, as host pipelines are named (diagnostics).

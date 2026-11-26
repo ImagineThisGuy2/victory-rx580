@@ -3625,6 +3625,8 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
+        #[cfg(feature = "diagnostics")]
+        let live_skipped = crate::live::take_skipped_commands() as f64 / frames;
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             tracing::info!(
@@ -3656,6 +3658,12 @@ impl Meter {
             );
             #[cfg(feature = "diagnostics")]
             {
+                if crate::live::skip_shaders_active() || live_skipped > 0.0 {
+                    tracing::info!(
+                        "live skip_shaders: {live_skipped:.1} commands/frame ({})",
+                        crate::live::skip_shaders_summary()
+                    );
+                }
                 if let Some([(local, budget), (system, system_budget)]) = video_memory() {
                     let (commit, working_set) = process_memory();
                     let (rec_kept, rec_drop, rec_shared) = crate::list::recycle_counts();

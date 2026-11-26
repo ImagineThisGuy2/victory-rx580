@@ -9,11 +9,12 @@
 //! - `indirect_rest` = `0` | `1`
 //! - `mesh_test` = `all` | `skip` | `keep:<hex-digits>`
 //! - `show_after` = `0` | `1` (show neutral 1x1 grey until new texture's upload submission finishes)
+//! - `skip_shaders` = `` | `off` | `<hex>,<hex>,...` (live shader skip list; 8..=16 hex prefix or full hash)
 //! - `shot` = `1` (saves `live_<n>_<settings>.png` on the next present and resets to `shot=0`)
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Default dim sky-tinted linear HDR ambient used by `gi_standin=1`.
@@ -35,6 +36,9 @@ static INDIRECT_REST: AtomicU32 = AtomicU32::new(1);
 /// `0` = all meshes run; `0x1_0000` = skip all; `0x2_0000 | mask` = keep nibbles in `mask`.
 static MESH_TEST: AtomicU32 = AtomicU32::new(0);
 static SHOW_AFTER: AtomicBool = AtomicBool::new(false);
+static SKIP_SHADERS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SKIP_SHADERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static SKIP_SHADERS_COUNT: AtomicU64 = AtomicU64::new(0);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -171,6 +175,44 @@ pub(crate) fn show_after() -> bool {
     SHOW_AFTER.load(Relaxed)
 }
 
+pub(crate) fn skip_shaders_active() -> bool {
+    SKIP_SHADERS_ACTIVE.load(Relaxed)
+}
+
+/// First shader hash matching the live `skip_shaders` list (8..=16 hex prefix or full hash).
+pub(crate) fn skip_shader_hit<'a>(hashes: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    if !SKIP_SHADERS_ACTIVE.load(Relaxed) {
+        return None;
+    }
+    let pats = SKIP_SHADERS.read().unwrap_or_else(|e| e.into_inner());
+    if pats.is_empty() {
+        return None;
+    }
+    for hash in hashes {
+        if pats.iter().any(|p| hash.starts_with(p.as_str())) {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+pub(crate) fn note_skipped_command() {
+    SKIP_SHADERS_COUNT.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn take_skipped_commands() -> u64 {
+    SKIP_SHADERS_COUNT.swap(0, Relaxed)
+}
+
+pub(crate) fn skip_shaders_summary() -> String {
+    let pats = SKIP_SHADERS.read().unwrap_or_else(|e| e.into_inner());
+    if pats.is_empty() {
+        "off".into()
+    } else {
+        pats.join(",")
+    }
+}
+
 /// Consumes a pending live screenshot request and returns `(name, fallback_dir)`.
 pub(crate) fn take_shot_name() -> Option<(String, PathBuf)> {
     if !SHOT_PENDING.swap(false, Relaxed) {
@@ -202,11 +244,27 @@ pub(crate) fn settings_slug() -> String {
     let rest = indirect_rest();
     let show = u8::from(show_after());
     let mesh = format_mesh_test(mesh_test_mode());
-    if mesh == "all" {
+    let mut slug = if mesh == "all" {
         format!("{gi}_skip{skip}_len{len}_rest{rest}_sa{show}")
     } else {
         format!("{gi}_skip{skip}_len{len}_rest{rest}_sa{show}_mesh-{mesh}")
+    };
+    if skip_shaders_active() {
+        let pats = SKIP_SHADERS.read().unwrap_or_else(|e| e.into_inner());
+        if !pats.is_empty() {
+            let short: Vec<&str> = pats
+                .iter()
+                .take(3)
+                .map(|s| &s[..s.len().min(8)])
+                .collect();
+            slug.push_str("_sksh-");
+            slug.push_str(&short.join("-"));
+            if pats.len() > 3 {
+                slug.push_str(&format!("+{}", pats.len() - 3));
+            }
+        }
     }
+    slug
 }
 
 /// Polls `VICTORY_LIVE_FILE` at most once per second; reloads if mtime or size changed.
@@ -333,6 +391,24 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid show_after ignored");
                 }
             }
+            "skip_shaders" => {
+                if let Some(next) = parse_skip_shaders(val) {
+                    let mut cur = SKIP_SHADERS.write().unwrap_or_else(|e| e.into_inner());
+                    if *cur != next {
+                        let summary = if next.is_empty() {
+                            "off".to_string()
+                        } else {
+                            next.join(",")
+                        };
+                        SKIP_SHADERS_ACTIVE.store(!next.is_empty(), Relaxed);
+                        *cur = next;
+                        drop(cur);
+                        tracing::info!("live: skip_shaders={summary} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid skip_shaders ignored (expect 8..=16 hex hashes)");
+                }
+            }
             "shot" => {
                 if parse_bool(val) == Some(true) {
                     SHOT_PENDING.store(true, Relaxed);
@@ -453,6 +529,31 @@ fn format_mesh_test(mode: u32) -> String {
     s
 }
 
+fn parse_skip_shaders(s: &str) -> Option<Vec<String>> {
+    let t = s.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("off")
+        || t.eq_ignore_ascii_case("none")
+        || t == "0"
+    {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in t.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if !(8..=16).contains(&tok.len()) || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        out.push(tok.to_ascii_lowercase());
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,11 +577,38 @@ mod tests {
         assert_eq!(format_mesh_test(0x2_000F), "keep-0123");
         assert_eq!(parse_mesh_test("keep:xyz"), None);
 
+        assert_eq!(parse_skip_shaders(""), Some(vec![]));
+        assert_eq!(parse_skip_shaders("off"), Some(vec![]));
+        assert_eq!(
+            parse_skip_shaders("CAA78B8C, 28918b7150a7aad5, caa78b8c"),
+            Some(vec!["28918b7150a7aad5".to_string(), "caa78b8c".to_string()])
+        );
+        assert_eq!(parse_skip_shaders("1234"), None);
+        assert_eq!(parse_skip_shaders("zzzzzzzz"), None);
+
         let src = "# comment\ngi_standin=0.25\nshot=1\nindirect_rest=0\n";
         assert_eq!(
             clear_shot_line(src),
             "# comment\ngi_standin=0.25\nshot=0\nindirect_rest=0\n"
         );
+    }
+
+    #[test]
+    fn skip_shaders_live_matches_prefix_and_full() {
+        apply_text("skip_shaders=28918b71,caa78b8ca62bc3d6\n");
+        assert!(skip_shaders_active());
+        assert_eq!(
+            skip_shader_hit(["28918b7150a7aad5"]),
+            Some("28918b7150a7aad5")
+        );
+        assert_eq!(
+            skip_shader_hit(["caa78b8ca62bc3d6"]),
+            Some("caa78b8ca62bc3d6")
+        );
+        assert_eq!(skip_shader_hit(["ffd93c8a029ff016"]), None);
+        apply_text("skip_shaders=\n");
+        assert!(!skip_shaders_active());
+        assert_eq!(skip_shader_hit(["28918b7150a7aad5"]), None);
     }
 
     #[test]
