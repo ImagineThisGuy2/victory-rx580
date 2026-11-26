@@ -426,7 +426,7 @@ pub(crate) fn upload_copy(list: &HostList, resource: This, copy: &Arc<crate::res
     if !list.first_use(copy.texture.as_raw() as usize) {
         return;
     }
-    if let Some(staging) = staging(resource, &copy.texture) {
+    if let Some(staging) = staging_for_copy(resource, copy) {
         list.defer_texture(staging, copy.clone());
     }
 }
@@ -838,6 +838,16 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
 /// (one for all title textures of its memory).
 pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     let copy = crate::resource::host_copy(resource)?;
+    let _ = texture;
+    staging_for_copy(resource, &copy)
+}
+
+/// Fast path of [`staging`] when the caller already holds `copy`.
+pub(crate) fn staging_for_copy(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+) -> Option<Arc<Staging>> {
+    let texture = &copy.texture;
     let mut held = copy.staging.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = held.as_ref() {
         return Some(s.clone());
@@ -883,6 +893,11 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
     tracing::debug!(?desc, total, mip_drop, "texture contents uploaded from title memory");
     let layout_size = layout.size as usize;
     let spans = spans(&layout, count, u32::from(d.MipLevels), mip_drop);
+    let tracked = crate::watch::track(memory as usize, layout_size, true);
+    if let Some(bit) = tracked.as_ref().and_then(|t| t.bit()) {
+        copy.staging_clean_bit
+            .store(bit, std::sync::atomic::Ordering::Release);
+    }
     let s = Arc::new(Staging {
         size: total,
         footprints,
@@ -891,7 +906,7 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
         mips: u32::from(d.MipLevels),
         mip_drop,
         memory,
-        tracked: crate::watch::track(memory as usize, layout_size, true),
+        tracked,
         spans,
         last: Mutex::default(),
         uploads: Default::default(),

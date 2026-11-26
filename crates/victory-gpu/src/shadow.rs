@@ -1010,29 +1010,102 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             shadow: None,
         },
     );
+    changed();
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    if buffers_write().remove(&(start, resource)).is_some_and(|e| e.shadow.is_some()) {
+    if buffers_write().remove(&(start, resource)).is_some() {
         changed();
     }
+}
+
+struct FindCache {
+    generation: u64,
+    /// `(safe_start, safe_end, shadow)` where every query `[a, e) ⊆ [safe_start, safe_end)`
+    /// is guaranteed to resolve to `shadow` while `GENERATION == generation`.
+    entries: Vec<(u64, u64, Arc<Shadow>)>,
+}
+
+const FIND_CACHE_MAX: usize = 16;
+
+thread_local! {
+    static FIND_CACHE: std::cell::RefCell<FindCache> = const {
+        std::cell::RefCell::new(FindCache {
+            generation: u64::MAX,
+            entries: Vec::new(),
+        })
+    };
 }
 
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use.
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
+    let cur_gen = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    let cached = FIND_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.generation != cur_gen {
+            cache.entries.clear();
+            cache.generation = cur_gen;
+            return None;
+        }
+        for i in 0..cache.entries.len() {
+            let (s, e, _) = cache.entries[i];
+            if address >= s && end <= e {
+                let hit = cache.entries[i].2.clone();
+                if i > 0 {
+                    let entry = cache.entries.remove(i);
+                    cache.entries.insert(0, entry);
+                }
+                return Some(hit);
+            }
+        }
+        None
+    });
+    if cached.is_some() {
+        return cached;
+    }
     // Fast path under shared read lock (nearly every call during recording).
     let key = {
         let map = buffers_read();
-        let found = map
-            .range(..=(address, usize::MAX))
-            .rev()
-            .take(64)
-            .find(|(_, e)| e.end >= end);
+        let mut skipped_max_end = 0u64;
+        let mut found = None;
+        for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
+            if e.end >= end {
+                found = Some((k, e));
+                break;
+            }
+            skipped_max_end = skipped_max_end.max(e.end);
+        }
         match found {
-            Some((_, e)) if e.shadow.is_some() => return e.shadow.clone(),
+            Some((k, e)) if e.shadow.is_some() => {
+                let shadow = e.shadow.clone().unwrap();
+                let safe_start = k.0.max(skipped_max_end);
+                let next_start = map
+                    .range((
+                        std::ops::Bound::Excluded((address, usize::MAX)),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next()
+                    .map_or(u64::MAX, |(&(s, _), _)| s);
+                let safe_end = e.end.min(next_start);
+                if safe_start <= address && end <= safe_end {
+                    let cur_gen = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+                    FIND_CACHE.with(|cell| {
+                        let mut cache = cell.borrow_mut();
+                        if cache.generation != cur_gen {
+                            cache.entries.clear();
+                            cache.generation = cur_gen;
+                        }
+                        if cache.entries.len() >= FIND_CACHE_MAX {
+                            cache.entries.pop();
+                        }
+                        cache.entries.insert(0, (safe_start, safe_end, shadow.clone()));
+                    });
+                }
+                return Some(shadow);
+            }
             Some((k, _)) => Some(*k),
             None => None,
         }

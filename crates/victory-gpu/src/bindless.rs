@@ -23,8 +23,10 @@ use crate::shadow::Shadow;
 pub(crate) enum Seen {
     /// `len` bytes at `address` of a buffer's host copy; unordered access.
     Buffer(Arc<Shadow>, u64, u64, bool),
-    /// A title texture (resource object) whose contents the title writes.
-    Texture(usize),
+    /// A title texture (resource object) whose contents the title writes, with
+    /// a weak reference to its host copy for lock-free clean-bit checks in
+    /// [`uploads`].
+    Texture(usize, std::sync::Weak<crate::resource::HostTexture>),
     /// A view left without a host view (textures the title placed itself),
     /// by kind (diagnostics: `KINDS`), with a placed texture's address and
     /// console bytes.
@@ -36,7 +38,7 @@ fn same_seen(a: &Seen, b: &Seen) -> bool {
         (Seen::Buffer(sa, aa, la, ua), Seen::Buffer(sb, ab, lb, ub)) => {
             Arc::ptr_eq(sa, sb) && aa == ab && la == lb && ua == ub
         }
-        (Seen::Texture(ra), Seen::Texture(rb)) => ra == rb,
+        (Seen::Texture(ra, wa), Seen::Texture(rb, wb)) => ra == rb && wa.ptr_eq(wb),
         (Seen::Left(la), Seen::Left(lb)) => la == lb,
         _ => false,
     }
@@ -78,8 +80,8 @@ type Hull = (Arc<Shadow>, u64, u64, bool, Option<u32>);
 #[derive(Default)]
 struct Inner {
     slots: HashMap<u32, Seen>,
-    ranges: BTreeMap<Range, (u32, Arc<Shadow>)>,
-    textures: BTreeMap<usize, u32>,
+    ranges: HashMap<Range, (u32, Arc<Shadow>)>,
+    textures: HashMap<usize, (u32, std::sync::Weak<crate::resource::HostTexture>)>,
     /// `ranges` merged per copy and kind ([`Viewed::ranges`]), kept current
     /// as ranges come and go (each list running heap shaders asks for all
     /// of them; rebuilt whole after every change, they cost 13-27 ms a frame,
@@ -141,10 +143,16 @@ impl Inner {
                     }
                 }
             }
-            Seen::Texture(r) => {
-                let n = self.textures.entry(*r).or_insert(0);
-                step(n);
-                if *n == 0 {
+            Seen::Texture(r, weak) => {
+                let entry = self
+                    .textures
+                    .entry(*r)
+                    .or_insert_with(|| (0, weak.clone()));
+                if add {
+                    entry.1 = weak.clone();
+                }
+                step(&mut entry.0);
+                if entry.0 == 0 {
                     self.textures.remove(r);
                 }
             }
@@ -215,7 +223,9 @@ fn seen(view: &View) -> Option<Seen> {
     if let View::Shader(resource, _) = view
         && let Some(texture) = crate::resource::made_copy(*resource as This)
     {
-        return texture.title_written().then_some(Seen::Texture(*resource));
+        return texture
+            .title_written()
+            .then(|| Seen::Texture(*resource, Arc::downgrade(&texture)));
     }
     // The copy the host view reads.
     let (shadow, address, len) = match *view {
@@ -285,7 +295,7 @@ pub(crate) fn uploads(
     for (staging, copy) in textures {
         // A host copy wrote it in a submission made before this one (it
         // was not when the list was recorded).
-        if copy.host_written.load(Relaxed) {
+        if copy.host_written.load(Relaxed) || !staging.maybe_changed() {
             continue;
         }
         if staged.insert(Arc::as_ptr(staging)) {
@@ -296,12 +306,12 @@ pub(crate) fn uploads(
     for viewed in heaps {
         for shard in &viewed.shards {
             let inner = shard.lock().unwrap_or_else(|e| e.into_inner());
-            for &r in inner.textures.keys() {
+            for (&r, (_, weak)) in &inner.textures {
                 if !done.insert(r) {
                     continue;
                 }
                 // Not made (given up, or never read): nothing to bring up.
-                let Some(texture) = crate::resource::made_copy(r as This) else {
+                let Some(texture) = weak.upgrade() else {
                     continue;
                 };
                 // Only what shaders read lately (the eviction pass's stamps):
@@ -319,7 +329,12 @@ pub(crate) fn uploads(
                 if texture.host_written.load(Relaxed) {
                     continue;
                 }
-                if let Some(staging) = crate::texture::staging(r as This, &texture.texture)
+                // Lock-free fast skip: already staged and clean since last upload.
+                if texture.staging_clean() {
+                    continue;
+                }
+                if let Some(staging) = crate::texture::staging_for_copy(r as This, &texture)
+                    && staging.maybe_changed()
                     && staged.insert(Arc::as_ptr(&staging))
                 {
                     work.push((staging, texture));
@@ -433,7 +448,7 @@ pub(crate) fn forget(resource: usize) {
         for shard in &viewed.shards {
             let mut inner = shard.lock().unwrap_or_else(|e| e.into_inner());
             if inner.textures.remove(&resource).is_some() {
-                inner.slots.retain(|_, seen| !matches!(seen, Seen::Texture(r) if *r == resource));
+                inner.slots.retain(|_, seen| !matches!(seen, Seen::Texture(r, _) if *r == resource));
             }
         }
     }
@@ -459,7 +474,7 @@ pub(crate) fn log(frames: f64) {
             for seen in inner.slots.values() {
                 match seen {
                     Seen::Buffer(..) => buffers += 1,
-                    Seen::Texture(_) => textures += 1,
+                    Seen::Texture(..) => textures += 1,
                     Seen::Left((k, address, bytes)) => {
                         left[*k] += 1;
                         if *k == 2 {

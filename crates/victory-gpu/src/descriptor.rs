@@ -452,7 +452,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -481,21 +481,33 @@ pub(crate) enum View {
 /// shortcut: views without a resource object (constant buffers, memory
 /// views, samplers) are kept for the run; they are bounded by the title's
 /// memory and sampler states.
-struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+/// Sharded view slot storage: `view_at` / `entries_current` only take a read
+/// lock on 1 of 64 slot shards and NEVER contend with `record()`/`forget()`
+/// mutating `VIEWS_INDEX`.
+const VIEW_SHARDS: usize = 64;
+
+static VIEW_SLOTS: [std::sync::RwLock<Vec<(View, u32)>>; VIEW_SHARDS] =
+    [const { std::sync::RwLock::new(Vec::new()) }; VIEW_SHARDS];
+
+struct ViewsIndex {
+    index: std::collections::HashMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: std::collections::HashMap<usize, Vec<u32>>,
+    /// `(index, current_generation)` for quick lookup on `record()` hits without
+    /// touching `VIEW_SLOTS`.
+    generations: Vec<u32>,
     free: Vec<u32>,
 }
 
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-});
+static VIEWS_INDEX: std::sync::LazyLock<std::sync::RwLock<ViewsIndex>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::RwLock::new(ViewsIndex {
+            index: std::collections::HashMap::new(),
+            by_resource: std::collections::HashMap::new(),
+            generations: Vec::new(),
+            free: Vec::new(),
+        })
+    });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 impl View {
@@ -509,29 +521,41 @@ impl View {
     }
 }
 
+#[inline]
+fn slot_shard(i: u32) -> (usize, usize) {
+    ((i as usize) & (VIEW_SHARDS - 1), (i as usize) >> 6)
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
     let found = {
-        let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-        views.index.get(&view).map(|&i| (i, views.list[i as usize].1))
+        let views = VIEWS_INDEX.read().unwrap_or_else(|e| e.into_inner());
+        views.index.get(&view).map(|&i| (i, views.generations[i as usize]))
     };
     let (i, generation) = match found {
         Some(pair) => pair,
         None => {
-            let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+            let mut views = VIEWS_INDEX.write().unwrap_or_else(|e| e.into_inner());
             let i = match views.index.get(&view) {
                 Some(&i) => i,
                 None => {
                     let i = match views.free.pop() {
                         Some(i) => {
-                            views.list[i as usize].0 = view.clone();
+                            let (sh, pos) = slot_shard(i);
+                            let mut shard = VIEW_SLOTS[sh].write().unwrap_or_else(|e| e.into_inner());
+                            shard[pos].0 = view.clone();
                             i
                         }
                         None => {
-                            views.list.push((view.clone(), 1));
-                            views.list.len() as u32 - 1
+                            let i = views.generations.len() as u32;
+                            views.generations.push(1);
+                            let (sh, pos) = slot_shard(i);
+                            let mut shard = VIEW_SLOTS[sh].write().unwrap_or_else(|e| e.into_inner());
+                            debug_assert_eq!(shard.len(), pos);
+                            shard.push((view.clone(), 1));
+                            i
                         }
                     };
                     for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -541,7 +565,7 @@ fn record(handle: u64, view: View) {
                     i
                 }
             };
-            (i, views.list[i as usize].1)
+            (i, views.generations[i as usize])
         }
     };
     let rec = [VIEW_TAG, i, generation];
@@ -557,19 +581,28 @@ fn record(handle: u64, view: View) {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS_INDEX.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let (sh, pos) = slot_shard(i);
+        let (view, generation) = {
+            let shard = VIEW_SLOTS[sh].read().unwrap_or_else(|e| e.into_inner());
+            shard[pos].clone()
+        };
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
         views.index.remove(&view);
-        views.list[i as usize].1 = generation.wrapping_add(1).max(1);
+        let next_gen = generation.wrapping_add(1).max(1);
+        views.generations[i as usize] = next_gen;
+        {
+            let mut shard = VIEW_SLOTS[sh].write().unwrap_or_else(|e| e.into_inner());
+            shard[pos].1 = next_gen;
+        }
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -579,8 +612,9 @@ pub(crate) fn forget(resource: usize) {
 /// The view of entry `i` if `generation` is still its own.
 #[cfg(windows)]
 fn view_at(i: u32, generation: u32) -> Option<View> {
-    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
+    let (sh, pos) = slot_shard(i);
+    let shard = VIEW_SLOTS[sh].read().unwrap_or_else(|e| e.into_inner());
+    let (view, current) = shard.get(pos)?;
     (*current == generation).then(|| view.clone())
 }
 
@@ -591,28 +625,30 @@ pub(crate) fn view_at_key(key: u64) -> Option<View> {
 }
 
 /// For each record (tag, index, generation): whether it names a view that
-/// is current, as [`view_at`] would find it (one read lock for them all).
+/// is current, as [`view_at`] would find it.
 fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
-    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     records
         .iter()
         .map(|&[tag, i, generation]| {
-            tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+            if tag != VIEW_TAG {
+                return false;
+            }
+            let (sh, pos) = slot_shard(i);
+            let shard = VIEW_SLOTS[sh].read().unwrap_or_else(|e| e.into_inner());
+            shard.get(pos).is_some_and(|(_, current)| *current == generation)
         })
         .collect()
 }
 
-/// Checks `(index, generation)` pairs against `VIEWS` under a single read lock.
+/// Checks `(index, generation)` pairs against `VIEW_SLOTS`.
 #[cfg(windows)]
 fn entries_current(entries: &[(u32, u32)]) -> Vec<bool> {
-    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     entries
         .iter()
         .map(|&(i, generation)| {
-            views
-                .list
-                .get(i as usize)
-                .is_some_and(|(_, current)| *current == generation)
+            let (sh, pos) = slot_shard(i);
+            let shard = VIEW_SLOTS[sh].read().unwrap_or_else(|e| e.into_inner());
+            shard.get(pos).is_some_and(|(_, current)| *current == generation)
         })
         .collect()
 }
@@ -624,9 +660,13 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
-    (tag == VIEW_TAG && *current == generation).then(|| view.clone())
+    if tag != VIEW_TAG {
+        return None;
+    }
+    let (sh, pos) = slot_shard(i);
+    let shard = VIEW_SLOTS[sh].read().unwrap_or_else(|e| e.into_inner());
+    let (view, current) = shard.get(pos)?;
+    (*current == generation).then(|| view.clone())
 }
 
 /// A description of `N` words, if the title passes one.

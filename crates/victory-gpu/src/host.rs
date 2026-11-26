@@ -3624,11 +3624,38 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::FlushUs);
         self.pending.clear();
+        let items: Vec<_> = self.refreshes.drain(..).collect();
+        if items.is_empty() {
+            return 0;
+        }
+        let total_span: usize = items.iter().map(|&(_, f, t)| t.saturating_sub(f)).sum();
+        let results: Vec<(usize, u64)> = if items.len() >= 4 && total_span >= (256 << 10) {
+            // Every item names a distinct `Arc<Shadow>` (merged by `pending`),
+            // so their host mappings and per-shadow state are strictly disjoint.
+            let out: Vec<Mutex<(usize, u64)>> =
+                (0..items.len()).map(|_| Mutex::new((0, 0))).collect();
+            crate::texture::in_parallel(items.len(), |i| {
+                let (ref shadow, from, to) = items[i];
+                let started = std::time::Instant::now();
+                let copied = shadow.update(from, to - from);
+                let us = started.elapsed().as_micros() as u64;
+                *out[i].lock().unwrap_or_else(|e| e.into_inner()) = (copied, us);
+            });
+            out.into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .collect()
+        } else {
+            items
+                .iter()
+                .map(|&(ref shadow, from, to)| {
+                    let started = std::time::Instant::now();
+                    let copied = shadow.update(from, to - from);
+                    (copied, started.elapsed().as_micros() as u64)
+                })
+                .collect()
+        };
         let mut total = 0;
-        for (shadow, from, to) in self.refreshes.drain(..) {
-            let started = std::time::Instant::now();
-            let copied = shadow.update(from, to - from);
-            let us = started.elapsed().as_micros() as u64;
+        for ((shadow, from, to), (copied, us)) in items.into_iter().zip(results) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::range(from, to - from, us, 0);
             PREPARING[0].fetch_add(us, Ordering::Relaxed);

@@ -1160,8 +1160,15 @@ impl HostHeap {
             let _ = looked;
             s
         };
-        for i in stale {
-            self.mirror(i, start + u64::from(i) * step, false);
+        if stale.len() >= 64 {
+            crate::texture::in_parallel(stale.len(), |k| {
+                let i = stale[k];
+                self.mirror(i, start + u64::from(i) * step, false);
+            });
+        } else {
+            for i in stale {
+                self.mirror(i, start + u64::from(i) * step, false);
+            }
         }
     }
 
@@ -1333,8 +1340,15 @@ impl HostHeap {
                 s
             }
         };
-        for i in stale {
-            self.mirror(i, start + u64::from(i) * 32, false);
+        if stale.len() >= 64 {
+            crate::texture::in_parallel(stale.len(), |k| {
+                let i = stale[k];
+                self.mirror(i, start + u64::from(i) * 32, false);
+            });
+        } else {
+            for i in stale {
+                self.mirror(i, start + u64::from(i) * 32, false);
+            }
         }
     }
 
@@ -2710,9 +2724,9 @@ fn seen_from_prepared(
         return Some(crate::bindless::Seen::Left(crate::bindless::left_kind(view)));
     }
     match prepared {
-        Prepared::Texture(r, copy) => {
-            copy.title_written().then_some(crate::bindless::Seen::Texture(*r))
-        }
+        Prepared::Texture(r, copy) => copy
+            .title_written()
+            .then(|| crate::bindless::Seen::Texture(*r, std::sync::Arc::downgrade(copy))),
         Prepared::Buffer(shadow, _, address, len) => {
             if *len == 0 {
                 return None;

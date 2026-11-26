@@ -915,6 +915,10 @@ pub(crate) struct HostTexture {
     pub(crate) mip_drop: u16,
     /// Its uploads from title memory (`crate::texture`), made on first use.
     pub(crate) staging: std::sync::Mutex<Option<std::sync::Arc<crate::texture::Staging>>>,
+    /// Dense `watch::clean_bit` index of `staging`'s tracker once created
+    /// (`u32::MAX` while unmade or untracked), for lock-free clean skips in
+    /// `bindless::uploads`.
+    pub(crate) staging_clean_bit: std::sync::atomic::AtomicU32,
     /// A depth texture's writable twin (`crate::twin`), made with its first
     /// unordered access view; `None` inside if it has none.
     pub(crate) twin: std::sync::OnceLock<Option<crate::twin::Twin>>,
@@ -961,6 +965,7 @@ impl HostTexture {
             title_mips: td.MipLevels,
             mip_drop: 0,
             staging: std::sync::Mutex::new(None),
+            staging_clean_bit: std::sync::atomic::AtomicU32::new(u32::MAX),
             twin: std::sync::OnceLock::new(),
             bytes,
             used: false.into(),
@@ -976,6 +981,16 @@ impl HostTexture {
     #[inline]
     pub(crate) fn title_written(&self) -> bool {
         self.desc_flags & 0x7 == 0
+    }
+
+    /// Lock-free check: true iff a tracked `Staging` exists and its watched
+    /// title pages have not been modified since the last upload.
+    #[inline]
+    pub(crate) fn staging_clean(&self) -> bool {
+        let bit = self
+            .staging_clean_bit
+            .load(std::sync::atomic::Ordering::Acquire);
+        bit != u32::MAX && crate::watch::clean_bit(Some(bit))
     }
 
     /// The title used it now: a list of the title's names it, or a shader
@@ -2320,8 +2335,9 @@ pub(crate) extern "system" fn create_at_address(
 /// description viewed); release them when the title unmaps or reuses the
 /// memory once streaming grows VRAM use.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::RwLock::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<(u64, [u32; 14]), usize>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
 
 /// Console bytes of the placed textures [`texture_at`] made (they are never
 /// released).
