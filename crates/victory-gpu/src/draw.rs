@@ -199,8 +199,30 @@ pub(crate) fn dispatched() -> u64 {
 /// view instead of being dropped (`VICTORY_ROOT_VIEW_LENIENT=1`; off).
 /// Matches the older rx580-fps fork behaviour.
 fn root_view_lenient() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_VIEW_LENIENT").is_some_and(|v| v != "0"))
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::root_view_lenient()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_VIEW_LENIENT").is_some_and(|v| v != "0"))
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn mesh_allowed(p: &HostPipeline) -> bool {
+    if crate::live::mesh_test_mode() == 0 {
+        return true;
+    }
+    p.stages
+        .first()
+        .is_none_or(|s| crate::live::mesh_hash_allowed(&s.shader.hash))
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn mesh_allowed(_p: &HostPipeline) -> bool {
+    true
 }
 
 /// Logs the first 64 distinct `(pipeline, slot, root_kind)` cases where a
@@ -1530,6 +1552,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && !mesh_allowed(p)
+        {
+            return;
+        }
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
             && let Some(f) = &p.fallback
         {
             if self.dispatch_mesh_fallback(list, p, f, x) {
@@ -2079,6 +2106,9 @@ impl State {
         };
         if kind == DISPATCH && gi_standin_skip() && is_gi_skip_upstream(host_p) {
             once!("VICTORY_GI_STANDIN_SKIP=1: skipping upstream ScreenProbes ray/filter dispatches");
+            return true;
+        }
+        if kind == MESH && !mesh_allowed(host_p) {
             return true;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
@@ -3463,38 +3493,52 @@ fn is_gi_skip_upstream(p: &HostPipeline) -> bool {
 }
 
 fn gi_standin_skip() -> bool {
-    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SKIP.get_or_init(|| {
-        gi_standin().is_some()
-            && std::env::var("VICTORY_GI_STANDIN_SKIP")
-                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
-    })
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::gi_standin_skip()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SKIP.get_or_init(|| {
+            gi_standin().is_some()
+                && std::env::var("VICTORY_GI_STANDIN_SKIP")
+                    .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        })
+    }
 }
 
 /// (rx580) `VICTORY_GI_STANDIN`: unset/0/off none; 1/on a dim sky-tinted
 /// ambient; `v` or `r,g,b` (linear HDR) that colour.
 fn gi_standin() -> Option<[f32; 4]> {
-    static COLOR: std::sync::OnceLock<Option<[f32; 4]>> = std::sync::OnceLock::new();
-    *COLOR.get_or_init(|| {
-        let raw = std::env::var("VICTORY_GI_STANDIN").ok()?;
-        let s = raw.trim();
-        let color = match s {
-            "" | "0" | "off" | "false" => None,
-            "1" | "on" | "true" => Some([0.04, 0.05, 0.07, 1.0]),
-            _ => {
-                let v: Vec<f32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-                match v.as_slice() {
-                    &[x] => Some([x, x, x, 1.0]),
-                    &[r, g, b] => Some([r, g, b, 1.0]),
-                    _ => None,
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::gi_standin()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static COLOR: std::sync::OnceLock<Option<[f32; 4]>> = std::sync::OnceLock::new();
+        *COLOR.get_or_init(|| {
+            let raw = std::env::var("VICTORY_GI_STANDIN").ok()?;
+            let s = raw.trim();
+            let color = match s {
+                "" | "0" | "off" | "false" => None,
+                "1" | "on" | "true" => Some([0.04, 0.05, 0.07, 1.0]),
+                _ => {
+                    let v: Vec<f32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                    match v.as_slice() {
+                        &[x] => Some([x, x, x, 1.0]),
+                        &[r, g, b] => Some([r, g, b, 1.0]),
+                        _ => None,
+                    }
                 }
+            };
+            if let Some(rgba) = color {
+                tracing::info!(?rgba, "VICTORY_GI_STANDIN active: final gather diffuse light outputs cleared to it");
             }
-        };
-        if let Some(rgba) = color {
-            tracing::info!(?rgba, "VICTORY_GI_STANDIN active: final gather diffuse light outputs cleared to it");
-        }
-        color
-    })
+            color
+        })
+    }
 }
 
 /// Non-negative linear RGB as R9G9B9E5 bits (9-bit mantissas, shared 5-bit

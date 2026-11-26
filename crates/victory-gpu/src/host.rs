@@ -1499,6 +1499,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let faults = crate::copystat::page_faults();
         #[cfg(feature = "diagnostics")]
+        crate::live::poll();
+        #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         // Host textures the title has not used for a while (or past the
         // card's budget) are given up first: the last submission has run.
@@ -3578,6 +3580,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
+        #[cfg(feature = "diagnostics")]
+        crate::live::poll();
         crate::memory::log_frame();
         #[cfg(feature = "diagnostics")]
         crate::watch::frame_done();
@@ -3848,6 +3852,10 @@ impl Host {
             };
             p.copy.reset();
             let list = &p.copy.list;
+            #[cfg(feature = "diagnostics")]
+            let live_shot = crate::live::take_shot_name();
+            #[cfg(feature = "diagnostics")]
+            let want_frame = crate::capture::wanted(frame);
             let (capture, probe) = if planes.len() == 1 {
                 let (texture, state) = planes[0];
                 let state = D3D12_RESOURCE_STATES(state as i32);
@@ -3863,7 +3871,7 @@ impl Host {
                 list.ResourceBarrier(&before);
                 list.CopyResource(&back, texture);
                 #[cfg(feature = "diagnostics")]
-                let capture = crate::capture::wanted(frame)
+                let capture = (want_frame || live_shot.is_some())
                     .then(|| crate::capture::read_back(&self.device, list, texture))
                     .flatten();
                 #[cfg(feature = "diagnostics")]
@@ -3981,7 +3989,7 @@ impl Host {
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
-                    let capture = crate::capture::wanted(frame)
+                    let capture = (want_frame || live_shot.is_some())
                         .then(|| crate::capture::read_back(&self.device, list, &back))
                         .flatten();
                     let probe = crate::capture::probe(&self.device, list, &back);
@@ -4025,7 +4033,12 @@ impl Host {
             self.execute(&[&p.copy]);
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                if want_frame {
+                    crate::capture::save_read_back(frame, &buffer, &footprint);
+                }
+                if let Some((name, fallback_dir)) = live_shot {
+                    crate::capture::save_read_back_as(&name, &fallback_dir, &buffer, &footprint);
+                }
             }
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             p.meter.frame(p.hwnd);

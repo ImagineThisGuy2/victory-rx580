@@ -25,7 +25,7 @@ use crate::host::{HostList, host, transition};
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u1), UAV(u0)"
-cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint unused; };
+cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint rest; };
 // The title's records, read only; the clamped ones go to the list's own.
 ByteAddressBuffer args : register(t0);
 RWByteAddressBuffer dest : register(u0);
@@ -117,7 +117,7 @@ void main(uint lane : SV_GroupIndex) {
                         // leaves `left` for later valid records.
                         costs[i] = PAST;
                         refused += 1;
-                        if (REST != 0) {
+                        if (rest != 0) {
                             left = 0;
                         }
                     } else {
@@ -169,24 +169,32 @@ fn clamp() -> Option<&'static Clamp> {
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
-/// takes the rest (`VICTORY_INDIRECT_REST=0`: it runs empty alone and later
-/// valid records in the same list still run; ported from avatarmanz).
-fn rest() -> u32 {
-    let r = u32::from(std::env::var("VICTORY_INDIRECT_REST").map_or(true, |v| v != "0"));
-    tracing::info!(rest = r, "indirect argument clamp budget mode");
-    r
+/// takes the rest (`VICTORY_INDIRECT_REST=0` or live `indirect_rest=0`: it
+/// runs empty alone and later valid records in the same list still run).
+fn rest_now() -> u32 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::indirect_rest()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static R: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *R.get_or_init(|| {
+            u32::from(std::env::var("VICTORY_INDIRECT_REST").map_or(true, |v| v != "0"))
+        })
+    }
 }
 
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    let source = format!("#define REST {}\n{SOURCE}", rest());
+    tracing::info!(rest = rest_now(), "indirect argument clamp budget mode");
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
+            SOURCE.as_ptr().cast(),
+            SOURCE.len(),
             s!("clamp"),
             None,
             None,
@@ -252,7 +260,7 @@ pub(crate) fn bound(list: &HostList, gpu: u64, (kind, stride, records): (u32, u3
     }
     let out = list.arguments(u64::from(stride) * u64::from(records.max(1)))?;
     let l = &list.list;
-    let constants = [kind, stride, records, 0];
+    let constants = [kind, stride, records, rest_now()];
     // SAFETY: an open list; our root signature, pipeline and buffers, and
     // a title buffer's copy the caller's list holds.
     unsafe {

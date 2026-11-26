@@ -37,6 +37,8 @@ mod hold;
 mod host;
 #[cfg(windows)]
 mod indirect;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod live;
 #[cfg(windows)]
 mod mesh_indirect;
 pub mod list;

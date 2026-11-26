@@ -1,0 +1,474 @@
+//! Live runtime tuning (`VICTORY_LIVE_FILE`, diagnostics builds only).
+//!
+//! Polls a plain `key=value` text file at most once per second (on mtime/size
+//! change) so settings can be toggled without restarting the title:
+//!
+//! - `gi_standin` = `off` | `0` | `1` | `v` | `r,g,b` | `r,g,b,a`
+//! - `gi_standin_skip` = `0` | `1`
+//! - `root_view_lenient` = `0` | `1`
+//! - `indirect_rest` = `0` | `1`
+//! - `mesh_test` = `all` | `skip` | `keep:<hex-digits>`
+//! - `shot` = `1` (saves `live_<n>_<settings>.png` on the next present and resets to `shot=0`)
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Default dim sky-tinted linear HDR ambient used by `gi_standin=1`.
+pub(crate) const GI_STANDIN_DEFAULT: [f32; 4] = [0.04, 0.05, 0.07, 1.0];
+
+// Lock-free hot-path state (initialized once from environment variables, then
+// updated only when the live file changes).
+static INIT: OnceLock<()> = OnceLock::new();
+static GI_ON: AtomicBool = AtomicBool::new(false);
+static GI_RGBA: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static GI_SKIP: AtomicBool = AtomicBool::new(false);
+static ROOT_VIEW_LENIENT: AtomicBool = AtomicBool::new(false);
+static INDIRECT_REST: AtomicU32 = AtomicU32::new(1);
+/// `0` = all meshes run; `0x1_0000` = skip all; `0x2_0000 | mask` = keep nibbles in `mask`.
+static MESH_TEST: AtomicU32 = AtomicU32::new(0);
+static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
+static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
+
+struct PollState {
+    path: PathBuf,
+    last_check: Option<Instant>,
+    last_stamp: Option<(SystemTime, u64)>,
+}
+
+static POLL: OnceLock<Mutex<PollState>> = OnceLock::new();
+
+fn default_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("VICTORY_LIVE_FILE")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local)
+            .join("RpfViewer")
+            .join("boot")
+            .join("live.txt");
+    }
+    PathBuf::from("live.txt")
+}
+
+/// Ensures environment defaults are loaded into the live atomics.
+pub(crate) fn init() {
+    INIT.get_or_init(|| {
+        if let Ok(raw) = std::env::var("VICTORY_GI_STANDIN")
+            && let Some(rgba) = parse_gi_standin(&raw)
+        {
+            store_gi_standin(Some(rgba));
+            tracing::info!(
+                ?rgba,
+                "VICTORY_GI_STANDIN active: final gather diffuse light outputs cleared to it"
+            );
+        }
+        let skip = std::env::var("VICTORY_GI_STANDIN_SKIP")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        GI_SKIP.store(skip, Relaxed);
+        let lenient = std::env::var("VICTORY_ROOT_VIEW_LENIENT")
+            .is_ok_and(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false") && !v.trim().eq_ignore_ascii_case("off"));
+        ROOT_VIEW_LENIENT.store(lenient, Relaxed);
+        let rest = u32::from(
+            std::env::var("VICTORY_INDIRECT_REST")
+                .map_or(true, |v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false")),
+        );
+        INDIRECT_REST.store(rest, Relaxed);
+        if let Ok(raw) = std::env::var("VICTORY_MESH_TEST")
+            && let Some(mode) = parse_mesh_test(&raw)
+        {
+            MESH_TEST.store(mode, Relaxed);
+        }
+        let path = default_path();
+        tracing::info!(path = %path.display(), "live tuning file watching");
+        let _ = POLL.set(Mutex::new(PollState {
+            path,
+            last_check: None,
+            last_stamp: None,
+        }));
+    });
+}
+
+fn store_gi_standin(v: Option<[f32; 4]>) {
+    match v {
+        Some(rgba) => {
+            for (slot, c) in GI_RGBA.iter().zip(rgba) {
+                slot.store(c.to_bits(), Relaxed);
+            }
+            GI_ON.store(true, Relaxed);
+        }
+        None => {
+            GI_ON.store(false, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn gi_standin() -> Option<[f32; 4]> {
+    init();
+    if !GI_ON.load(Relaxed) {
+        return None;
+    }
+    Some(std::array::from_fn(|i| f32::from_bits(GI_RGBA[i].load(Relaxed))))
+}
+
+pub(crate) fn gi_standin_skip() -> bool {
+    init();
+    GI_SKIP.load(Relaxed)
+}
+
+pub(crate) fn root_view_lenient() -> bool {
+    init();
+    ROOT_VIEW_LENIENT.load(Relaxed)
+}
+
+pub(crate) fn indirect_rest() -> u32 {
+    init();
+    INDIRECT_REST.load(Relaxed)
+}
+
+/// Raw `mesh_test` encoding: `0` all, `0x1_0000` skip all, `0x2_0000 | mask` keep nibbles.
+pub(crate) fn mesh_test_mode() -> u32 {
+    init();
+    MESH_TEST.load(Relaxed)
+}
+
+pub(crate) fn mesh_hash_allowed(hash: &str) -> bool {
+    let mode = mesh_test_mode();
+    if mode == 0 {
+        return true;
+    }
+    if mode == 0x1_0000 {
+        return false;
+    }
+    let mask = mode & 0xFFFF;
+    let Some(last) = hash.as_bytes().last().copied() else {
+        return true;
+    };
+    let nibble = match last {
+        b'0'..=b'9' => last - b'0',
+        b'a'..=b'f' => 10 + (last - b'a'),
+        b'A'..=b'F' => 10 + (last - b'A'),
+        _ => return true,
+    };
+    (mask >> nibble) & 1 != 0
+}
+
+/// Consumes a pending live screenshot request and returns `(name, fallback_dir)`.
+pub(crate) fn take_shot_name() -> Option<(String, PathBuf)> {
+    if !SHOT_PENDING.swap(false, Relaxed) {
+        return None;
+    }
+    let n = SHOT_SEQ.fetch_add(1, Relaxed) + 1;
+    let name = format!("live_{n:03}_{}", settings_slug());
+    let fallback_dir = POLL
+        .get()
+        .and_then(|m| m.lock().ok().map(|s| s.path.clone()))
+        .unwrap_or_else(default_path)
+        .parent()
+        .map(|p| p.join("live_shots"))
+        .unwrap_or_else(|| PathBuf::from("live_shots"));
+    Some((name, fallback_dir))
+}
+
+/// Compact filename-safe summary of current live settings.
+pub(crate) fn settings_slug() -> String {
+    let gi = match gi_standin() {
+        None => "gi-off".to_string(),
+        Some(c) if (c[0] - c[1]).abs() < 1e-4 && (c[1] - c[2]).abs() < 1e-4 => {
+            format!("gi-{:.2}", c[0])
+        }
+        Some(c) => format!("gi-{:.2}_{:.2}_{:.2}", c[0], c[1], c[2]),
+    };
+    let skip = u8::from(gi_standin_skip());
+    let len = u8::from(root_view_lenient());
+    let rest = indirect_rest();
+    let mesh = format_mesh_test(mesh_test_mode());
+    if mesh == "all" {
+        format!("{gi}_skip{skip}_len{len}_rest{rest}")
+    } else {
+        format!("{gi}_skip{skip}_len{len}_rest{rest}_mesh-{mesh}")
+    }
+}
+
+/// Polls `VICTORY_LIVE_FILE` at most once per second; reloads if mtime or size changed.
+pub(crate) fn poll() {
+    init();
+    let Some(lock) = POLL.get() else { return };
+    let Ok(mut state) = lock.try_lock() else { return };
+    let now = Instant::now();
+    if state
+        .last_check
+        .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+    {
+        return;
+    }
+    state.last_check = Some(now);
+    let Ok(meta) = std::fs::metadata(&state.path) else {
+        return;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return;
+    };
+    let stamp = (mtime, meta.len());
+    if state.last_stamp == Some(stamp) {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&state.path) else {
+        return;
+    };
+    state.last_stamp = Some(stamp);
+    let reset_shot = apply_text(&text);
+    if reset_shot {
+        // Rewrite `shot=...` back to `shot=0` and update cached stamp so our own
+        // rewrite does not trigger a redundant re-parse.
+        let updated = clear_shot_line(&text);
+        if std::fs::write(&state.path, updated).is_ok()
+            && let Ok(m2) = std::fs::metadata(&state.path)
+            && let Ok(t2) = m2.modified()
+        {
+            state.last_stamp = Some((t2, m2.len()));
+        }
+    }
+}
+
+/// Applies `key=value` lines; returns true if `shot=1` was seen and should be reset.
+fn apply_text(text: &str) -> bool {
+    let mut saw_shot = false;
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "gi_standin" => {
+                let parsed = parse_gi_standin_opt(val);
+                if let Some(next) = parsed {
+                    let prev = gi_standin();
+                    if prev != next {
+                        store_gi_standin(next);
+                        tracing::info!(
+                            "live: gi_standin={} applied",
+                            format_gi_standin(next)
+                        );
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid gi_standin ignored");
+                }
+            }
+            "gi_standin_skip" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = GI_SKIP.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: gi_standin_skip={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid gi_standin_skip ignored");
+                }
+            }
+            "root_view_lenient" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = ROOT_VIEW_LENIENT.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: root_view_lenient={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid root_view_lenient ignored");
+                }
+            }
+            "indirect_rest" => {
+                if let Some(next) = parse_bool(val) {
+                    let next_u = u32::from(next);
+                    let prev = INDIRECT_REST.swap(next_u, Relaxed);
+                    if prev != next_u {
+                        tracing::info!("live: indirect_rest={next_u} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid indirect_rest ignored");
+                }
+            }
+            "mesh_test" => {
+                if let Some(next) = parse_mesh_test(val) {
+                    let prev = MESH_TEST.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!(
+                            "live: mesh_test={} applied",
+                            format_mesh_test(next)
+                        );
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid mesh_test ignored");
+                }
+            }
+            "shot" => {
+                if parse_bool(val) == Some(true) {
+                    SHOT_PENDING.store(true, Relaxed);
+                    saw_shot = true;
+                    tracing::info!("live: shot=1 armed for next present");
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_shot
+}
+
+fn clear_shot_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let is_shot = trimmed
+            .split_once('=')
+            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("shot"));
+        if is_shot {
+            if line.ends_with("\r\n") {
+                out.push_str("shot=0\r\n");
+            } else if line.ends_with('\n') {
+                out.push_str("shot=0\n");
+            } else {
+                out.push_str("shot=0");
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parses `VICTORY_GI_STANDIN` / `gi_standin`: returns `Some(rgba)` if enabled,
+/// `None` if off or invalid.
+pub(crate) fn parse_gi_standin(s: &str) -> Option<[f32; 4]> {
+    parse_gi_standin_opt(s).flatten()
+}
+
+/// Returns `Some(None)` for explicit off, `Some(Some(rgba))` for valid color,
+/// `None` for invalid syntax.
+fn parse_gi_standin_opt(s: &str) -> Option<Option<[f32; 4]>> {
+    let t = s.trim();
+    match t.to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "false" => return Some(None),
+        "1" | "on" | "true" => return Some(Some(GI_STANDIN_DEFAULT)),
+        _ => {}
+    }
+    let parts: Option<Vec<f32>> = t
+        .split(',')
+        .map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0))
+        .collect();
+    let v = parts?;
+    let rgba = match v.as_slice() {
+        &[x] => [x, x, x, 1.0],
+        &[r, g, b] => [r, g, b, 1.0],
+        &[r, g, b, a] => [r, g, b, a],
+        _ => return None,
+    };
+    Some(Some(rgba))
+}
+
+fn format_gi_standin(v: Option<[f32; 4]>) -> String {
+    match v {
+        None => "off".into(),
+        Some(c) => format!("{:.3},{:.3},{:.3},{:.2}", c[0], c[1], c[2], c[3]),
+    }
+}
+
+fn parse_mesh_test(s: &str) -> Option<u32> {
+    let t = s.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "" | "0" | "all" | "off" | "none" => Some(0),
+        "1" | "skip" => Some(0x1_0000),
+        _ => {
+            let digits = t.strip_prefix("keep:")?;
+            if digits.is_empty() {
+                return None;
+            }
+            let mut mask = 0u32;
+            for b in digits.bytes() {
+                let n = match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => 10 + (b - b'a'),
+                    _ => return None,
+                };
+                mask |= 1u32 << n;
+            }
+            Some(0x2_0000 | mask)
+        }
+    }
+}
+
+fn format_mesh_test(mode: u32) -> String {
+    if mode == 0 {
+        return "all".into();
+    }
+    if mode == 0x1_0000 {
+        return "skip".into();
+    }
+    let mask = mode & 0xFFFF;
+    let mut s = String::from("keep-");
+    for i in 0..16u32 {
+        if (mask >> i) & 1 != 0 {
+            s.push(char::from_digit(i, 16).unwrap());
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_live_values_and_resets_shot() {
+        assert_eq!(parse_gi_standin_opt("off"), Some(None));
+        assert_eq!(parse_gi_standin_opt("0"), Some(None));
+        assert_eq!(parse_gi_standin_opt("1"), Some(Some(GI_STANDIN_DEFAULT)));
+        assert_eq!(parse_gi_standin_opt("0.25"), Some(Some([0.25, 0.25, 0.25, 1.0])));
+        assert_eq!(
+            parse_gi_standin_opt("0.04, 0.05, 0.07"),
+            Some(Some([0.04, 0.05, 0.07, 1.0]))
+        );
+        assert_eq!(parse_gi_standin_opt("-0.1"), None);
+        assert_eq!(parse_gi_standin_opt("bad"), None);
+
+        assert_eq!(parse_mesh_test("all"), Some(0));
+        assert_eq!(parse_mesh_test("skip"), Some(0x1_0000));
+        assert_eq!(parse_mesh_test("keep:0123"), Some(0x2_000F));
+        assert_eq!(format_mesh_test(0x2_000F), "keep-0123");
+        assert_eq!(parse_mesh_test("keep:xyz"), None);
+
+        let src = "# comment\ngi_standin=0.25\nshot=1\nindirect_rest=0\n";
+        assert_eq!(
+            clear_shot_line(src),
+            "# comment\ngi_standin=0.25\nshot=0\nindirect_rest=0\n"
+        );
+    }
+
+    #[test]
+    fn mesh_hash_filter_matches_last_nibble() {
+        MESH_TEST.store(parse_mesh_test("keep:0123").unwrap(), Relaxed);
+        assert!(mesh_hash_allowed("a4fcba2259cdaae0"));
+        assert!(mesh_hash_allowed("33298f350b293523"));
+        assert!(!mesh_hash_allowed("33298f350b29352f"));
+        MESH_TEST.store(0, Relaxed);
+        assert!(mesh_hash_allowed("33298f350b29352f"));
+    }
+}
