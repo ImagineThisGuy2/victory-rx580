@@ -194,6 +194,47 @@ pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
 }
 
+/// Whether draws/dispatches whose shader asks for a root view that was not
+/// set (or lies outside title buffers) still run with offset 0 and a null raw
+/// view instead of being dropped (`VICTORY_ROOT_VIEW_LENIENT=1`; off).
+/// Matches the older rx580-fps fork behaviour.
+fn root_view_lenient() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_VIEW_LENIENT").is_some_and(|v| v != "0"))
+}
+
+/// Logs the first 64 distinct `(pipeline, slot, root_kind)` cases where a
+/// root view offset or descriptor could not be resolved.
+fn note_missing_root_view(pipeline: &str, slot: u8, root: Option<&Root>, where_: &'static str) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<(String, u8, &'static str, &'static str)>>> = Mutex::new(None);
+    let kind = match root {
+        None | Some(Root::None) => "None",
+        Some(Root::Table(_)) => "Table",
+        Some(Root::Constants(_)) => "Constants",
+        Some(Root::View(0)) => "View(0)",
+        Some(Root::View(_)) => "View(outside)",
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let set = seen.get_or_insert_with(HashSet::new);
+    if set.len() < 64 && set.insert((pipeline.to_owned(), slot, kind, where_)) {
+        let addr = match root {
+            Some(&Root::View(a)) | Some(&Root::Table(a)) => a,
+            _ => 0,
+        };
+        tracing::info!(
+            pipeline,
+            slot,
+            root = kind,
+            addr = format_args!("{addr:#x}"),
+            where_,
+            lenient = root_view_lenient(),
+            "missing root view"
+        );
+    }
+}
+
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory. What shaders write through a root UAV goes back
@@ -750,7 +791,8 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None if u.dword == victory_shader::emit::ROOT_VIEW_OFFSET => {
                             // Where the root address lies in the copy its view shows.
-                            let offset = match self.roots_ref(args_compute).get(usize::from(u.slot)) {
+                            let root = self.roots_ref(args_compute).get(usize::from(u.slot));
+                            let offset = match root {
                                 Some(&Root::View(address)) => crate::shadow::find(address, 1)
                                     .and_then(|s| u32::try_from(s.offset(address)).ok()),
                                 _ => None,
@@ -758,14 +800,19 @@ impl State {
                             match offset {
                                 Some(offset) => offset,
                                 None => {
-                                    not_run("a root view's offset: no root view, or outside title buffers");
-                                    return false;
+                                    note_missing_root_view(&p.name, u.slot, root, "offset");
+                                    if root_view_lenient() {
+                                        0
+                                    } else {
+                                        not_run("a root view's offset: no root view, or outside title buffers");
+                                        return false;
+                                    }
                                 }
                             }
                         }
                         None if is_root_view(u) => {
                             let uav = u.dword == victory_shader::emit::ROOT_UAV_VIEW;
-                            match self.root_view(list, args_compute, u.slot, uav) {
+                            match self.root_view(list, args_compute, u.slot, uav, &p.name) {
                                 Some((slot, _)) => slot,
                                 None => return false,
                             }
@@ -899,27 +946,46 @@ impl State {
     /// fetch's streams sit at offsets in the root view's own header).
     /// shortcut: what shaders write through a root UAV goes back to title
     /// memory for 1 MiB from its address, as before the views.
-    fn root_view(&mut self, list: &HostList, compute: bool, slot: u8, uav: bool) -> Option<(u32, u32)> {
-        let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) else {
-            once!(slot, "a shader reads a root view the title did not set: dropped");
-            not_run("a root view the title did not set");
-            return None;
+    fn root_view(&mut self, list: &HostList, compute: bool, slot: u8, uav: bool, pipeline: &str) -> Option<(u32, u32)> {
+        let root = self.roots_ref(compute).get(usize::from(slot)).cloned();
+        let resolved = match root.as_ref() {
+            Some(&Root::View(address)) => match crate::shadow::find(address, 1) {
+                Some(shadow) => match u32::try_from(shadow.offset(address)).ok() {
+                    Some(offset) => Ok((address, shadow, offset)),
+                    None => Err("a root view 4 GiB or more into its copy"),
+                },
+                None => Err("a root view outside title buffers"),
+            },
+            _ => Err("a root view the title did not set"),
         };
-        let Some(shadow) = crate::shadow::find(address, 1) else {
-            not_run("a root view outside title buffers");
-            return None;
+        let (shadow_opt, offset) = match resolved {
+            Ok((address, shadow, offset)) => {
+                shadow.refresh(list, address, shadow.left(address));
+                if uav {
+                    // Writes through the view are marked wherever they land in the
+                    // copy; else declared for 1 MiB.
+                    let len = if shadow.marked() {
+                        shadow.left(address)
+                    } else {
+                        shadow.left(address).min(1 << 20)
+                    };
+                    shadow.gpu_writes(list, address, len, true);
+                }
+                (Some(shadow), offset)
+            }
+            Err(reason) => {
+                note_missing_root_view(pipeline, slot, root.as_ref(), if uav { "uav" } else { "srv" });
+                if root_view_lenient() {
+                    (None, 0)
+                } else {
+                    if reason == "a root view the title did not set" {
+                        once!(slot, "a shader reads a root view the title did not set: dropped");
+                    }
+                    not_run(reason);
+                    return None;
+                }
+            }
         };
-        let Some(offset) = u32::try_from(shadow.offset(address)).ok() else {
-            not_run("a root view 4 GiB or more into its copy");
-            return None;
-        };
-        shadow.refresh(list, address, shadow.left(address));
-        if uav {
-            // Writes through the view are marked wherever they land in the
-            // copy; else declared for 1 MiB.
-            let len = if shadow.marked() { shadow.left(address) } else { shadow.left(address).min(1 << 20) };
-            shadow.gpu_writes(list, address, len, true);
-        }
         let (key, host) = match self.heaps[0] {
             0 => (MEMORY_HEAP, crate::memory::heap()),
             h => (
@@ -931,7 +997,7 @@ impl State {
             not_run("a root view without a host view heap");
             return None;
         };
-        let copy = std::sync::Arc::as_ptr(&shadow) as usize;
+        let copy = shadow_opt.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(s) as usize);
         if let Some(&index) = self.root_slots.get(&(key, copy, uav)) {
             return Some((index, offset));
         }
@@ -948,9 +1014,19 @@ impl State {
         let index = self.root_run.1;
         self.root_run.1 += 1;
         ROOT_VIEW_SLOTS.fetch_add(1, Ordering::Relaxed);
-        host.raw_view_at(index, Some(&shadow.buffer), 0, shadow.range().1 & !3, uav);
-        if uav {
-            host.set_mark(index, shadow.mark_entry(shadow.range().0));
+        match shadow_opt {
+            Some(shadow) => {
+                host.raw_view_at(index, Some(&shadow.buffer), 0, shadow.range().1 & !3, uav);
+                if uav {
+                    host.set_mark(index, shadow.mark_entry(shadow.range().0));
+                }
+            }
+            None => {
+                host.raw_view_at(index, None, 0, 0, uav);
+                if uav {
+                    host.set_mark(index, None);
+                }
+            }
         }
         self.root_slots.insert((key, copy, uav), index);
         Some((index, offset))
