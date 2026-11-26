@@ -1513,6 +1513,251 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Whether `v` is an entry barycentric VGPR (`v0`/`v1`) with no DXIL form.
+    fn is_barycentric_input(&self, v: Value) -> bool {
+        matches!(
+            self.vals.get(&v),
+            Some(Val::Missing("barycentrics read directly"))
+        )
+    }
+
+    /// Whether the high 32-bit word of a `v_lshlrev_b64` result (starting after
+    /// `shifted` left-shift bits) is completely shifted out by chained constant
+    /// `v_lshlrev_b64` instructions before any other use (port of 06a8105).
+    fn shl64_hi_shifted_out(&self, inst: &Inst, dreg: u8, shifted: u32, depth: u8) -> bool {
+        if shifted >= 32 {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let Some(hi_val) = inst.write(Reg::V(dreg + 1)) else {
+            return true;
+        };
+        let const_u32 = |op: &Operand| match *op {
+            Operand::Const(k @ 128..=208) => crate::resource::inline(k),
+            Operand::Literal(n) => Some(n),
+            _ => None,
+        };
+        for block in &self.x.p.blocks {
+            if block.phis.iter().any(|phi| phi.args.contains(&hi_val)) {
+                return false;
+            }
+            for u in &block.insts {
+                let mut count = 0;
+                for &(_, w) in &u.reads {
+                    if w == hi_val {
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    continue;
+                }
+                if count > 1 || u.name() != "v_lshlrev_b64" {
+                    return false;
+                }
+                let Fields::Valu(vu) = &u.fields else {
+                    return false;
+                };
+                if vu.abs != 0 || vu.neg != 0 || vu.sdwa.is_some() || vu.dpp.is_some() {
+                    return false;
+                }
+                let (
+                    Some(sh2),
+                    Some(&Operand::Vector { reg: sr, .. }),
+                    Some(Operand::Vector { reg: udr, .. }),
+                ) = (
+                    vu.src.first().and_then(const_u32),
+                    vu.src.get(1),
+                    vu.dst,
+                )
+                else {
+                    return false;
+                };
+                if u.read(Reg::V(sr + 1)) != Some(hi_val) || u.read(Reg::V(sr)) == Some(hi_val) {
+                    return false;
+                }
+                if !self.shl64_hi_shifted_out(u, udr, shifted.saturating_add(sh2 & 63), depth - 1) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether the preserved 16-bit half (`keep_high`: bits 16..31; else bits
+    /// 0..15) of a half-register write to `reg` is ignored by every consumer
+    /// (port of 06a8105).
+    fn other_half_dead(&self, inst: &Inst, reg: u8, keep_high: bool) -> bool {
+        let Some(written) = inst.write(Reg::V(reg)) else {
+            return true;
+        };
+        let const_u32 = |op: &Operand| match *op {
+            Operand::Const(k @ 128..=208) => crate::resource::inline(k),
+            Operand::Literal(n) => Some(n),
+            _ => None,
+        };
+        for block in &self.x.p.blocks {
+            if block.phis.iter().any(|phi| phi.args.contains(&written)) {
+                return false;
+            }
+            for u in &block.insts {
+                if !u.reads.iter().any(|&(_, w)| w == written) {
+                    continue;
+                }
+                let Fields::Valu(vu) = &u.fields else {
+                    return false;
+                };
+                for &(r, w) in &u.reads {
+                    if w != written {
+                        continue;
+                    }
+                    let Reg::V(vr) = r else { return false };
+                    let mut matched_slot = false;
+                    for (k, op) in vu.src.iter().enumerate() {
+                        if !matches!(*op, Operand::Vector { reg: sr, .. } if sr == vr) {
+                            continue;
+                        }
+                        matched_slot = true;
+                        let dead = if let Some(sdwa) = vu.sdwa
+                            && k < 2
+                        {
+                            let sel = sdwa.src_sel[k];
+                            if keep_high {
+                                matches!(sel, 0 | 1 | 4)
+                            } else {
+                                matches!(sel, 2 | 3 | 5)
+                            }
+                        } else if matches!(
+                            u.name(),
+                            "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16"
+                        ) && (vu.opsel_hi >> k & 1) != 0
+                        {
+                            let hi = (vu.opsel >> k & 1) != 0;
+                            if keep_high { !hi } else { hi }
+                        } else if u.name() == "v_pack_b32_f16" && k < 2 {
+                            let hi = (vu.opsel >> k & 1) != 0;
+                            if keep_high { !hi } else { hi }
+                        } else if u.name() == "v_and_b32" && k < 2 {
+                            let other = vu.src.get(1 - k).and_then(const_u32);
+                            other.is_some_and(|m| {
+                                if keep_high {
+                                    m & 0xFFFF_0000 == 0
+                                } else {
+                                    m & 0x0000_FFFF == 0
+                                }
+                            })
+                        } else {
+                            false
+                        };
+                        if !dead {
+                            return false;
+                        }
+                    }
+                    if !matched_slot {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether `phi_val` is only read as the preserved-destination operand of
+    /// `v_movreld_b32` (a loop-carried dynamically-indexed VGPR array, port of
+    /// 06a8105).
+    fn only_read_by_movreld(&self, phi_val: Value) -> bool {
+        let mut saw_movreld = false;
+        for block in &self.x.p.blocks {
+            if block.phis.iter().any(|phi| phi.args.contains(&phi_val)) {
+                return false;
+            }
+            for u in &block.insts {
+                if !u.reads.iter().any(|&(_, w)| w == phi_val) {
+                    continue;
+                }
+                if u.name() != "v_movreld_b32" {
+                    return false;
+                }
+                let Fields::Valu(vu) = &u.fields else {
+                    return false;
+                };
+                let src_reg = match vu.src.first() {
+                    Some(&Operand::Vector { reg, .. }) => Some(Reg::V(reg)),
+                    _ => None,
+                };
+                for &(r, w) in &u.reads {
+                    if w != phi_val {
+                        continue;
+                    }
+                    if Some(r) == src_reg || u.write(r).is_none() {
+                        return false;
+                    }
+                    saw_movreld = true;
+                }
+            }
+        }
+        saw_movreld
+    }
+
+    /// Whether an unguarded instruction `inst` completely overwrites all 32
+    /// bits of VGPR `reg` without reading its old value as a real source
+    /// operand (its presence in `inst.reads` is only the IR's implicit
+    /// EXEC-inactive preservation read). Used by `dead_on_edge` so VGPR
+    /// overwrites such as `v_mov_b32 v0, s0` kill stale entry barycentrics.
+    fn full_vgpr_overwrite(inst: &Inst, reg: u8) -> bool {
+        if inst.write(Reg::V(reg)).is_none() {
+            return false;
+        }
+        let op_has_v = |op: &Operand| match *op {
+            Operand::Vector { reg: r, dwords } => reg >= r && reg < r.saturating_add(dwords),
+            _ => false,
+        };
+        match &inst.fields {
+            Fields::Valu(v) => {
+                if v.sdwa.is_some() || v.dpp.is_some() {
+                    return false;
+                }
+                let Some(Operand::Vector { reg: d, dwords }) = v.dst else {
+                    return false;
+                };
+                if reg < d || reg >= d.saturating_add(dwords) {
+                    return false;
+                }
+                if v.src.iter().any(op_has_v) {
+                    return false;
+                }
+                let name = inst.name();
+                // Reject read-modify-write, partial 16-bit writes, and M0-indexed moves.
+                if name.starts_with("v_fmac_")
+                    || name.starts_with("v_mac_")
+                    || name.starts_with("v_dot")
+                    || name.starts_with("v_madak_")
+                    || name.starts_with("v_madmk_")
+                    || name.starts_with("v_movrel")
+                    || name.starts_with("v_swap")
+                    || name.starts_with("v_interp_p2")
+                    || name.starts_with("v_readlane")
+                    || name.starts_with("v_writelane")
+                    || name.starts_with("v_permlane")
+                    || name.starts_with("v_cmp")
+                    || matches!(name, "v_fma_mixlo_f16" | "v_fma_mixhi_f16")
+                {
+                    return false;
+                }
+                let writes_16 = (name.ends_with("_f16")
+                    || name.ends_with("_u16")
+                    || name.ends_with("_i16")
+                    || name.ends_with("_b16"))
+                    && !name.starts_with("v_pk_")
+                    && !name.starts_with("v_pack_")
+                    && !name.starts_with("v_cvt_pk");
+                !writes_16
+            }
+            _ => false,
+        }
+    }
+
     fn input(&mut self, input: Input) -> Val {
         let (kind, col) = match input {
             Input::VertexId => (1, 0),
@@ -5954,7 +6199,33 @@ impl<'a> Lower<'a> {
         match name {
             "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
                 let n = s(self, 0)?;
-                let x = self.src64(inst, 1)?;
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("a 64-bit result");
+                };
+                let const_shift = match v.src.first() {
+                    Some(&Operand::Const(k @ 128..=208)) => crate::resource::inline(k),
+                    Some(&Operand::Literal(n)) => Some(n),
+                    _ => None,
+                };
+                // When a chained constant left shift discards every bit of the
+                // upper source word, avoid materialising an uninitialised high
+                // register (such as entry barycentric v1 reused for packing).
+                let x = if name == "v_lshlrev_b64"
+                    && v.abs == 0
+                    && v.neg == 0
+                    && v.sdwa.is_none()
+                    && v.dpp.is_none()
+                    && let Some(sh) = const_shift
+                    && let Some(&Operand::Vector { reg: sreg, .. }) = v.src.get(1)
+                    && self.shl64_hi_shifted_out(inst, reg, sh & 63, 8)
+                {
+                    self.s.flags |= flags::INT64;
+                    let lo = self.i32_of(inst.read(Reg::V(sreg)).ok_or("an unread operand")?)?;
+                    let i64t = self.s.m.int(64);
+                    self.s.m.cast(c, Cast::ZExt, lo, i64t)
+                } else {
+                    self.src64(inst, 1)?
+                };
                 let i64t = self.s.m.int(64);
                 let k63 = self.s.m.i32(63);
                 let n = self.s.m.bin(c, Bin::And, n, k63);
@@ -5965,9 +6236,6 @@ impl<'a> Lower<'a> {
                     _ => Bin::AShr,
                 };
                 let r = self.s.m.bin(c, op, x, n);
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("a 64-bit result");
-                };
                 let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
@@ -6099,6 +6367,7 @@ impl<'a> Lower<'a> {
                         break;
                     };
                     let old = match inst.read(Reg::V(dreg + k)) {
+                        Some(o) if self.is_barycentric_input(o) => self.s.m.i32(0),
                         Some(o) => self.i32_of(o)?,
                         None => self.s.m.i32(0),
                     };
@@ -6412,17 +6681,23 @@ impl<'a> Lower<'a> {
                 };
                 // A high half kept from a value with no DXIL form (a first
                 // interpolation half) stays unknown: only the low half is.
+                // When every consumer ignores the untouched half, keep zero.
+                let keep_high = name != "v_fma_mixhi_f16";
                 let mut unknown = None;
-                let old = match inst.read(Reg::V(reg)) {
-                    Some(o) => match self.i32_of(o) {
-                        Ok(x) => x,
-                        Err(w) if name == "v_fma_mixlo_f16" && guard.is_none() => {
-                            unknown = Some(w);
-                            self.s.m.i32(0)
-                        }
-                        Err(w) => return Err(w),
-                    },
-                    None => self.s.m.i32(0),
+                let old = if self.other_half_dead(inst, reg, keep_high) {
+                    self.s.m.i32(0)
+                } else {
+                    match inst.read(Reg::V(reg)) {
+                        Some(o) => match self.i32_of(o) {
+                            Ok(x) => x,
+                            Err(w) if name == "v_fma_mixlo_f16" && guard.is_none() => {
+                                unknown = Some(w);
+                                self.s.m.i32(0)
+                            }
+                            Err(w) => return Err(w),
+                        },
+                        None => self.s.m.i32(0),
+                    }
                 };
                 let h = self.narrow16(r);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
@@ -8196,9 +8471,13 @@ impl<'a> Lower<'a> {
     /// results keep the register's high half (GFX10).
     fn low_half(&mut self, inst: &Inst, reg: u8, x: V) -> V {
         let c = self.cur;
-        let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) => o,
-            _ => self.s.m.i32(0),
+        let old = if self.other_half_dead(inst, reg, true) {
+            self.s.m.i32(0)
+        } else {
+            match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+                Some(Ok(o)) => o,
+                _ => self.s.m.i32(0),
+            }
         };
         let (high, low) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF));
         let old = self.s.m.bin(c, Bin::And, old, high);
@@ -10266,16 +10545,25 @@ impl<'a> Lower<'a> {
     /// if (f) use(x)`, with `f` 0 on the other path), where the register
     /// that holds `x` holds a stale value, often a lane mask, on that path.
     fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
+        const MAX_KNOWN: usize = 6;
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
         let mut tainted = HashSet::new();
-        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]))];
+        let q = p.blocks[b].preds[n];
+        let mut init_known = if self.rpo[q] < self.rpo[b] {
+            self.lane_edge(q, b)
+        } else {
+            Vec::new()
+        };
+        init_known.drain(..init_known.len().saturating_sub(MAX_KNOWN));
+        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]), init_known)];
         // Per block reached and registers holding tainted values on entry:
-        // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, BTreeSet<Reg>), HashMap<Value, u32>> = HashMap::new();
+        // the phi values and lane branch facts known there, over the paths so far.
+        let mut at: HashMap<(usize, BTreeSet<Reg>), (HashMap<Value, u32>, Vec<(Bool, bool)>)> =
+            HashMap::new();
         let mut visits = 0;
-        while let Some((b, n, mut env, mut regs)) = work.pop() {
+        while let Some((b, n, mut env, mut regs, mut known_bools)) = work.pop() {
             let block = &p.blocks[b];
             let known: Vec<_> = block
                 .phis
@@ -10294,18 +10582,24 @@ impl<'a> Lower<'a> {
                 }
             }
             let key = (b, regs.clone());
-            if let Some(old) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old
+            if let Some((old_env, old_bools)) = at.get(&key) {
+                let agreed_env: HashMap<Value, u32> = old_env
                     .iter()
                     .filter(|&(v, k)| env.get(v) == Some(k))
                     .map(|(&v, &k)| (v, k))
                     .collect();
-                if agreed.len() == old.len() {
+                let agreed_bools: Vec<(Bool, bool)> = old_bools
+                    .iter()
+                    .copied()
+                    .filter(|c| known_bools.contains(c))
+                    .collect();
+                if agreed_env.len() == old_env.len() && agreed_bools.len() == old_bools.len() {
                     continue;
                 }
-                env = agreed;
+                env = agreed_env;
+                known_bools = agreed_bools;
             }
-            at.insert(key, env.clone());
+            at.insert(key, (env.clone(), known_bools.clone()));
             visits += 1;
             if visits > 4 * p.blocks.len() + 64 {
                 return false;
@@ -10318,8 +10612,42 @@ impl<'a> Lower<'a> {
                 if guard.is_some_and(|g| self.touches(g, &env, &tainted)) {
                     return false;
                 }
+                let (mut g_false, mut g_true) = match guard {
+                    None => (false, true),
+                    Some(g) => self.can_be(g, &env, &mut HashMap::new()),
+                };
+                if let Some(g) = guard
+                    && !known_bools.is_empty()
+                {
+                    if g_true {
+                        let mut k = known_bools.clone();
+                        k.push((g, true));
+                        if !st.bools.meet(&k) {
+                            g_true = false;
+                        }
+                    }
+                    if g_false {
+                        let mut k = known_bools.clone();
+                        k.push((g, false));
+                        if !st.bools.meet(&k) {
+                            g_false = false;
+                        }
+                    }
+                }
+                if !g_true && !matches!(inst.fields, Fields::Sop { .. }) {
+                    continue;
+                }
+                let must_run = !g_false;
                 // The closing branch is the lane's exit, tested below.
-                if inst.reads.iter().any(|r| regs.contains(&r.0))
+                // A full 32-bit VGPR overwrite carries only an implicit
+                // old-destination read for inactive EXEC lanes; it never
+                // consumes the stale value as a source, and when `must_run`
+                // it kills the stale value outright.
+                let real_read = |r: Reg| match r {
+                    Reg::V(v) if Self::full_vgpr_overwrite(inst, v) => false,
+                    _ => true,
+                };
+                if inst.reads.iter().any(|r| regs.contains(&r.0) && real_read(r.0))
                     && !inst.name().starts_with("s_cbranch")
                 {
                     // Scalar arithmetic only passes the value on.
@@ -10333,9 +10661,15 @@ impl<'a> Lower<'a> {
                         regs.insert(r);
                         tainted.insert(w);
                     }
-                } else if guard.is_none() {
+                } else if must_run {
                     for w in &inst.writes {
-                        regs.remove(&w.0);
+                        let kills = match w.0 {
+                            Reg::V(v) => Self::full_vgpr_overwrite(inst, v),
+                            _ => guard.is_none(),
+                        };
+                        if kills {
+                            regs.remove(&w.0);
+                        }
                     }
                 }
             }
@@ -10343,9 +10677,14 @@ impl<'a> Lower<'a> {
                 continue;
             }
             let into = |t: usize| p.blocks[t].preds.iter().position(|&q| q == b);
-            let mut go = |t: usize, env, regs| match into(t) {
+            let mut go = |t: usize, env, regs, mut kb: Vec<(Bool, bool)>| match into(t) {
                 Some(n) => {
-                    work.push((t, n, env, regs));
+                    if self.rpo[t] <= self.rpo[b] {
+                        kb.clear();
+                    } else {
+                        kb.drain(..kb.len().saturating_sub(MAX_KNOWN));
+                    }
+                    work.push((t, n, env, regs, kb));
                     true
                 }
                 None => false,
@@ -10353,16 +10692,34 @@ impl<'a> Lower<'a> {
             let ok = match st.exits[b] {
                 LaneExit::End => true,
                 LaneExit::Indirect => false,
-                LaneExit::Jump(t) => go(t, env, regs),
+                LaneExit::Jump(t) => go(t, env, regs, known_bools),
                 LaneExit::Branch {
                     when,
                     taken,
                     not_taken,
                 } => {
-                    let (no, yes) = self.can_be(when, &env, &mut HashMap::new());
+                    let (mut no, mut yes) = self.can_be(when, &env, &mut HashMap::new());
+                    let forward =
+                        taken != not_taken && self.rpo[taken] > self.rpo[b] && self.rpo[not_taken] > self.rpo[b];
+                    let mut kb_yes = known_bools.clone();
+                    let mut kb_no = known_bools;
+                    if forward {
+                        if yes {
+                            kb_yes.push((when, true));
+                            if !st.bools.meet(&kb_yes) {
+                                yes = false;
+                            }
+                        }
+                        if no {
+                            kb_no.push((when, false));
+                            if !st.bools.meet(&kb_no) {
+                                no = false;
+                            }
+                        }
+                    }
                     !(no && yes && self.touches(when, &env, &tainted))
-                        && (!yes || go(taken, env.clone(), regs.clone()))
-                        && (!no || go(not_taken, env, regs))
+                        && (!yes || go(taken, env.clone(), regs.clone(), kb_yes))
+                        && (!no || go(not_taken, env, regs, kb_no))
                 }
             };
             if !ok {
@@ -10768,9 +11125,12 @@ impl<'a> Lower<'a> {
                         }
                     }
                     // An input an unguarded counted `v_movreld` loop overwrites
-                    // before anything reads it (PR #457).
+                    // before anything reads it (PR #457), or any loop-carried
+                    // `v_movreld_b32` array over `v0`/`v1` (port of 06a8105).
                     (Some(Val::Missing("barycentrics read directly")), false)
-                        if read && self.overwritten_movreld_edge(b, phi, n).is_some() =>
+                        if read
+                            && (self.overwritten_movreld_edge(b, phi, n).is_some()
+                                || self.only_read_by_movreld(phi.value)) =>
                     {
                         self.s.m.undef(self.s.t.i32)
                     }
