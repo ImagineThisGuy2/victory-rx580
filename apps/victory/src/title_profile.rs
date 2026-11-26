@@ -28,6 +28,14 @@ struct ScalePlace {
     pattern: Vec<Option<u8>>,
     loads: Vec<usize>,
     slot: usize,
+    edits: Vec<(usize, Vec<Edit>)>,
+}
+
+/// A byte of an edit: given, or the preset's quality mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Edit {
+    Byte(u8),
+    Mode,
 }
 
 fn number(text: &str) -> Result<usize> {
@@ -60,11 +68,33 @@ pub fn parse_pattern(text: &str) -> Result<Vec<Option<u8>>> {
     Ok(pattern)
 }
 
+/// `<offset> <byte>...`: bytes written at `offset` of the scale function,
+/// each a hex byte or `{mode}` (the preset's `FFX_UPSCALE_QUALITY_MODE`: 1,
+/// 2 or 3), for code that records which mode the title renders in.
+fn parse_edit(text: &str) -> Result<(usize, Vec<Edit>)> {
+    let mut words = text.split_whitespace();
+    let at = number(words.next().context("scale.edit needs an offset")?)?;
+    let bytes = words
+        .map(|w| {
+            if w == "{mode}" {
+                Ok(Edit::Mode)
+            } else {
+                u8::from_str_radix(w, 16)
+                    .map(Edit::Byte)
+                    .with_context(|| format!("not a hex byte or {{mode}}: {w}"))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!bytes.is_empty(), "scale.edit needs bytes");
+    Ok((at, bytes))
+}
+
 impl Profile {
     pub fn parse(text: &str) -> Result<Self> {
         let mut build = None;
         let (mut picker, mut scale) = (None, None);
         let (mut loads, mut slot) = (None, None);
+        let mut edits = Vec::new();
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -96,9 +126,14 @@ impl Profile {
                     );
                 }
                 "scale.slot" => slot = Some(number(value).with_context(at)?),
+                "scale.edit" => edits.push(parse_edit(value).with_context(at)?),
                 other => bail!("{}: unknown key {other}", at()),
             }
         }
+        ensure!(
+            scale.is_some() || edits.is_empty(),
+            "scale.edit needs the scale pattern"
+        );
         let scale = match (scale, loads, slot) {
             (None, None, None) => None,
             (Some(pattern), Some(loads), Some(slot)) => {
@@ -107,10 +142,19 @@ impl Profile {
                     slot + 4 <= pattern.len() && loads.iter().all(|l| l + 8 <= pattern.len()),
                     "scale.loads and scale.slot must lie inside the scale pattern"
                 );
+                for (at, bytes) in &edits {
+                    ensure!(
+                        pattern
+                            .get(*at..*at + bytes.len())
+                            .is_some_and(|window| window.iter().all(Option::is_some)),
+                        "scale.edit at {at:#x} must lie on fixed bytes of the scale pattern"
+                    );
+                }
                 Some(ScalePlace {
                     pattern,
                     loads,
                     slot,
+                    edits,
                 })
             }
             _ => bail!("scale, scale.loads and scale.slot go together"),
@@ -153,6 +197,7 @@ pub fn apply(
     image: &mut PreparedImage,
     profile: &Profile,
     scale: f32,
+    mode: u32,
     need_picker: bool,
 ) -> Outcome {
     if let Some(build) = &profile.build
@@ -184,6 +229,14 @@ pub fn apply(
                 patch_scale(&mut bytes, &place.loads, place.slot, scale),
                 "the render scale at {rva:#x} is not the code the profile describes"
             );
+            for (at, edit) in &place.edits {
+                for (i, byte) in edit.iter().enumerate() {
+                    bytes[at + i] = match byte {
+                        Edit::Byte(b) => *b,
+                        Edit::Mode => u8::try_from(mode).context("the quality mode is a byte")?,
+                    };
+                }
+            }
             patches.push(Patch {
                 what: format!("render scale {scale}"),
                 rva,
@@ -384,7 +437,7 @@ mod tests {
         let mut img = image(&instance(SCALE, 0));
         let scale = 1.0f32 / 3.0;
         assert_eq!(
-            apply(&mut img, &profile, scale, false),
+            apply(&mut img, &profile, scale, 4, false),
             Outcome::Applied {
                 picker: false,
                 scale: true
@@ -400,5 +453,22 @@ mod tests {
             );
             assert_eq!(load as i32 + 8 + disp, 27);
         }
+    }
+
+    #[test]
+    fn scale_edit_writes_preset_mode_on_fixed_bytes() {
+        let profile = Profile::parse(&format!("{SCALE_ONLY}scale.edit = 2 AA {{mode}} BB\n")).unwrap();
+        let mut img = image(&instance(SCALE, 0));
+        assert_eq!(
+            apply(&mut img, &profile, 0.5, 3, false),
+            Outcome::Applied {
+                picker: false,
+                scale: true
+            }
+        );
+        let base = 0x200;
+        assert_eq!(img.bytes[base + 2..base + 5], [0xAA, 3, 0xBB]);
+        assert_eq!(img.bytes[base..base + 2], [0x11, 0x22]);
+        assert_eq!(img.bytes[base + 5], 0x66);
     }
 }

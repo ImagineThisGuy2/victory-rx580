@@ -204,11 +204,12 @@ pub(crate) enum IndirectStep {
     BatchP3Prep = 6,
     BatchP3Exec = 7,
     TablesFast = 8,
-    TablesSlow = 9,
-    OtherBind = 10,
-    OtherExec = 11,
+    ReadableSlow = 9,
+    MirrorSlow = 10,
+    OtherBind = 11,
+    OtherExec = 12,
 }
-const INDIRECT_STEPS: usize = 12;
+const INDIRECT_STEPS: usize = 13;
 const INDIRECT_STEP_NAMES: [&str; INDIRECT_STEPS] = [
     "setup",
     "clamp",
@@ -219,7 +220,8 @@ const INDIRECT_STEP_NAMES: [&str; INDIRECT_STEPS] = [
     "batch_p3_prep",
     "batch_p3_exec",
     "tables_fast",
-    "tables_slow",
+    "readable_slow",
+    "mirror_slow",
     "other_bind",
     "other_exec",
 ];

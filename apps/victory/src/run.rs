@@ -129,7 +129,7 @@ fn select_fsr(
     let profile = crate::title_profile::Profile::parse(&text)
         .with_context(|| format!("parsing the title profile {}", path.display()))?;
     let need_picker = matches!(console, Console::SeriesX);
-    match crate::title_profile::apply(prepared, &profile, preset.scale(), need_picker) {
+    match crate::title_profile::apply(prepared, &profile, preset.scale(), preset.quality_mode(), need_picker) {
         crate::title_profile::Outcome::Applied { picker, scale } => {
             expect_preset(preset);
             println!(

@@ -20,7 +20,7 @@ use crate::shadow::Shadow;
 
 /// What a title heap slot views that title memory feeds.
 #[derive(Clone)]
-enum Seen {
+pub(crate) enum Seen {
     /// `len` bytes at `address` of a buffer's host copy; unordered access.
     Buffer(Arc<Shadow>, u64, u64, bool),
     /// A title texture (resource object) whose contents the title writes.
@@ -31,15 +31,42 @@ enum Seen {
     Left(#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] (usize, u64, u64)),
 }
 
+fn same_seen(a: &Seen, b: &Seen) -> bool {
+    match (a, b) {
+        (Seen::Buffer(sa, aa, la, ua), Seen::Buffer(sb, ab, lb, ub)) => {
+            Arc::ptr_eq(sa, sb) && aa == ab && la == lb && ua == ub
+        }
+        (Seen::Texture(ra), Seen::Texture(rb)) => ra == rb,
+        (Seen::Left(la), Seen::Left(lb)) => la == lb,
+        _ => false,
+    }
+}
+
 /// Kinds of views left without a host view, for the census.
 #[cfg(feature = "diagnostics")]
 const KINDS: [&str; 4] = ["buffer", "unordered buffer", "placed texture", "other"];
 
+/// Number of independent shards in [`Viewed`] so recording threads mirroring
+/// view-heap slots in parallel do not serialize on one heap-wide mutex.
+const SHARDS: usize = 64;
+
+#[inline]
+fn shard_of(index: u32) -> usize {
+    (index as usize) & (SHARDS - 1)
+}
+
 /// A heap's slots that view title memory, and the distinct buffer ranges
 /// and textures among them (with how many slots view each).
-#[derive(Default)]
 pub(crate) struct Viewed {
-    inner: Mutex<Inner>,
+    shards: [Mutex<Inner>; SHARDS],
+}
+
+impl Default for Viewed {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(Inner::default())),
+        }
+    }
 }
 
 type Range = (usize, u64, u64, bool);
@@ -131,7 +158,21 @@ impl Viewed {
     /// host (`made`) or left without a host view.
     pub(crate) fn set(&self, index: u32, view: Option<&View>, made: bool) {
         let seen = view.and_then(|v| if made { seen(v) } else { Some(Seen::Left(left_kind(v))) });
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.set_seen(index, seen);
+    }
+
+    /// Title slot `index` now holds pre-resolved `seen` (avoids redundant
+    /// `view_copy` / `placed_texture` / `GetDesc` lookups when the caller
+    /// already resolved the view).
+    pub(crate) fn set_seen(&self, index: u32, seen: Option<Seen>) {
+        let mut inner = self.shards[shard_of(index)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match (inner.slots.get(&index), seen.as_ref()) {
+            (Some(old), Some(new)) if same_seen(old, new) => return,
+            (None, None) => return,
+            _ => {}
+        }
         if let Some(old) = inner.slots.remove(&index) {
             inner.count(&old, false);
         }
@@ -145,7 +186,25 @@ impl Viewed {
     /// (shader resource, unordered access): copy, start, bytes.
     #[cfg(any(test, feature = "diagnostics"))]
     fn ranges(&self) -> Vec<Hull> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).hulls.values().cloned().collect()
+        let mut merged: HashMap<(usize, bool), (Arc<Shadow>, u64, u64, bool, Option<u32>)> =
+            HashMap::new();
+        for shard in &self.shards {
+            let inner = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (&k, (shadow, from, len, uav, bit)) in &inner.hulls {
+                let to = from + len;
+                merged
+                    .entry(k)
+                    .and_modify(|e| {
+                        let cur_to = e.1 + e.2;
+                        let lo = e.1.min(*from);
+                        let hi = cur_to.max(to);
+                        e.1 = lo;
+                        e.2 = hi - lo;
+                    })
+                    .or_insert_with(|| (shadow.clone(), *from, *len, *uav, *bit));
+            }
+        }
+        merged.into_values().collect()
     }
 }
 
@@ -156,7 +215,7 @@ fn seen(view: &View) -> Option<Seen> {
     if let View::Shader(resource, _) = view
         && let Some(texture) = crate::resource::made_copy(*resource as This)
     {
-        return crate::texture::title_written(&texture.texture).then_some(Seen::Texture(*resource));
+        return texture.title_written().then_some(Seen::Texture(*resource));
     }
     // The copy the host view reads.
     let (shadow, address, len) = match *view {
@@ -174,7 +233,7 @@ fn seen(view: &View) -> Option<Seen> {
     Some(Seen::Buffer(shadow, address, len, uav))
 }
 
-fn left_kind(view: &View) -> (usize, u64, u64) {
+pub(crate) fn left_kind(view: &View) -> (usize, u64, u64) {
     match view {
         View::Placed(_, resource, desc) if resource[0] != 1 => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -235,34 +294,36 @@ pub(crate) fn uploads(
     }
     let mut done = std::collections::HashSet::new();
     for viewed in heaps {
-        let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for &r in inner.textures.keys() {
-            if !done.insert(r) {
-                continue;
-            }
-            // Not made (given up, or never read): nothing to bring up.
-            let Some(texture) = crate::resource::made_copy(r as This) else {
-                continue;
-            };
-            // Only what shaders read lately (the eviction pass's stamps):
-            // the heaps view thousands of textures a frame never reads, and
-            // bringing each up whenever its pages change re-uploaded about
-            // 4 GB in 30-46 world frames (runs evict2, noevict1).
-            // shortcut: a texture read again after a gap is brought up after
-            // the submission that read it, which can see bytes one refresh
-            // old (a slot the title rewrites is made fresh anyway); upload on
-            // the mark itself if that shows.
-            if !texture.used_recently() {
-                continue;
-            }
-            // Its contents are the host's since a host copy wrote it.
-            if texture.host_written.load(Relaxed) {
-                continue;
-            }
-            if let Some(staging) = crate::texture::staging(r as This, &texture.texture)
-                && staged.insert(Arc::as_ptr(&staging))
-            {
-                work.push((staging, texture));
+        for shard in &viewed.shards {
+            let inner = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for &r in inner.textures.keys() {
+                if !done.insert(r) {
+                    continue;
+                }
+                // Not made (given up, or never read): nothing to bring up.
+                let Some(texture) = crate::resource::made_copy(r as This) else {
+                    continue;
+                };
+                // Only what shaders read lately (the eviction pass's stamps):
+                // the heaps view thousands of textures a frame never reads, and
+                // bringing each up whenever its pages change re-uploaded about
+                // 4 GB in 30-46 world frames (runs evict2, noevict1).
+                // shortcut: a texture read again after a gap is brought up after
+                // the submission that read it, which can see bytes one refresh
+                // old (a slot the title rewrites is made fresh anyway); upload on
+                // the mark itself if that shows.
+                if !texture.used_recently() {
+                    continue;
+                }
+                // Its contents are the host's since a host copy wrote it.
+                if texture.host_written.load(Relaxed) {
+                    continue;
+                }
+                if let Some(staging) = crate::texture::staging(r as This, &texture.texture)
+                    && staged.insert(Arc::as_ptr(&staging))
+                {
+                    work.push((staging, texture));
+                }
             }
         }
     }
@@ -330,10 +391,12 @@ impl Drop for Uploads {
 /// Copies the title has not written since they took it are passed by: a
 /// world submission's heaps reach ~9,000 copies, a few of them written.
 pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for (shadow, address, len, _, bit) in inner.hulls.values() {
-        if !crate::watch::clean_bit(*bit) {
-            add(shadow, *address as usize, *len as usize);
+    for shard in &viewed.shards {
+        let inner = shard.lock().unwrap_or_else(|e| e.into_inner());
+        for (shadow, address, len, _, bit) in inner.hulls.values() {
+            if !crate::watch::clean_bit(*bit) {
+                add(shadow, *address as usize, *len as usize);
+            }
         }
     }
 }
@@ -367,9 +430,11 @@ pub(crate) fn register(viewed: &Arc<Viewed>) {
 pub(crate) fn forget(resource: usize) {
     let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for viewed in heaps.iter().filter_map(std::sync::Weak::upgrade) {
-        let mut inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.textures.remove(&resource).is_some() {
-            inner.slots.retain(|_, seen| !matches!(seen, Seen::Texture(r) if *r == resource));
+        for shard in &viewed.shards {
+            let mut inner = shard.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.textures.remove(&resource).is_some() {
+                inner.slots.retain(|_, seen| !matches!(seen, Seen::Texture(r) if *r == resource));
+            }
         }
     }
 }
@@ -382,36 +447,42 @@ pub(crate) fn log(frames: f64) {
     let uploaded = UPLOADED.swap(0, Relaxed) as f64 / frames;
     let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for viewed in heaps.iter().filter_map(std::sync::Weak::upgrade) {
-        let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut left = [0u32; KINDS.len()];
         let (mut buffers, mut textures) = (0u32, 0u32);
         // Placed textures left null: the largest at each address.
         let mut placed = HashMap::new();
-        for seen in inner.slots.values() {
-            match seen {
-                Seen::Buffer(..) => buffers += 1,
-                Seen::Texture(_) => textures += 1,
-                Seen::Left((k, address, bytes)) => {
-                    left[*k] += 1;
-                    if *k == 2 {
-                        let b = placed.entry(*address).or_insert(0u64);
-                        *b = (*b).max(*bytes);
+        let mut distinct_ranges: std::collections::HashSet<Range> = std::collections::HashSet::new();
+        let mut distinct_textures: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut distinct_copies: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for shard in &viewed.shards {
+            let inner = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for seen in inner.slots.values() {
+                match seen {
+                    Seen::Buffer(..) => buffers += 1,
+                    Seen::Texture(_) => textures += 1,
+                    Seen::Left((k, address, bytes)) => {
+                        left[*k] += 1;
+                        if *k == 2 {
+                            let b = placed.entry(*address).or_insert(0u64);
+                            *b = (*b).max(*bytes);
+                        }
                     }
                 }
             }
+            for &k in inner.ranges.keys() {
+                distinct_ranges.insert(k);
+                distinct_copies.insert(k.0);
+            }
+            for &t in inner.textures.keys() {
+                distinct_textures.insert(t);
+            }
         }
         let placed_mb = placed.values().sum::<u64>() as f64 / 1e6;
-        let bytes: u64 = inner.ranges.keys().map(|&(_, a, b, _)| b - a).sum();
-        drop(inner);
+        let bytes: u64 = distinct_ranges.iter().map(|&(_, a, b, _)| b - a).sum();
         let hulls = viewed.ranges();
         let uav_hulls: u64 = hulls.iter().filter(|r| r.3).map(|r| r.2).sum();
         let all_hulls: u64 = hulls.iter().map(|r| r.2).sum();
-        let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let copies = {
-            let mut c: Vec<usize> = inner.ranges.keys().map(|k| k.0).collect();
-            c.dedup();
-            c.len()
-        };
+        let copies = distinct_copies.len();
         let left: Vec<String> = KINDS.iter().zip(left).map(|(k, n)| format!("{k} {n}")).collect();
         let all = crate::shadow::all();
         let all_bytes: u64 = all.iter().map(|s| s.range().1).sum();
@@ -421,9 +492,9 @@ pub(crate) fn log(frames: f64) {
              {:.1} MB, {copies} copies), {textures} title-written textures ({} distinct); \
              left null: {} (placed textures at {} addresses, {placed_mb:.0} MB); \
              host copies of title memory: {} ({:.1} MB); hulls {:.1} MB, unordered {:.1} MB",
-            inner.ranges.len(),
+            distinct_ranges.len(),
             bytes as f64 / 1e6,
-            inner.textures.len(),
+            distinct_textures.len(),
             left.join(", "),
             placed.len(),
             all.len(),
@@ -572,15 +643,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         };
         let viewed = Viewed::default();
         let set = |slot: u32, range: Option<(u64, u64)>| {
-            let mut inner = viewed.inner.lock().unwrap();
-            if let Some(old) = inner.slots.remove(&slot) {
-                inner.count(&old, false);
-            }
-            if let Some((from, len)) = range {
-                let seen = Seen::Buffer(copy.clone(), at + from, len, false);
-                inner.count(&seen, true);
-                inner.slots.insert(slot, seen);
-            }
+            let seen = range.map(|(from, len)| Seen::Buffer(copy.clone(), at + from, len, false));
+            viewed.set_seen(slot, seen);
         };
         let hull = || viewed.ranges().iter().map(|h| (h.1 - at, h.2)).collect::<Vec<_>>();
         set(0, Some((0x100, 0x100)));

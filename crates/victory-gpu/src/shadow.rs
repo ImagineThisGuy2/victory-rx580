@@ -51,6 +51,10 @@ pub(crate) struct Shadow {
     /// goes.
     base: u64,
     slice: Option<Slice>,
+    /// Cached `buffer.GetDesc().Width` and `ALLOW_UNORDERED_ACCESS` flag
+    /// (immutable after creation, avoids COM `GetDesc()` per view creation).
+    buffer_width: u64,
+    uav_ok: bool,
     /// (rx580) When it was last handed out ([`stamp`]): idle loose windows
     /// are let go ([`let_go_idle`]).
     used: std::sync::atomic::AtomicU64,
@@ -111,6 +115,18 @@ impl Shadow {
     /// Bytes from a title address to the buffer's end.
     pub(crate) fn left(&self, address: u64) -> u64 {
         (self.start + self.len).saturating_sub(address)
+    }
+
+    /// Cached width in bytes of the backing host D3D12 buffer.
+    #[inline]
+    pub(crate) fn buffer_width(&self) -> u64 {
+        self.buffer_width
+    }
+
+    /// Whether the backing host D3D12 buffer allows unordered access views.
+    #[inline]
+    pub(crate) fn uav_ok(&self) -> bool {
+        self.uav_ok
     }
 
     /// `n` dwords of the copy at title address `address` (tests).
@@ -216,6 +232,12 @@ impl Shadow {
     fn new_at(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64, slice: Option<Slice>) -> Arc<Shadow> {
         let tracked = crate::watch::track_copy(start as usize, len as usize, true);
         let marks = tracked.as_ref().and_then(|_| marks().take(pages(start, len)));
+        // SAFETY: a live buffer; width and flags are immutable after creation.
+        let desc = unsafe { buffer.GetDesc() };
+        let buffer_width = desc.Width;
+        let uav_ok = desc.Flags.0
+            & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
+            != 0;
         let shadow = Arc::new(Shadow {
             buffer,
             data,
@@ -228,6 +250,8 @@ impl Shadow {
             marks,
             base: slice.map_or(0, |s| s.offset),
             slice,
+            buffer_width,
+            uav_ok,
             used: std::sync::atomic::AtomicU64::new(stamp()),
         });
         if let Some(base) = marks {

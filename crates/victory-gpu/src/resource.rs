@@ -896,9 +896,10 @@ pub fn map_subresource(guest_sub: u32, guest_mips: u32, drop: u32) -> Option<u32
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
-    /// Cached `D3D12_RESOURCE_DESC::Flags.0` (immutable after creation, avoids
-    /// `ID3D12Resource::GetDesc()` COM calls on the hot recording path).
+    /// Cached `D3D12_RESOURCE_DESC::Flags.0` and `Format.0` (immutable after
+    /// creation, avoids `ID3D12Resource::GetDesc()` COM calls on the hot path).
     pub(crate) desc_flags: u32,
+    pub(crate) desc_format: u32,
     /// Formats views may take besides the texture's own family: the host
     /// took them as castable formats when it made the texture.
     pub(crate) castable: Vec<u32>,
@@ -953,6 +954,7 @@ impl HostTexture {
             texture,
             state: state.into(),
             desc_flags: td.Flags.0 as u32,
+            desc_format: td.Format.0 as u32,
             castable,
             host_written: false.into(),
             uploaded: false.into(),

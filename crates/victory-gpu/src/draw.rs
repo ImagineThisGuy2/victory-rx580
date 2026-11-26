@@ -1757,34 +1757,62 @@ impl State {
             self.flush_mesh_batch(list);
         }
         #[cfg(feature = "diagnostics")]
-        let t_scratch = std::time::Instant::now();
+        let mut scratch_ns = 0u64;
         let pair = if self.mesh_batch.is_empty() {
-            list.mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, true)
+            #[cfg(feature = "diagnostics")]
+            let t0 = std::time::Instant::now();
+            let res = list
+                .mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, true)
                 .and_then(|d| {
                     list.mesh_scratch(commands_len, ScratchPool::Commands)
                         .map(|c| (d, c))
-                })
+                });
+            #[cfg(feature = "diagnostics")]
+            {
+                scratch_ns += t0.elapsed().as_nanos() as u64;
+            }
+            res
         } else {
-            match list
+            #[cfg(feature = "diagnostics")]
+            let t0 = std::time::Instant::now();
+            let first_try = list
                 .mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, false)
                 .and_then(|d| {
                     list.mesh_scratch_no_wrap(commands_len, ScratchPool::Commands)
                         .map(|c| (d, c))
-                }) {
+                });
+            #[cfg(feature = "diagnostics")]
+            {
+                scratch_ns += t0.elapsed().as_nanos() as u64;
+            }
+            match first_try {
                 Some(pair) => Some(pair),
                 None => {
-                    // Pool would wrap over offsets still in use by pending batch: flush first.
+                    // Pool would wrap over offsets still in use by pending batch: flush first
+                    // (timed under batch_p1..p3, NOT mesh_scratch).
                     self.flush_mesh_batch(list);
-                    list.mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, true)
+                    #[cfg(feature = "diagnostics")]
+                    let t1 = std::time::Instant::now();
+                    let res = list
+                        .mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, true)
                         .and_then(|d| {
                             list.mesh_scratch(commands_len, ScratchPool::Commands)
                                 .map(|c| (d, c))
-                        })
+                        });
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        scratch_ns += t1.elapsed().as_nanos() as u64;
+                    }
+                    res
                 }
             }
         };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::indirect_step(crate::copystat::IndirectStep::MeshScratch, t_scratch);
+        crate::copystat::indirect_step_add(
+            crate::copystat::IndirectStep::MeshScratch,
+            1,
+            scratch_ns,
+        );
         let Some((data, commands)) = pair else {
             return None;
         };
@@ -2150,16 +2178,24 @@ impl State {
                 }
             }
             #[cfg(feature = "diagnostics")]
-            crate::copystat::indirect_step(crate::copystat::IndirectStep::TablesSlow, t0);
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::ReadableSlow, t0);
             return;
         }
         #[cfg(feature = "diagnostics")]
         let t0 = std::time::Instant::now();
-        if let Some(view) = host.mirror(index, handle, true) {
-            let _ = readable(list, u, &view, true);
+        if let Some((view, prepared, fast_key)) = host.mirror_for_draw(index, handle) {
+            let cacheable = readable_prepared(list, u, &view, &prepared, true);
+            if fast_key != 0 && cacheable {
+                let after = list.state_epoch();
+                if self.readable_epoch != after {
+                    self.readable_seen.clear();
+                    self.readable_epoch = after;
+                }
+                self.readable_seen.insert((fast_key, kind_tag));
+            }
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::indirect_step(crate::copystat::IndirectStep::TablesSlow, t0);
+        crate::copystat::indirect_step(crate::copystat::IndirectStep::MirrorSlow, t0);
     }
 
     /// The descriptors a shader reads through tables, made from the
@@ -2992,6 +3028,74 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     let signature = signature?;
     made.push(((kind, stride), signature.clone()));
     Some(signature)
+}
+
+/// Fast path of [`readable`] reusing the [`Prepared`] buffer/texture handle
+/// already resolved by `HostHeap::mirror_for_draw` (avoids redundant
+/// `placed_texture` / `view_copy` / `shadow::for_view` / `host_copy` lookups).
+fn readable_prepared(
+    list: &HostList,
+    u: &UsedResource,
+    view: &View,
+    prepared: &crate::descriptor::host::Prepared,
+    marked: bool,
+) -> bool {
+    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    match prepared {
+        crate::descriptor::host::Prepared::Buffer(shadow, _, address, len) => {
+            let mut cacheable = true;
+            if *len > 0 {
+                shadow.refresh(list, *address, *len);
+                if u.kind == ResourceType::Uav {
+                    shadow.gpu_writes(list, *address, *len, marked);
+                    if !declare_once_on() {
+                        cacheable = false;
+                    }
+                }
+            }
+            cacheable
+        }
+        crate::descriptor::host::Prepared::Texture(resource, copy) => {
+            let mut cacheable = true;
+            if matches!(view, View::Placed(false, ..))
+                && let Some(a) = crate::resource::alias_source(*resource as This)
+            {
+                crate::texture::alias_copy(list, a, *resource as This);
+                cacheable = false;
+            }
+            match u.kind {
+                ResourceType::Srv => {
+                    if copy.title_written() {
+                        crate::texture::upload_copy(list, *resource as This, copy);
+                    }
+                    if !list.ensure_state_copy(copy, SHADER_RESOURCE) {
+                        cacheable = false;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if tracing::enabled!(tracing::Level::DEBUG) && copy.title_written() {
+                        // SAFETY: a live resource.
+                        let d = unsafe { copy.texture.GetDesc() };
+                        tracing::debug!(
+                            resource = format_args!("{resource:#x}"),
+                            ?d,
+                            "a shader reads a texture the title fills"
+                        );
+                    }
+                }
+                ResourceType::Uav => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::capture::note_target(list, *resource as This);
+                    if !list.ensure_state_copy(copy, UNORDERED_ACCESS) {
+                        cacheable = false;
+                    }
+                }
+                _ => {}
+            }
+            cacheable
+        }
+        crate::descriptor::host::Prepared::None => readable(list, u, view, marked),
+    }
 }
 
 /// Gets what a shader reads or writes through a view ready: buffer data
