@@ -58,16 +58,17 @@ pub(crate) const fn draw_stride(expanded: bool) -> u32 {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), UAV(u0), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
 cbuffer Plan : register(b0) {
     uint records; uint stride; uint counted; uint capacity;
     uint vertex_bytes; uint primitives; uint prim_bytes; uint expanded;
-    uint2 vertices; uint2 indices; uint2 prims; uint draws; uint unused;
+    uint2 vertices; uint2 indices; uint2 prims; uint draws; uint has_budget;
 };
 // The title's records (clamped: x groups, then 1, 1) and their count.
 RWByteAddressBuffer args : register(u0);
 RWByteAddressBuffer count : register(u1);
 RWByteAddressBuffer commands : register(u2);
+RWByteAddressBuffer budget : register(u3);
 uint2 at(uint2 base, uint offset) {
     uint lo = base.x + offset;
     return uint2(lo, base.y + (lo < base.x ? 1u : 0u));
@@ -78,9 +79,13 @@ void main() {
     uint n = counted != 0 ? min(count.Load(0), records) : records;
     // Groups of the records so far: where the next record's output starts.
     uint used = 0;
+    uint cap_refused = 0;
     for (uint i = 0; i < records; i++) {
         uint g = i < n ? args.Load(i * stride) : 0u;
         if (g > capacity - used) {
+            if (g > 0) {
+                cap_refused += 1;
+            }
             g = 0;
         }
         uint c = i * 40;
@@ -98,6 +103,10 @@ void main() {
             commands.Store(d + 24, 0);
         }
         used += g;
+    }
+    if (has_budget != 0 && cap_refused > 0) {
+        uint told;
+        budget.InterlockedAdd(20, cap_refused, told);
     }
 }
 "#;
@@ -323,16 +332,20 @@ pub(crate) fn record(
     args: u64,
     count: Option<u64>,
     commands: u64,
+    budget: Option<u64>,
 ) {
+    let mut constants = *plan;
+    constants[15] = u32::from(budget.is_some());
     // SAFETY: an open list; our root signature and pipeline, and buffers
     // the caller's list keeps alive.
     unsafe {
         list.SetComputeRootSignature(&c.root);
         list.SetPipelineState(&c.pso);
-        list.SetComputeRoot32BitConstants(0, 16, plan.as_ptr().cast(), 0);
+        list.SetComputeRoot32BitConstants(0, 16, constants.as_ptr().cast(), 0);
         list.SetComputeRootUnorderedAccessView(1, args);
         list.SetComputeRootUnorderedAccessView(2, count.unwrap_or(args));
         list.SetComputeRootUnorderedAccessView(3, commands);
+        list.SetComputeRootUnorderedAccessView(4, budget.unwrap_or(commands));
         list.Dispatch(1, 1, 1);
     }
 }

@@ -82,6 +82,13 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Indirect argument clamp & mesh fallback capacity diagnostics since the last
+/// frame-rate line (populated from each `HostList`'s budget buffer after GPU completion).
+static INDIRECT_BUDGET_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INDIRECT_BUDGET_BIGGEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INDIRECT_MESH_CAP_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INDIRECT_LISTS_OVER_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
 /// refreshes (microseconds, bytes hashed), since the last frame-rate line.
 pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
@@ -2686,6 +2693,9 @@ impl HostList {
 
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
+    /// Words: [0] used budget, [1] max mesh groups, [2] sum mesh groups,
+    /// [3] clamp budget-refused records, [4] max record cost (>= 2^22),
+    /// [5] mesh_indirect capacity-refused records.
     pub(crate) fn budget(&self) -> Option<u64> {
         let (buffer, data) = self
             .budget
@@ -2698,10 +2708,30 @@ impl HostList {
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
             let at = *data;
-            // SAFETY: the list's own mapped word, written before it runs.
-            deferred
-                .copies
-                .push(Step::Host(Box::new(move || unsafe { (at as *mut u32).write_volatile(0) })));
+            // SAFETY: the list's own mapped 256-byte buffer, zeroed before it runs
+            // and read back once the submission finishes.
+            deferred.copies.push(Step::Host(Box::new(move || unsafe {
+                let words = at as *mut u32;
+                for i in 0..6 {
+                    words.add(i).write_volatile(0);
+                }
+            })));
+            deferred.after.push(Box::new(move || unsafe {
+                let words = at as *const u32;
+                let refused = words.add(3).read_volatile();
+                let biggest = words.add(4).read_volatile();
+                let mesh_cap = words.add(5).read_volatile();
+                if refused > 0 {
+                    INDIRECT_BUDGET_REFUSED.fetch_add(u64::from(refused), Ordering::Relaxed);
+                    INDIRECT_LISTS_OVER_BUDGET.fetch_add(1, Ordering::Relaxed);
+                }
+                if biggest > 0 {
+                    INDIRECT_BUDGET_BIGGEST.fetch_max(u64::from(biggest), Ordering::Relaxed);
+                }
+                if mesh_cap > 0 {
+                    INDIRECT_MESH_CAP_REFUSED.fetch_add(u64::from(mesh_cap), Ordering::Relaxed);
+                }
+            }));
         }
         // SAFETY: a live buffer.
         Some(unsafe { buffer.GetGPUVirtualAddress() })
@@ -3579,6 +3609,10 @@ impl Meter {
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let root_views = crate::draw::take_root_view_slots() as f64 / frames;
+        let ind_refused = INDIRECT_BUDGET_REFUSED.swap(0, Ordering::Relaxed) as f64 / frames;
+        let ind_mesh_cap = INDIRECT_MESH_CAP_REFUSED.swap(0, Ordering::Relaxed) as f64 / frames;
+        let ind_lists_over = INDIRECT_LISTS_OVER_BUDGET.swap(0, Ordering::Relaxed);
+        let ind_biggest = INDIRECT_BUDGET_BIGGEST.swap(0, Ordering::Relaxed);
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
@@ -3589,7 +3623,9 @@ impl Meter {
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
-                 {indirect:.0} indirect; {root_views:.0} root-view slots/frame",
+                 {indirect:.0} indirect; {root_views:.0} root-view slots/frame; \
+                 indirect clamped: budget_refused {ind_refused:.1}/frame (lists_over {ind_lists_over}, max_cost {ind_biggest}), \
+                 mesh_cap_refused {ind_mesh_cap:.1}/frame",
                 making = crate::pipeline::making()
             );
             let (textures, bytes, used, shared, saved, replaced) = crate::resource::texture_counts();

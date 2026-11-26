@@ -30,9 +30,11 @@ cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint unuse
 ByteAddressBuffer args : register(t0);
 RWByteAddressBuffer dest : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
-// records run empty.
+// records run empty. Words 3..4 hold diagnostics (refused count, biggest cost).
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
+// Unfilled draw slots (0xFFFFFFFF etc.) at or above this run empty and cost 0.
+static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
 // Clamps the record at `at` into `dest`; its cost.
@@ -40,8 +42,14 @@ uint clamped(uint at) {
     uint cost;
     if (kind <= 1) {
         // Draws: vertex or index count, then instances.
-        uint count = min(args.Load(at), 1u << 24);
-        uint instances = min(args.Load(at + 4), (1u << 26) / max(count, 1u));
+        uint count = args.Load(at);
+        uint instances = args.Load(at + 4);
+        if (count >= MOST_DRAW) {
+            count = 0;
+            instances = 0;
+        } else {
+            instances = min(instances, (1u << 26) / max(count, 1u));
+        }
         cost = count * instances;
         dest.Store2(at, uint2(count, instances));
         // The rest of the record as it is: first vertex and instance (4 words
@@ -61,8 +69,12 @@ uint clamped(uint at) {
         dest.Store3(at, g);
     } else {
         // Mesh dispatches: the console's are one-dimensional.
+        // Unfilled slots (often 0xFFFFFFFF) run empty and charge nothing.
         uint3 g = args.Load3(at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        if (g.x > 65535u) {
+            g = uint3(0, 0, 0);
+        }
+        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128;
         dest.Store3(at, g);
     }
@@ -79,6 +91,8 @@ groupshared uint costs[64];
 [numthreads(64, 1, 1)]
 void main(uint lane : SV_GroupIndex) {
     uint left = 0;
+    uint refused = 0;
+    uint biggest = 0;
     if (lane == 0) {
         left = BUDGET - min(budget.Load(0), BUDGET);
     }
@@ -93,13 +107,22 @@ void main(uint lane : SV_GroupIndex) {
         GroupMemoryBarrierWithGroupSync();
         if (lane == 0) {
             for (uint i = 0; i < 64; i++) {
-                if (costs[i] > left) {
-                    // The first record that does not fit takes what is
-                    // left, so those after it run empty too.
-                    costs[i] = PAST;
-                    left = 0;
-                } else {
-                    left -= costs[i];
+                uint c = costs[i];
+                if (c > 0) {
+                    biggest = max(biggest, c);
+                    if (c > left) {
+                        // With REST != 0, the first record that does not fit
+                        // takes what is left so later records run empty too.
+                        // With VICTORY_INDIRECT_REST=0 it runs empty alone and
+                        // leaves `left` for later valid records.
+                        costs[i] = PAST;
+                        refused += 1;
+                        if (REST != 0) {
+                            left = 0;
+                        }
+                    } else {
+                        left -= c;
+                    }
                 }
             }
         }
@@ -111,6 +134,13 @@ void main(uint lane : SV_GroupIndex) {
     }
     if (lane == 0) {
         budget.Store(0, BUDGET - left);
+        uint told;
+        if (refused > 0) {
+            budget.InterlockedAdd(12, refused, told);
+        }
+        if (biggest >= (1u << 22)) {
+            budget.InterlockedMax(16, biggest, told);
+        }
     }
 }
 "#;
@@ -138,15 +168,25 @@ fn clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// Whether a record that does not fit in what is left of its list's budget
+/// takes the rest (`VICTORY_INDIRECT_REST=0`: it runs empty alone and later
+/// valid records in the same list still run; ported from avatarmanz).
+fn rest() -> u32 {
+    let r = u32::from(std::env::var("VICTORY_INDIRECT_REST").map_or(true, |v| v != "0"));
+    tracing::info!(rest = r, "indirect argument clamp budget mode");
+    r
+}
+
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+    let source = format!("#define REST {}\n{SOURCE}", rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("clamp"),
             None,
             None,

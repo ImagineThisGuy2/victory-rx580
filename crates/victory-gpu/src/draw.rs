@@ -1140,6 +1140,10 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        if gi_standin_skip() && is_gi_skip_upstream(p) {
+            once!("VICTORY_GI_STANDIN_SKIP=1: skipping upstream ScreenProbes ray/filter dispatches");
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -1155,9 +1159,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.probe_written(list);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(rgba) = gi_standin()
-            && p.stages.first().is_some_and(|s| GI_FINAL_GATHER_SHADERS.contains(&s.shader.hash.as_str()))
-        {
+        if let Some(rgba) = gi_standin() && is_gi_final_gather(p) {
             self.gi_standin_clear(list, p, rgba);
         }
     }
@@ -1457,7 +1459,7 @@ impl State {
             // SAFETY: an open list and live buffers.
             unsafe { l.ResourceBarrier(&first) };
         }
-        crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu);
+        crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget());
         // SAFETY: an open list and a live buffer.
         unsafe { l.ResourceBarrier(&[transition(commands_buffer, uav, argument)]) };
         // The pass replaced the compute root signature and pipeline.
@@ -2069,11 +2071,15 @@ impl State {
         // the arguments and dispatch a compute shader for records nothing
         // reads. Same order as the `is_skipped` check above, for the same
         // reason.
-        if crate::pipeline::host_pipeline(self.pipeline as This).is_none() {
+        let Some(host_p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             why("no host pipeline");
             return false;
+        };
+        if kind == DISPATCH && gi_standin_skip() && is_gi_skip_upstream(host_p) {
+            once!("VICTORY_GI_STANDIN_SKIP=1: skipping upstream ScreenProbes ray/filter dispatches");
+            return true;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find(arguments, len) else {
@@ -2189,6 +2195,9 @@ impl State {
             }
         }
         crate::indirect::done(list, &clamped);
+        if kind == DISPATCH && let Some(rgba) = gi_standin() && is_gi_final_gather(host_p) {
+            self.gi_standin_clear(list, host_p, rgba);
+        }
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -2634,10 +2643,10 @@ uint ps() : SV_Target { return 1; }
             let mut state = State::default();
             state.set_heaps(&[heap]);
             state.set_view(true, 0, address);
-            let (index, at) = state.root_view(&list, true, 0, false).expect("a root view");
+            let (index, at) = state.root_view(&list, true, 0, false, "test").expect("a root view");
             assert_eq!(u64::from(at), address - src, "the root address's offset in the copy");
             state.set_view(true, 1, address - 0x40);
-            let other = state.root_view(&list, true, 1, false).expect("a root view");
+            let other = state.root_view(&list, true, 1, false, "test").expect("a root view");
             assert_eq!(other, (index, at - 0x40), "one view per copy");
             let constants = [at, offset];
             // SAFETY: an open list, live objects of ours.
@@ -3402,9 +3411,65 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 }
 
-/// (rx580) The final-gather compute shaders of `indirect_diffuse_lighting`
-/// (CS_FinalGather_0_1_1_0, CS_FinalGather_1_1_1_0).
-const GI_FINAL_GATHER_SHADERS: [&str; 2] = ["2dc364df5d3278b8", "940c2635dc1312f4"];
+/// (rx580) All 16 final-gather compute shader variants of
+/// `indirect_diffuse_lighting` (CS_FinalGather_*).
+const GI_FINAL_GATHER_SHADERS: [&str; 16] = [
+    "280ca1bc1c661b09",
+    "4ffbe3ba14ce55f2",
+    "6f2179fb967ad15a",
+    "6a6ba6d64dfab671",
+    "50d8d611c254e5ed",
+    "d0e2a82c01b3fdf1",
+    "2dc364df5d3278b8",
+    "d19c3febe49c9d35",
+    "fbfcd5cf080a1ed0",
+    "dcfecfae48dceed5",
+    "6f6258015564a908",
+    "743d27046a4314fb",
+    "1990de5f0da40d2e",
+    "c940b98b5601d7a8",
+    "940c2635dc1312f4",
+    "20b29129b7ef19a1",
+];
+
+/// (rx580) Upstream ScreenProbes ray/trace/temporal/filter passes skipped only
+/// when `VICTORY_GI_STANDIN_SKIP=1` (ported from rx580-fps). Counter-clear
+/// passes stay active so indirect-arg buffers remain initialized.
+const GI_SKIP_UPSTREAM_SHADERS: [&str; 10] = [
+    "39f0e9aeb156a61c", // CS_ScreenProbes_ActivateRays
+    "cb6adcc6da2613ff", // CS_ScreenProbes_EvaluateRayRequests_RayBinning
+    "66d8f8f6a74feddb", // CS_ScreenProbes_GenerateRayBins
+    "f22a76fcb967ee59", // CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    "ffdb43445541c981", // CS_ScreenProbes_GenerateShaderBins
+    "b48d48f8304e5bd3", // CS_ScreenProbe_RayMiss
+    "6bb493a39685ddcc", // CS_ScreenProbes_Inject
+    "34fb51b8a0312e82", // CS_ScreenProbes_TemporalResolve_ReflectiveCaustics
+    "8cb27ccf2d50c606", // CS_ScreenProbes_RadianceSpatialFilter
+    "17e736204a05a105", // CS_ScreenProbes_PrefilterRadianceMips
+];
+
+fn is_gi_final_gather(p: &HostPipeline) -> bool {
+    p.compute
+        && p.stages
+            .first()
+            .is_some_and(|s| GI_FINAL_GATHER_SHADERS.contains(&s.shader.hash.as_str()))
+}
+
+fn is_gi_skip_upstream(p: &HostPipeline) -> bool {
+    p.compute
+        && p.stages
+            .first()
+            .is_some_and(|s| GI_SKIP_UPSTREAM_SHADERS.contains(&s.shader.hash.as_str()))
+}
+
+fn gi_standin_skip() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| {
+        gi_standin().is_some()
+            && std::env::var("VICTORY_GI_STANDIN_SKIP")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
 
 /// (rx580) `VICTORY_GI_STANDIN`: unset/0/off none; 1/on a dim sky-tinted
 /// ambient; `v` or `r,g,b` (linear HDR) that colour.
