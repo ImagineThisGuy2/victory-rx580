@@ -323,22 +323,35 @@ fn make() -> windows::core::Result<Clamp> {
 // layer cannot see view accesses; GPU-based validation might); upgrade to
 // per-list tracked buffer states if a driver or that validation minds.
 pub(crate) fn bound(list: &HostList, gpu: u64, (kind, stride, records): (u32, u32, u32)) -> Option<ID3D12Resource> {
+    bound_ex(list, gpu, (kind, stride, records), false)
+}
+
+/// [`bound`], optionally leaving the argument buffer in `INDIRECT_ARGUMENT`
+/// state until the next clamp or `HostList::close()` (`VICTORY_INDIRECT_KEEP_READABLE=1`,
+/// Marvisak PR #3307).
+pub(crate) fn bound_ex(
+    list: &HostList,
+    gpu: u64,
+    (kind, stride, records): (u32, u32, u32),
+    keep_readable: bool,
+) -> Option<ID3D12Resource> {
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else {
         return None;
     };
     if !gpu.is_multiple_of(4) || !stride.is_multiple_of(4) {
         return None;
     }
-    let out = list.arguments(u64::from(stride) * u64::from(records.max(1)))?;
+    let (out, from) = list.arguments(u64::from(stride) * u64::from(records.max(1)), keep_readable)?;
     let l = &list.list;
     let constants = [kind, stride, records, rest_now()];
     // SAFETY: an open list; our root signature, pipeline and buffers, and
     // a title buffer's copy the caller's list holds.
     unsafe {
-        // Earlier shader writes (the title's argument passes) first.
+        // Earlier shader writes (the title's argument passes) first; the
+        // execution before has read its arguments.
         l.ResourceBarrier(&[
             uav_barrier(),
-            transition(&out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            transition(&out, from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);

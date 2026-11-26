@@ -75,6 +75,18 @@ static THIN: AtomicBool = AtomicBool::new(false);
 static AUDIO: AtomicBool = AtomicBool::new(true);
 static EXACT_PARENT_PAGES: AtomicBool = AtomicBool::new(true);
 static CACHE_LOOSE: AtomicBool = AtomicBool::new(true);
+// main33 ports (all default OFF; vram_shadow_mb is startup-only)
+static PORT_GUARD: AtomicBool = AtomicBool::new(false);
+static WATCH_INTERVALS: AtomicBool = AtomicBool::new(false);
+static PARALLEL_FLUSH: AtomicBool = AtomicBool::new(false);
+static PORT_JOURNAL: AtomicBool = AtomicBool::new(false);
+/// Bit 0 = heaps (parallel multi-heap sync), bit 1 = short (per-batch view dedup).
+static MIRROR_FAST: AtomicU32 = AtomicU32::new(0);
+static INDIRECT_KEEP_READABLE: AtomicBool = AtomicBool::new(false);
+static VRAM_SHADOW_MB: AtomicU64 = AtomicU64::new(0);
+static POOL_RECLAIM: AtomicBool = AtomicBool::new(false);
+/// Reserve MiB kept free below local VRAM budget (`0` = disabled; `1` = 1024 MiB).
+static VRAM_GATE_MB: AtomicU64 = AtomicU64::new(0);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -194,6 +206,39 @@ pub(crate) fn init() {
         let cache_loose = std::env::var("VICTORY_CACHE_LOOSE")
             .map_or(true, |v| parse_bool(&v).unwrap_or(true));
         CACHE_LOOSE.store(cache_loose, Relaxed);
+        let port_guard = std::env::var("VICTORY_PORT_GUARD")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        PORT_GUARD.store(port_guard, Relaxed);
+        let watch_intervals = std::env::var("VICTORY_WATCH_INTERVALS")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        WATCH_INTERVALS.store(watch_intervals, Relaxed);
+        let parallel_flush = std::env::var("VICTORY_PARALLEL_FLUSH")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        PARALLEL_FLUSH.store(parallel_flush, Relaxed);
+        let port_journal = std::env::var("VICTORY_PORT_JOURNAL")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        PORT_JOURNAL.store(port_journal, Relaxed);
+        let mirror_fast = std::env::var("VICTORY_MIRROR_FAST")
+            .ok()
+            .and_then(|v| parse_mirror_fast(&v))
+            .unwrap_or(0);
+        MIRROR_FAST.store(mirror_fast, Relaxed);
+        let indirect_keep_readable = std::env::var("VICTORY_INDIRECT_KEEP_READABLE")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        INDIRECT_KEEP_READABLE.store(indirect_keep_readable, Relaxed);
+        let vram_shadow_mb = std::env::var("VICTORY_VRAM_SHADOW_MB")
+            .ok()
+            .and_then(|v| parse_mb_switch(&v, 512))
+            .unwrap_or(0);
+        VRAM_SHADOW_MB.store(vram_shadow_mb, Relaxed);
+        let pool_reclaim = std::env::var("VICTORY_POOL_RECLAIM")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        POOL_RECLAIM.store(pool_reclaim, Relaxed);
+        let vram_gate_mb = std::env::var("VICTORY_VRAM_GATE")
+            .ok()
+            .and_then(|v| parse_mb_switch(&v, 1024))
+            .unwrap_or(0);
+        VRAM_GATE_MB.store(vram_gate_mb, Relaxed);
         let path = default_path();
         tracing::info!(path = %path.display(), "live tuning file watching");
         let _ = POLL.set(Mutex::new(PollState {
@@ -413,6 +458,54 @@ pub(crate) fn cache_loose() -> bool {
     CACHE_LOOSE.load(Relaxed)
 }
 
+pub(crate) fn port_guard() -> bool {
+    init();
+    PORT_GUARD.load(Relaxed)
+}
+
+pub(crate) fn watch_intervals() -> bool {
+    init();
+    WATCH_INTERVALS.load(Relaxed)
+}
+
+pub(crate) fn parallel_flush() -> bool {
+    init();
+    PARALLEL_FLUSH.load(Relaxed)
+}
+
+pub(crate) fn port_journal() -> bool {
+    init();
+    PORT_JOURNAL.load(Relaxed)
+}
+
+/// Bit 0 = parallel heaps, bit 1 = short batch dedup.
+pub(crate) fn mirror_fast() -> u32 {
+    init();
+    MIRROR_FAST.load(Relaxed)
+}
+
+pub(crate) fn indirect_keep_readable() -> bool {
+    init();
+    INDIRECT_KEEP_READABLE.load(Relaxed)
+}
+
+/// Startup-only VRAM shadow budget in MiB (`0` = disabled).
+pub(crate) fn vram_shadow_mb() -> u64 {
+    init();
+    VRAM_SHADOW_MB.load(Relaxed)
+}
+
+pub(crate) fn pool_reclaim() -> bool {
+    init();
+    POOL_RECLAIM.load(Relaxed)
+}
+
+/// Reserve MiB kept below local VRAM budget (`0` = disabled).
+pub(crate) fn vram_gate_mb() -> u64 {
+    init();
+    VRAM_GATE_MB.load(Relaxed)
+}
+
 /// Consumes a pending live screenshot request and returns `(name, fallback_dir)`.
 pub(crate) fn take_shot_name() -> Option<(String, PathBuf)> {
     if !SHOT_PENDING.swap(false, Relaxed) {
@@ -510,6 +603,7 @@ pub(crate) fn poll() {
 
 /// Applies `key=value` lines; returns true if `shot=1` was seen and should be reset.
 fn apply_text(text: &str) -> bool {
+    init();
     let mut saw_shot = false;
     for raw_line in text.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -803,6 +897,99 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid cache_loose ignored");
                 }
             }
+            "port_guard" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = PORT_GUARD.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: port_guard={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid port_guard ignored");
+                }
+            }
+            "watch_intervals" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = WATCH_INTERVALS.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: watch_intervals={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid watch_intervals ignored");
+                }
+            }
+            "parallel_flush" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = PARALLEL_FLUSH.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: parallel_flush={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid parallel_flush ignored");
+                }
+            }
+            "port_journal" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = PORT_JOURNAL.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: port_journal={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid port_journal ignored");
+                }
+            }
+            "mirror_fast" => {
+                if let Some(next) = parse_mirror_fast(val) {
+                    let prev = MIRROR_FAST.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: mirror_fast={} applied", format_mirror_fast(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid mirror_fast ignored (0|heaps|short|all)");
+                }
+            }
+            "indirect_keep_readable" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = INDIRECT_KEEP_READABLE.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: indirect_keep_readable={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid indirect_keep_readable ignored");
+                }
+            }
+            "vram_shadow_mb" => {
+                if let Some(next) = parse_mb_switch(val, 512) {
+                    if next != VRAM_SHADOW_MB.load(Relaxed) {
+                        tracing::warn!(
+                            requested = next,
+                            active = VRAM_SHADOW_MB.load(Relaxed),
+                            "live: vram_shadow_mb is startup-only (set VICTORY_VRAM_SHADOW_MB before launch); ignoring live toggle"
+                        );
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid vram_shadow_mb ignored");
+                }
+            }
+            "pool_reclaim" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = POOL_RECLAIM.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: pool_reclaim={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid pool_reclaim ignored");
+                }
+            }
+            "vram_gate" => {
+                if let Some(next) = parse_mb_switch(val, 1024) {
+                    let prev = VRAM_GATE_MB.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: vram_gate={next}MB applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid vram_gate ignored (0|1|<MB>)");
+                }
+            }
             "shot" => {
                 if parse_bool(val) == Some(true) {
                     SHOT_PENDING.store(true, Relaxed);
@@ -929,6 +1116,34 @@ fn parse_mesh_batch(s: &str) -> Option<u32> {
         "0" | "off" | "false" | "no" => Some(0),
         "1" | "on" | "true" | "yes" => Some(4),
         _ => t.parse::<u32>().ok().filter(|&n| (2..=32).contains(&n)),
+    }
+}
+
+pub(crate) fn parse_mirror_fast(s: &str) -> Option<u32> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" | "none" => Some(0),
+        "1" | "on" | "true" | "heaps" => Some(1),
+        "short" => Some(2),
+        "all" | "both" | "3" => Some(3),
+        _ => None,
+    }
+}
+
+pub(crate) fn format_mirror_fast(mode: u32) -> &'static str {
+    match mode & 3 {
+        0 => "off",
+        1 => "heaps",
+        2 => "short",
+        _ => "all",
+    }
+}
+
+pub(crate) fn parse_mb_switch(s: &str, on_default_mb: u64) -> Option<u64> {
+    let t = s.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "0" | "off" | "false" | "no" => Some(0),
+        "1" | "on" | "true" | "yes" => Some(on_default_mb),
+        _ => t.parse::<u64>().ok().filter(|&mb| mb <= 65_536),
     }
 }
 
@@ -1073,5 +1288,24 @@ mod tests {
         assert!(!mesh_hash_allowed("33298f350b29352f"));
         MESH_TEST.store(0, Relaxed);
         assert!(mesh_hash_allowed("33298f350b29352f"));
+    }
+
+    #[test]
+    fn main33_switches_default_off_and_toggle_live() {
+        assert!(!port_guard() && !watch_intervals() && !parallel_flush() && !port_journal());
+        assert_eq!(mirror_fast(), 0);
+        assert!(!indirect_keep_readable() && vram_shadow_mb() == 0 && !pool_reclaim() && vram_gate_mb() == 0);
+        apply_text(
+            "port_guard=1\nwatch_intervals=1\nparallel_flush=1\nport_journal=1\nmirror_fast=all\nindirect_keep_readable=1\nvram_shadow_mb=512\npool_reclaim=1\nvram_gate=1\n",
+        );
+        assert!(port_guard() && watch_intervals() && parallel_flush() && port_journal());
+        assert_eq!(mirror_fast(), 3);
+        assert!(indirect_keep_readable() && vram_shadow_mb() == 0 && pool_reclaim() && vram_gate_mb() == 1024);
+        apply_text(
+            "port_guard=0\nwatch_intervals=0\nparallel_flush=0\nport_journal=0\nmirror_fast=0\nindirect_keep_readable=0\npool_reclaim=0\nvram_gate=0\n",
+        );
+        assert!(!port_guard() && !watch_intervals() && !parallel_flush() && !port_journal());
+        assert_eq!(mirror_fast(), 0);
+        assert!(!indirect_keep_readable() && !pool_reclaim() && vram_gate_mb() == 0);
     }
 }

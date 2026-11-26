@@ -865,10 +865,12 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(pso) };
             self.host_pipeline = pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(pso);
-            list.keep(&p.root);
+            if !indirect_keep_readable_on() || !list.holds_pipeline(self.host_pipeline) {
+                list.used_pipeline(&p.name);
+                // The title may release the pipeline before it submits the list.
+                list.keep(pso);
+                list.keep(&p.root);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::binding(&p.name);
@@ -2824,9 +2826,10 @@ impl State {
                 && !has_uav;
             if !windowed {
                 self.end_window(list);
+                let keep = indirect_keep_readable_on();
                 #[cfg(feature = "diagnostics")]
                 let t_c = std::time::Instant::now();
-                let Some(clamped) = crate::indirect::bound(list, args.gpu(arguments), (kind, stride, max)) else {
+                let Some(clamped) = crate::indirect::bound_ex(list, args.gpu(arguments), (kind, stride, max), keep) else {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
@@ -2834,7 +2837,10 @@ impl State {
                 self.host_roots[1] = 0;
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
-                (clamped, 0u64, true)
+                if keep {
+                    INDIRECT_BARRIERS_SAVED.fetch_add(1, Ordering::Relaxed);
+                }
+                (clamped, 0u64, !keep)
             } else {
                 let hit = self
                     .window
@@ -2953,7 +2959,7 @@ impl State {
         // copies the list keeps alive (refresh), the signature is cached.
         unsafe {
             list.list.ExecuteIndirect(
-                &signature,
+                signature,
                 max,
                 &exec_buf,
                 exec_off,
@@ -2990,21 +2996,43 @@ impl State {
     }
 }
 
+static INDIRECT_BARRIERS_SAVED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn take_indirect_barriers_saved() -> u64 {
+    INDIRECT_BARRIERS_SAVED.swap(0, Ordering::Relaxed)
+}
+
+fn indirect_keep_readable_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::indirect_keep_readable()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_INDIRECT_KEEP_READABLE").is_some_and(|v| v == "1")
+        })
+    }
+}
+
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once (read-mostly `RwLock` so recording threads do not contend).
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::RwLock<Vec<((u32, u32), ID3D12CommandSignature)>> =
-        std::sync::RwLock::new(Vec::new());
-    {
-        let made = MADE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-            return Some(s.clone());
-        }
+/// once and kept for good (Marvisak PR #3307: TLS 1-entry cache avoids
+/// lock and COM refcount contention across recording threads).
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    type Made = ((u32, u32), &'static ID3D12CommandSignature);
+    thread_local! {
+        static LAST: std::cell::Cell<Option<Made>> = const { std::cell::Cell::new(None) };
     }
-    let mut made = MADE.write().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+    if let Some((_, s)) = LAST.get().filter(|(k, _)| *k == (kind, stride)) {
+        return Some(s);
+    }
+    static MADE: std::sync::Mutex<Vec<Made>> = std::sync::Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&m) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+        LAST.set(Some(m));
+        return Some(m.1);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -3029,9 +3057,10 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
         once!(error = %e, kind, stride, "host command signature refused");
         return None;
     }
-    let signature = signature?;
-    made.push(((kind, stride), signature.clone()));
-    Some(signature)
+    let m = ((kind, stride), &*Box::leak(Box::new(signature?)));
+    made.push(m);
+    LAST.set(Some(m));
+    Some(m.1)
 }
 
 /// Fast path of [`readable`] reusing the [`Prepared`] buffer/texture handle

@@ -51,6 +51,23 @@ struct Heaps {
 unsafe impl Send for Heaps {}
 
 static HEAPS: Mutex<Option<Heaps>> = Mutex::new(None);
+static SWEPT_HEAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn take_swept_heaps() -> u64 {
+    SWEPT_HEAPS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn pool_reclaim_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::pool_reclaim()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_RECLAIM").is_some_and(|v| v == "1"))
+    }
+}
 
 /// The first range of `free` that fits `size` bytes at `align`: its
 /// offset, taken out of `free`.
@@ -99,8 +116,8 @@ fn last_holder(resource: &ID3D12Resource) -> bool {
 
 impl Heaps {
     /// Frees the pending ranges nothing else holds now, and releases empty
-    /// heaps past [`SPARE`].
-    fn reap(&mut self) {
+    /// heaps past `spare_limit`. Returns how many heaps were released.
+    fn reap_to(&mut self, spare_limit: usize) -> u64 {
         let mut i = 0;
         while i < self.pending.len() {
             if last_holder(&self.pending[i].0) {
@@ -112,6 +129,7 @@ impl Heaps {
                 i += 1;
             }
         }
+        let before = self.heaps.len();
         let empty = |h: &Heap| h.free.get(&0) == Some(&HEAP);
         let mut spare = 0;
         self.heaps.retain(|h| {
@@ -119,8 +137,17 @@ impl Heaps {
                 return true;
             }
             spare += 1;
-            spare <= SPARE
+            spare <= spare_limit
         });
+        let freed = before.saturating_sub(self.heaps.len()) as u64;
+        if freed > 0 {
+            SWEPT_HEAPS.fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
+        }
+        freed
+    }
+
+    fn reap(&mut self) {
+        self.reap_to(SPARE);
     }
 
     /// A range of `size` bytes: in a heap with room, else in a new heap.
@@ -128,6 +155,12 @@ impl Heaps {
         for h in &mut self.heaps {
             if let Some(offset) = take(&mut h.free, size, align) {
                 return Some((h.heap.clone(), Placement { heap: h.id, offset, size }));
+            }
+        }
+        if !crate::host::admit_local_vram(HEAP, true) {
+            self.reap_to(0);
+            if !crate::host::admit_local_vram(HEAP, true) {
+                return None;
             }
         }
         let desc = D3D12_HEAP_DESC {
@@ -194,6 +227,18 @@ pub(crate) fn free(resource: ID3D12Resource, p: Placement) {
         h.pending.push((resource, p));
         h.reap();
     }
+}
+
+/// Sweeps empty 64 MiB texture heaps down to `spare_limit` (`VICTORY_POOL_RECLAIM=1`,
+/// avatarmanz PR #327). Returns how many heaps were released.
+pub(crate) fn sweep(spare_limit: usize) -> u64 {
+    let Ok(mut heaps) = HEAPS.try_lock() else {
+        return 0;
+    };
+    let Some(h) = heaps.as_mut() else {
+        return 0;
+    };
+    h.reap_to(spare_limit)
 }
 
 /// Bytes of heap space free for textures (after freeing what nothing

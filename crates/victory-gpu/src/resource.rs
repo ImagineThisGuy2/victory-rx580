@@ -1220,6 +1220,17 @@ pub(crate) mod life {
     }
 }
 
+/// Current tracked host texture state without mutating it (VInAMD PR #1).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn host_state(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    let host = resource(this).host()?;
+    Some(host.state.load(std::sync::atomic::Ordering::Acquire))
+}
+
 /// Moves the host texture to `wanted` (a host texture state); the host
 /// resource and the state it leaves, if that is a change.
 #[cfg(windows)]
@@ -1880,13 +1891,22 @@ pub(crate) fn evict_unused() {
     if LAST.swap(frame, Relaxed) == frame {
         return;
     }
+    let reclaim = crate::placement::pool_reclaim_on();
+    let mut high_vram = false;
     let over = crate::host::video_memory().map_or(0, |[(used, budget), _]| {
+        if reclaim && budget > 0.0 && used >= 0.85 * budget {
+            high_vram = true;
+            crate::placement::sweep(0);
+        }
         // Free space in the heaps of textures takes the card's memory but
         // is not in use: new textures go there first.
         let used = used - crate::placement::free_bytes() as f64 / 1e6;
         if used > BUDGET_HIGH * budget { ((used - BUDGET_LOW * budget) * 1e6) as u64 } else { 0 }
     });
     evict(frame, now_ms(), over);
+    if high_vram {
+        crate::placement::sweep(0);
+    }
 }
 
 /// A host texture and the title textures (resource objects) holding it.

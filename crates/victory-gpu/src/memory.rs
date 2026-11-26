@@ -97,6 +97,8 @@ struct Shared {
     /// address is another).
     host: usize,
     table: ID3D12Resource,
+    vram: Option<ID3D12Resource>,
+    dirty: bool,
     data: usize,
     gpu: u64,
     /// The pair of null views entries without a copy name.
@@ -106,6 +108,74 @@ struct Shared {
     /// The copies' generation it names ([`crate::shadow::generation`]).
     generation: u64,
     layout: Arc<Layout>,
+}
+
+/// Active VRAM dirty-page bitmaps `(vram, ram)` for the submission about to run
+/// (`VICTORY_VRAM_SHADOW_MB > 0`, Marvisak PR #3312).
+static ACTIVE_BITMAPS: Mutex<Vec<(ID3D12Resource, ID3D12Resource)>> = Mutex::new(Vec::new());
+
+const BITMAP_BYTES: u64 = (((CAPACITY + 1) * BLOCK) / 8).next_multiple_of(256) as u64;
+
+fn zeros_upload() -> Option<ID3D12Resource> {
+    static ZEROS: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    ZEROS
+        .get_or_init(|| {
+            let (buf, data) = crate::host::host()?.upload_buffer(BITMAP_BYTES)?;
+            // SAFETY: mapped upload buffer of `BITMAP_BYTES`.
+            unsafe { std::ptr::write_bytes(data, 0, BITMAP_BYTES as usize) };
+            Some(buf)
+        })
+        .clone()
+}
+
+pub(crate) fn queue_active_bitmap(vram: ID3D12Resource, ram: ID3D12Resource) {
+    ACTIVE_BITMAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((vram, ram));
+}
+
+pub(crate) fn needs_vram_pre() -> bool {
+    if !crate::host::vram_shadow_enabled() {
+        return false;
+    }
+    !ACTIVE_BITMAPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || shared().iter().any(|(_, s)| s.dirty && s.vram.is_some())
+}
+
+pub(crate) fn needs_vram_post() -> bool {
+    if !crate::host::vram_shadow_enabled() {
+        return false;
+    }
+    !ACTIVE_BITMAPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+pub(crate) fn sync_vram_pre(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) {
+    let bytes = (LEVEL1 + (CAPACITY + 1) * BLOCK * 2) as u64 * 4;
+    for (_, s) in shared().iter_mut() {
+        if s.dirty {
+            s.dirty = false;
+            if let Some(vram) = &s.vram {
+                // SAFETY: live table buffers of `bytes`.
+                unsafe { list.CopyBufferRegion(vram, 0, &s.table, 0, bytes) };
+            }
+        }
+    }
+    if let Some(zeros) = zeros_upload() {
+        let active = ACTIVE_BITMAPS.lock().unwrap_or_else(|e| e.into_inner());
+        for (vram, _) in active.iter() {
+            // SAFETY: live buffers of `BITMAP_BYTES`.
+            unsafe { list.CopyBufferRegion(vram, 0, &zeros, 0, BITMAP_BYTES) };
+        }
+    }
+}
+
+pub(crate) fn sync_vram_post(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) {
+    let mut active = ACTIVE_BITMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    for (vram, ram) in active.drain(..) {
+        // SAFETY: live buffers of `BITMAP_BYTES`.
+        unsafe { list.CopyBufferRegion(&ram, 0, &vram, 0, BITMAP_BYTES) };
+    }
 }
 
 // SAFETY: `data` is the persistent mapping of `table`, written only under
@@ -352,15 +422,21 @@ impl Shared {
     /// submission that uses it).
     fn new(heap: &HostHeap) -> Option<Shared> {
         let bytes = (LEVEL1 + (CAPACITY + 1) * BLOCK * 2) as u64 * 4;
-        let (table, data) = crate::host::host()?.upload_buffer(bytes)?;
+        let h = crate::host::host()?;
+        let (table, data) = h.upload_buffer(bytes)?;
         crate::host::name(&table, || "title memory page table".into());
         let null = heap.pair()?;
         heap.raw_pair_at(null, None, 0);
+        let vram = (h.vram_shadow_budget() > 0 && crate::host::admit_local_vram(bytes, true))
+            .then(|| h.default_uav_buffer(bytes))
+            .flatten();
         // SAFETY: a live buffer.
-        let gpu = unsafe { table.GetGPUVirtualAddress() };
+        let gpu = unsafe { vram.as_ref().unwrap_or(&table).GetGPUVirtualAddress() };
         Some(Shared {
             host: std::ptr::from_ref(heap) as usize,
             table,
+            vram,
+            dirty: false,
             data: data as usize,
             gpu,
             null,
@@ -375,6 +451,7 @@ impl Shared {
     /// back, the table rewritten. Only while no submission runs (the GPU
     /// reads the table and the views).
     fn rewrite(&mut self, heap: &HostHeap, now: u64) {
+        self.dirty = true;
         let copies = crate::shadow::all();
         let live: HashSet<usize> = copies.iter().map(|c| Arc::as_ptr(c) as usize).collect();
         self.pairs.retain(|copy, &mut slot| {
@@ -468,27 +545,36 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         let mut shared = shared();
         let host = std::ptr::from_ref(heap) as usize;
         if let Some((_, s)) = shared.iter().find(|(k, s)| *k == key && s.host == host) {
-            list.keep(&s.table);
+            list.keep(s.vram.as_ref().unwrap_or(&s.table));
             return Some(s.gpu);
         }
         // A released heap's table goes with it (lists that name it hold it).
         shared.retain(|(k, _)| *k != key);
         let s = Shared::new(heap)?;
-        list.keep(&s.table);
+        list.keep(s.vram.as_ref().unwrap_or(&s.table));
         let gpu = s.gpu;
         shared.push((key, s));
         Some(gpu)
     })
     .flatten()?;
     let bits = (CAPACITY + 1) * BLOCK;
-    let (bitmap, data) = crate::host::host()?.shared_buffer((bits / 8).next_multiple_of(256) as u64)?;
+    let h = crate::host::host()?;
+    let (bitmap, data) = h.shared_buffer(BITMAP_BYTES)?;
     crate::host::name(&bitmap, || "title memory written pages".into());
     let words = bits / 32;
     // SAFETY: our mapped buffer of at least `words` dwords.
     unsafe { std::ptr::write_bytes(data.cast::<u32>(), 0, words) };
+    let vram_bitmap = (h.vram_shadow_budget() > 0 && crate::host::admit_local_vram(BITMAP_BYTES, true))
+        .then(|| h.default_uav_buffer(BITMAP_BYTES))
+        .flatten();
     // SAFETY: a live buffer.
-    let dirty = unsafe { bitmap.GetGPUVirtualAddress() };
+    let dirty = unsafe { vram_bitmap.as_ref().unwrap_or(&bitmap).GetGPUVirtualAddress() };
     list.keep(&bitmap);
+    if let Some(vram) = vram_bitmap {
+        list.keep(&vram);
+        let ram = bitmap.clone();
+        list.defer_host(move || queue_active_bitmap(vram.clone(), ram.clone()));
+    }
     list.defer_memory(key);
     let precise: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
     let byte_for_byte = precise.clone();

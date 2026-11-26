@@ -141,6 +141,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             }
             account().submissions += 1;
         }
+        crate::descriptor::note_submit_round();
         if lane_active() {
             wake_async(Why::Submission);
         } else {
@@ -416,6 +417,9 @@ fn async_worker_loop() {
                         ..
                     } => {
                         let seg_count = segments.len() as u32;
+                        if !waited.is_empty() {
+                            crate::descriptor::note_wait_met_round();
+                        }
                         host.execute_segments(segments, true);
                         let mut a = account();
                         a.pump += check_elapsed;

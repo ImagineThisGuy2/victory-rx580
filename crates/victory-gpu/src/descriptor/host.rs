@@ -1209,16 +1209,132 @@ impl HostHeap {
             let _ = looked;
             s
         };
+        let short_mode = super::mirror_fast_mode() & 2 != 0 && !self.sampler;
         if stale.len() >= 64 {
-            crate::texture::in_parallel(stale.len(), |k| {
-                let i = stale[k];
-                self.mirror(i, start + u64::from(i) * step, false);
-            });
+            if short_mode {
+                let chunks: Vec<&[u32]> = stale.chunks(64).collect();
+                crate::texture::in_parallel(chunks.len(), |c| {
+                    self.mirror_batch_short(chunks[c], start, step);
+                });
+            } else {
+                crate::texture::in_parallel(stale.len(), |k| {
+                    let i = stale[k];
+                    self.mirror(i, start + u64::from(i) * step, false);
+                });
+            }
+        } else if short_mode && stale.len() >= 8 {
+            self.mirror_batch_short(&stale, start, step);
         } else {
             for i in stale {
                 self.mirror(i, start + u64::from(i) * step, false);
             }
         }
+    }
+
+    /// `VICTORY_MIRROR_FAST=short|all` (ka1 59b827e0): within a batch of stale
+    /// slots, caches `(View, Prepared)` per `(generation << 32 | view_id)`
+    /// record key (valid while `shadow::generation()` is unchanged) so repeated
+    /// identical buffer/texture views skip redundant `VIEWS` and `shadow::find`
+    /// lookups.
+    fn mirror_batch_short(&self, stale: &[u32], start: u64, step: u64) {
+        let mut cache: std::collections::HashMap<u64, (View, Prepared)> =
+            std::collections::HashMap::new();
+        let mut buf_gen = crate::shadow::generation();
+        let mut hits = 0u64;
+        for &i in stale {
+            let handle = start + u64::from(i) * step;
+            let now_gen = crate::shadow::generation();
+            if now_gen != buf_gen {
+                cache.clear();
+                buf_gen = now_gen;
+            }
+            // SAFETY: the handle is a descriptor slot in title memory.
+            let [tag, id, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            let key = u64::from(generation) << 32 | u64::from(id);
+            if tag == VIEW_TAG
+                && key != 0
+                && let Some((view, prepared)) = cache.get(&key)
+            {
+                hits += 1;
+                let _ = self.mirror_with_prepared(i, handle, [tag, id, generation], view.clone(), prepared.clone());
+                continue;
+            }
+            if let Some((view, prepared, _)) = self.mirror_ex(i, handle, false)
+                && tag == VIEW_TAG
+                && key != 0
+                && !is_placed_texture(&view)
+            {
+                cache.insert(key, (view, prepared));
+            }
+        }
+        if hits > 0 {
+            MIRROR_SHORT_HITS.fetch_add(hits, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Mirrors slot `index` (`for_draw = false`) reusing an already-resolved
+    /// `(view, prepared)` from `mirror_batch_short`.
+    fn mirror_with_prepared(
+        &self,
+        index: u32,
+        handle: u64,
+        record: [u32; 3],
+        view: View,
+        prepared: Prepared,
+    ) -> Option<()> {
+        if index >= self.count {
+            return None;
+        }
+        let [tag, i, generation] = record;
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if self.made_load(index) == key {
+            return Some(());
+        }
+        let _guard = self.slot_lock(index);
+        // SAFETY: descriptor slot in title memory.
+        if unsafe { (handle as *const [u32; 3]).read_unaligned() } != [tag, i, generation] {
+            drop(_guard);
+            let _ = self.mirror_ex(index, handle, false);
+            return Some(());
+        }
+        if self.made_load(index) == key {
+            return Some(());
+        }
+        let hold_neutral = !self.sampler && show_after() && needs_upload_prepared(&view, &prepared);
+        self.made_fast_set(index, 0);
+        self.set_stride(index, Some(&view));
+        self.note_address(index, Some(&view));
+        self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
+        let (kept, mark) = if hold_neutral {
+            (None, None)
+        } else {
+            make_marked_prepared(&view, &prepared, self.cpu(index))
+        };
+        self.set_mark(index, mark);
+        if kept.is_none() && !self.sampler {
+            if show_after() && hold_neutral {
+                neutral_for(&view, self.cpu(index));
+            } else {
+                null_for(&view, self.cpu(index));
+            }
+        }
+        let kept_ok = kept.is_some();
+        if !self.sampler {
+            let seen = seen_from_prepared(&view, &prepared, kept_ok || hold_neutral);
+            self.viewed.set_seen(index, seen);
+        }
+        let kept_res = kept.flatten();
+        let has_kept = kept_res.is_some();
+        self.keep(index, kept_res);
+        if !hold_neutral && (self.sampler || !is_texture(&view) || has_kept) {
+            self.made_fast_set(index, key);
+        }
+        if hold_neutral {
+            SHOW_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut pending = self.pending_show.lock().unwrap_or_else(|e| e.into_inner());
+            pending.push((index, handle, key));
+        }
+        Some(())
     }
 
     fn tabled_lately(&self, index: u32, now_stamp: u16) -> bool {
@@ -2089,6 +2205,13 @@ static REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 /// Pre-resolved host backing resource for a [`View`], created once in
 /// [`prepare`] outside the slot lock and reused across [`make_marked_prepared`],
 /// `Viewed::set_seen`, and `draw::readable_prepared`.
+static MIRROR_SHORT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn take_mirror_short_hits() -> u64 {
+    MIRROR_SHORT_HITS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone)]
 pub(crate) enum Prepared {
     None,
     /// Resolved buffer copy: `(shadow, own_exact, title_start, len)`.

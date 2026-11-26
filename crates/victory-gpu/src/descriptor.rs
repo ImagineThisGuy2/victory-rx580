@@ -7,6 +7,9 @@
 //! leaves room for whatever stride a title assumes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
@@ -180,8 +183,10 @@ fn mirror(handle: u64) {
 /// heap at indices in their data, where a slot never mirrored reads nothing.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    let t0 = std::time::Instant::now();
     // Read-held throughout: a heap is not dropped while its slots are made.
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut work: Vec<(&host::HostHeap, Vec<(usize, usize)>, u64, u64, u32)> = Vec::new();
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -199,9 +204,251 @@ pub(crate) fn sync_heaps() {
             }
         }
         if !pages.is_empty() {
-            host.sync_pages(&pages, start, step, heap.desc.count);
+            work.push((host, pages, start, step, heap.desc.count));
         }
     }
+    if mirror_fast_mode() & 1 != 0 && work.len() >= 2 {
+        // `VICTORY_MIRROR_FAST=heaps|all` (ka1 59b827e0): mirror changed heaps
+        // in parallel (largest heap on calling thread, others >= 4 pages on
+        // scoped worker threads).
+        work.sort_by_key(|w| std::cmp::Reverse(w.1.len()));
+        let mut parallel_count = 0u64;
+        std::thread::scope(|s| {
+            let (first, rest) = work.split_first().unwrap();
+            let mut small = Vec::new();
+            for item in rest {
+                if item.1.len() >= 4 {
+                    parallel_count += 1;
+                    s.spawn(move || {
+                        item.0.sync_pages(&item.1, item.2, item.3, item.4);
+                    });
+                } else {
+                    small.push(item);
+                }
+            }
+            first.0.sync_pages(&first.1, first.2, first.3, first.4);
+            for item in small {
+                item.0.sync_pages(&item.1, item.2, item.3, item.4);
+            }
+        });
+        if parallel_count > 0 {
+            G2_SYNC_STATS[4].fetch_add(parallel_count, Ordering::Relaxed);
+        }
+    } else {
+        for (host, pages, start, step, count) in work {
+            host.sync_pages(&pages, start, step, count);
+        }
+    }
+    G2_SYNC_STATS[5].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Group 2 heap-sync / port-journal counters:
+/// 0: port_journal wait ns, 1: early rounds, 2: late rounds, 3: submit rounds asked,
+/// 4: mirror_fast parallel heaps, 5: sync_heaps total us.
+#[cfg(windows)]
+static G2_SYNC_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+#[cfg(windows)]
+pub(crate) fn take_g2_sync_stats() -> [u64; 6] {
+    std::array::from_fn(|i| G2_SYNC_STATS[i].swap(0, Ordering::Relaxed))
+}
+
+#[cfg(windows)]
+pub(crate) fn port_journal_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::port_journal()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_JOURNAL").is_some_and(|v| v == "1"))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn mirror_fast_mode() -> u32 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::mirror_fast()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("VICTORY_MIRROR_FAST").as_deref() {
+            Ok("1" | "heaps" | "on" | "true") => 1,
+            Ok("short") => 2,
+            Ok("all" | "both" | "3") => 3,
+            _ => 0,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background heap-sync worker (`VICTORY_PORT_JOURNAL=1`, adapted from
+// avatarmanz Renderer Port 7 / patch 4): starts a sync round when the title
+// submits so it runs while the submission waits behind the previous GPU work.
+
+#[cfg(windows)]
+static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
+#[cfg(windows)]
+static SYNC_WORKER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static SUBMIT_ROUND: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static PREP_FLOOR: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn ensure_sync_worker() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-heaps".into())
+            .spawn(|| {
+                loop {
+                    let round = {
+                        let mut g = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while g.0 <= g.1 {
+                            g = SYNC_ROUNDS.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        g.1 + 1
+                    };
+                    sync_heaps();
+                    let mut g = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                    g.1 = round;
+                    drop(g);
+                    SYNC_ROUNDS.1.notify_all();
+                }
+            });
+        SYNC_WORKER_STARTED.store(true, Ordering::Release);
+    });
+}
+
+/// Pure round-selection rule from avatarmanz Port 7: returns `(round, ask)`
+/// for a round guaranteed to begin strictly after this call.
+#[cfg(windows)]
+fn round_after(asked: u64, done: u64) -> (u64, bool) {
+    if asked >= done + 2 {
+        (asked, false)
+    } else {
+        (asked + 1, true)
+    }
+}
+
+/// Requests a background heap-sync round that begins after now.
+#[cfg(windows)]
+pub(crate) fn round_after_now() -> u64 {
+    ensure_sync_worker();
+    let mut g = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (round, ask) = round_after(g.0, g.1);
+    if ask {
+        g.0 = round;
+        drop(g);
+        SYNC_ROUNDS.1.notify_all();
+        G2_SYNC_STATS[3].fetch_add(1, Ordering::Relaxed);
+    }
+    round
+}
+
+/// Called at title `ExecuteCommandLists` when `port_journal=1` so heap sync
+/// overlaps GPU work already in flight.
+#[cfg(windows)]
+pub(crate) fn note_submit_round() {
+    if !port_journal_on() {
+        return;
+    }
+    let r = round_after_now();
+    SUBMIT_ROUND.fetch_max(r, Ordering::AcqRel);
+}
+
+/// Called when a queue wait was just met before running a piece.
+#[cfg(windows)]
+pub(crate) fn note_wait_met_round() {
+    if !port_journal_on() {
+        return;
+    }
+    let r = round_after_now();
+    SUBMIT_ROUND.fetch_max(r, Ordering::AcqRel);
+}
+
+/// Whether `[at, at + len)` overlaps any shader-visible descriptor heap.
+#[cfg(windows)]
+pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let (from, to) = (at as u64, (at as u64).saturating_add(len as u64));
+    SHADER_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(start, end, _)| from < end && start < to)
+}
+
+/// Raised when a submission prep step writes into a shader-visible heap.
+#[cfg(windows)]
+pub(crate) fn prep_wrote_heap(at: usize, len: usize) {
+    if !SYNC_WORKER_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    if in_shader_heap(at, len) {
+        prep_wrote_any();
+    }
+}
+
+/// Raised when a `Step::Run` callback may have written into any heap.
+#[cfg(windows)]
+pub(crate) fn prep_wrote_any() {
+    if !SYNC_WORKER_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    let g = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let next = g.0 + 1;
+    drop(g);
+    PREP_FLOOR.fetch_max(next, Ordering::AcqRel);
+}
+
+/// Runs or waits for the heap sync needed by the current submission.
+#[cfg(windows)]
+pub(crate) fn sync_heaps_for_submission() {
+    if !port_journal_on() {
+        sync_heaps();
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    ensure_sync_worker();
+    let need = SUBMIT_ROUND
+        .load(Ordering::Acquire)
+        .max(PREP_FLOOR.load(Ordering::Acquire));
+    let target = {
+        let mut g = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (target, late) = if need == 0 {
+            let (r, ask) = round_after(g.0, g.1);
+            if ask {
+                g.0 = r;
+            }
+            (r, true)
+        } else if g.0 < need {
+            g.0 = need;
+            (need, true)
+        } else {
+            (need, false)
+        };
+        if late {
+            G2_SYNC_STATS[2].fetch_add(1, Ordering::Relaxed);
+            SYNC_ROUNDS.1.notify_all();
+        } else {
+            G2_SYNC_STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        while g.1 < target {
+            g = SYNC_ROUNDS.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        target
+    };
+    let _ = target;
+    G2_SYNC_STATS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 /// Makes the views of slots `slots` that were left null (textures the title

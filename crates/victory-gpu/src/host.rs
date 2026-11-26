@@ -349,6 +349,10 @@ fn land_worker_loop() {
                     .into_iter()
                     .chain(flight.segments.iter().map(|s| &**s))
                     .collect();
+                if vram_shadow_enabled() {
+                    let mut sub = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                    host.readback_vram_for_runs(&runs, &mut sub);
+                }
                 host.finish_submission(&runs, flight.batch, flight.heaps);
             }
             drop(flight.uploads);
@@ -1117,6 +1121,14 @@ pub(crate) mod tests {
     }
 }
 
+/// A list's buffer of clamped indirect arguments, with its width, and whether
+/// an execution left it readable as arguments (`COMMON` otherwise; Marvisak PR #3307).
+#[derive(Default)]
+struct Arguments {
+    buffer: Option<(ID3D12Resource, u64)>,
+    readable: bool,
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     /// Replaced on reset when large or after [`allocator_renew_every`] resets,
@@ -1175,7 +1187,9 @@ pub(crate) struct HostList {
     budget: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// Clamped indirect arguments (`crate::indirect`), reused by each
     /// execution in turn; replaced by a bigger one when too small.
-    arguments: Mutex<Option<ID3D12Resource>>,
+    arguments: Mutex<Arguments>,
+    /// The host pipeline last kept by [`HostList::holds_pipeline`] (Marvisak PR #3307).
+    kept_pipeline: std::sync::atomic::AtomicUsize,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -1813,7 +1827,8 @@ impl Host {
                 pipelines: Mutex::default(),
                 id,
                 budget: OnceLock::new(),
-                arguments: Mutex::new(None),
+                arguments: Mutex::default(),
+                kept_pipeline: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -1954,7 +1969,7 @@ impl Host {
         crate::shadow::let_go_idle();
         #[cfg(feature = "diagnostics")]
         let syncing = crate::watch::Timed(Instant::now(), crate::copystat::C::SyncHeapsUs);
-        crate::descriptor::sync_heaps();
+        crate::descriptor::sync_heaps_for_submission();
         crate::shadow::flush_forgotten();
         #[cfg(feature = "diagnostics")]
         drop(syncing);
@@ -2023,6 +2038,10 @@ impl Host {
         }
         drop(seg_refs);
         batch.flush();
+        if vram_shadow_enabled() {
+            let vram_uploads = crate::shadow::take_vram_uploads();
+            self.upload_vram_copies(&vram_uploads, &mut submitted);
+        }
         let prepared = Instant::now();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -2085,7 +2104,7 @@ impl Host {
         // heaps' views are brought up to date below.
         #[cfg(feature = "diagnostics")]
         let syncing = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SyncHeapsUs);
-        crate::descriptor::sync_heaps();
+        crate::descriptor::sync_heaps_for_submission();
         // Clear read-mark bits for slots forgotten during sync/evict BEFORE
         // the GPU runs, so marks set BY this submission survive to `take_reads`.
         crate::shadow::flush_forgotten();
@@ -2168,6 +2187,10 @@ impl Host {
             lists.push(list.list.cast().ok());
         }
         batch.flush();
+        if vram_shadow_enabled() {
+            let vram_uploads = crate::shadow::take_vram_uploads();
+            self.upload_vram_copies(&vram_uploads, &mut submitted);
+        }
         let prepared = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::FaultsPrep, crate::copystat::page_faults().saturating_sub(faults));
@@ -2234,6 +2257,9 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        if vram_shadow_enabled() {
+            self.readback_vram_for_runs(runs, &mut submitted);
+        }
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -2677,6 +2703,22 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        // The argument buffer left readable as arguments (`VICTORY_INDIRECT_KEEP_READABLE=1`,
+        // Marvisak PR #3307): back to COMMON once at list close.
+        let mut arguments = self.arguments.lock().unwrap_or_else(|e| e.into_inner());
+        if let (true, Some((buffer, _))) =
+            (std::mem::take(&mut arguments.readable), &arguments.buffer)
+        {
+            // SAFETY: an open list and a live buffer, in `INDIRECT_ARGUMENT`.
+            unsafe {
+                self.list.ResourceBarrier(&[transition(
+                    buffer,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )])
+            };
+        }
+        drop(arguments);
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -2721,6 +2763,11 @@ impl HostList {
         self.list.clear();
         self.detached.store(false, Ordering::Relaxed);
         self.state_epoch.fetch_add(1, Ordering::Relaxed);
+        self.arguments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .readable = false;
+        self.kept_pipeline.store(0, Ordering::Relaxed);
         *self.deferred() = Deferred::default();
         let states_len = {
             let mut s = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -3415,21 +3462,54 @@ impl HostList {
         Some(unsafe { buffer.GetGPUVirtualAddress() })
     }
 
-    /// The list's argument buffer, at least `bytes` long, common between
-    /// its uses (`crate::indirect`).
-    pub(crate) fn arguments(&self, bytes: u64) -> Option<ID3D12Resource> {
+    /// The list's argument buffer, at least `bytes` long, and the state it is
+    /// in (`COMMON`, or `INDIRECT_ARGUMENT` when `keep_readable` left it
+    /// readable from the execution before; Marvisak PR #3307).
+    pub(crate) fn arguments(
+        &self,
+        bytes: u64,
+        keep_readable: bool,
+    ) -> Option<(ID3D12Resource, D3D12_RESOURCE_STATES)> {
         let mut arguments = self.arguments.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a plain query on a live buffer.
-        if let Some(b) = arguments.as_ref().filter(|b| unsafe { b.GetDesc() }.Width >= bytes) {
-            return Some(b.clone());
+        let state = if arguments.readable {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        if let Some((b, _)) = arguments
+            .buffer
+            .as_ref()
+            .filter(|(_, width)| *width >= bytes)
+        {
+            let b = b.clone();
+            arguments.readable = keep_readable;
+            return Some((b, state));
         }
-        let (made, _) = host()?.shared_buffer(bytes.next_power_of_two().max(1 << 16))?;
+        let width = bytes.next_power_of_two().max(1 << 16);
+        let (made, _) = host()?.shared_buffer(width)?;
         name(&made, || "indirect arguments".into());
-        // Commands recorded earlier may still name the smaller one.
-        if let Some(old) = arguments.replace(made.clone()) {
+        // Commands recorded earlier may still name the smaller one: transition
+        // it back to COMMON before retiring it.
+        if let Some((old, _)) = arguments.buffer.replace((made.clone(), width)) {
+            if arguments.readable {
+                // SAFETY: an open list and a live buffer in `INDIRECT_ARGUMENT`.
+                unsafe {
+                    self.list.ResourceBarrier(&[transition(
+                        &old,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )])
+                };
+            }
             self.keep(&old);
         }
-        Some(made)
+        arguments.readable = keep_readable;
+        Some((made, D3D12_RESOURCE_STATE_COMMON))
+    }
+
+    /// Whether this list already kept `pipeline` since its reset (Marvisak PR #3307).
+    pub(crate) fn holds_pipeline(&self, pipeline: usize) -> bool {
+        self.kept_pipeline.swap(pipeline, Ordering::Relaxed) == pipeline
     }
 
     /// Keeps `object` alive until the list is reset (deduplicated per raw
@@ -3506,6 +3586,7 @@ impl HostList {
                         add(C::CopyBytes, len as u64);
                     }
                     batch.title_written();
+                    crate::descriptor::prep_wrote_heap(dst, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     len
                 }
@@ -3515,6 +3596,7 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
+                    crate::descriptor::prep_wrote_heap(dst, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     len
                 }
@@ -3530,6 +3612,7 @@ impl HostList {
                 Step::Run(work) | Step::Host(work) => {
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
+                        crate::descriptor::prep_wrote_any();
                     }
                     work();
                     #[cfg(feature = "diagnostics")]
@@ -3579,6 +3662,105 @@ impl HostList {
 /// title memory asks for every copy whole. What the title's threads write
 /// meanwhile is for later submissions (on the console it would race the
 /// GPU).
+/// Group 2 `Batch::flush` counters: `[parallel_flushes, total_flush_us]`.
+static G2_FLUSH_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn parallel_flush_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::parallel_flush()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_FLUSH").is_some_and(|v| v == "1"))
+    }
+}
+
+/// Startup-only VRAM shadow budget in MiB (`VICTORY_VRAM_SHADOW_MB`, default 0 = off).
+pub(crate) fn vram_shadow_mb() -> u64 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::vram_shadow_mb()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static MB: OnceLock<u64> = OnceLock::new();
+        *MB.get_or_init(|| {
+            std::env::var("VICTORY_VRAM_SHADOW_MB")
+                .ok()
+                .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                    "0" | "off" | "false" => Some(0),
+                    "1" | "on" | "true" => Some(512),
+                    s => s.parse::<u64>().ok().filter(|&n| n <= 65_536),
+                })
+                .unwrap_or(0)
+        })
+    }
+}
+
+pub(crate) fn vram_shadow_enabled() -> bool {
+    vram_shadow_mb() > 0
+}
+
+/// Live-safe local VRAM admission reserve in MiB (`VICTORY_VRAM_GATE`, default 0 = off).
+pub(crate) fn vram_gate_mb() -> u64 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::vram_gate_mb()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static MB: OnceLock<u64> = OnceLock::new();
+        *MB.get_or_init(|| {
+            std::env::var("VICTORY_VRAM_GATE")
+                .ok()
+                .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                    "0" | "off" | "false" => Some(0),
+                    "1" | "on" | "true" => Some(1024),
+                    s => s.parse::<u64>().ok().filter(|&n| n <= 65_536),
+                })
+                .unwrap_or(0)
+        })
+    }
+}
+
+/// Group 3 VRAM shadow & gate counters:
+/// 0: upload bytes, 1: readback bytes, 2: upload us, 3: readback us, 4: gate denied.
+static G3_VRAM_STATS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Gates optional local VRAM growth against `budget - reserve` (`VICTORY_VRAM_GATE`,
+/// adapted from iLucasRT/VInAMD PR #1). Always returns `true` when disabled (`0`).
+pub(crate) fn admit_local_vram(bytes: u64, speculative: bool) -> bool {
+    let reserve_mb = vram_gate_mb();
+    if reserve_mb == 0 {
+        return true;
+    }
+    let Some([(used_mb, budget_mb), _]) = video_memory() else {
+        return true;
+    };
+    if budget_mb <= 0.0 {
+        return true;
+    }
+    let budget = (budget_mb * 1e6) as u64;
+    let used = (used_mb * 1e6) as u64;
+    let reserve = reserve_mb << 20;
+    let ceiling = budget.saturating_sub(reserve);
+    let extra = if speculative && reserve_mb >= 1024 {
+        512 << 20
+    } else {
+        0
+    };
+    let limit = ceiling.saturating_sub(extra);
+    let ok = used.saturating_add(bytes) <= limit;
+    if !ok {
+        G3_VRAM_STATS[4].fetch_add(1, Ordering::Relaxed);
+    }
+    ok
+}
+
 #[derive(Default)]
 struct Batch {
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -3621,15 +3803,22 @@ impl Batch {
 
     /// Does the refreshes; returns the bytes copied.
     fn flush(&mut self) -> usize {
+        let flush_started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
-        let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::FlushUs);
+        let _timed = crate::watch::Timed(flush_started, crate::copystat::C::FlushUs);
         self.pending.clear();
         let items: Vec<_> = self.refreshes.drain(..).collect();
         if items.is_empty() {
             return 0;
         }
         let total_span: usize = items.iter().map(|&(_, f, t)| t.saturating_sub(f)).sum();
-        let results: Vec<(usize, u64)> = if items.len() >= 4 && total_span >= (256 << 10) {
+        let run_par = if parallel_flush_on() {
+            items.len() >= 2
+        } else {
+            items.len() >= 4 && total_span >= (256 << 10)
+        };
+        let results: Vec<(usize, u64)> = if run_par {
+            G2_FLUSH_STATS[0].fetch_add(1, Ordering::Relaxed);
             // Every item names a distinct `Arc<Shadow>` (merged by `pending`),
             // so their host mappings and per-shadow state are strictly disjoint.
             let out: Vec<Mutex<(usize, u64)>> =
@@ -3654,6 +3843,7 @@ impl Batch {
                 })
                 .collect()
         };
+        G2_FLUSH_STATS[1].fetch_add(flush_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         let mut total = 0;
         for ((shadow, from, to), (copied, us)) in items.into_iter().zip(results) {
             #[cfg(feature = "diagnostics")]
@@ -3936,9 +4126,62 @@ impl Host {
         buffer
     }
 
-    /// A buffer in the upload heap, mapped for writing.
+    /// Whether the host adapter uses unified memory architecture (APUs, WARP).
+    pub(crate) fn is_uma(&self) -> bool {
+        static UMA: OnceLock<bool> = OnceLock::new();
+        *UMA.get_or_init(|| {
+            let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+            // SAFETY: valid D3D12 feature query.
+            unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_ARCHITECTURE,
+                    (&raw mut arch).cast(),
+                    size_of_val(&arch) as u32,
+                )
+            }
+            .is_ok()
+                && arch.UMA.as_bool()
+        })
+    }
+
+    /// Configured VRAM budget (bytes) for hot shadow buffers on discrete GPUs
+    /// (`VICTORY_VRAM_SHADOW_MB`, default `0` = off; Marvisak PR #3312 + cap).
+    pub(crate) fn vram_shadow_budget(&self) -> u64 {
+        let cap_mb = vram_shadow_mb();
+        if cap_mb == 0 || self.is_uma() {
+            return 0;
+        }
+        let cap = cap_mb << 20;
+        if let Some([(_, budget_mb), _]) = video_memory()
+            && budget_mb > 0.0
+        {
+            let quarter = ((budget_mb * 1_000_000.0) as u64) / 4;
+            return cap.min(quarter.max(64 << 20));
+        }
+        cap
+    }
+
     /// A GPU-only buffer of `size` bytes in the copy-destination state.
     pub(crate) fn default_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.default_buffer_with(size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)
+    }
+
+    /// A GPU-only buffer of `size` bytes with unordered-access support in the
+    /// common state (Marvisak PR #3312).
+    pub(crate) fn default_uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.default_buffer_with(
+            size,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        )
+    }
+
+    fn default_buffer_with(
+        &self,
+        size: u64,
+        flags: D3D12_RESOURCE_FLAGS,
+        state: D3D12_RESOURCE_STATES,
+    ) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -3951,6 +4194,7 @@ impl Host {
             MipLevels: 1,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
@@ -3960,12 +4204,263 @@ impl Host {
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
+                state,
                 None,
                 &mut buffer,
             )
         };
         made.ok().and(buffer)
+    }
+
+    /// Streams dirty CPU shadow ranges into VRAM via a reusable 64 MiB upload ring
+    /// and syncs dirty page-table/bitmap metadata before GPU lists run (PR #3312).
+    fn upload_vram_copies(&self, uploads: &[crate::shadow::VramCopy], submitted: &mut u64) {
+        if uploads.is_empty() && !crate::memory::needs_vram_pre() && !crate::shadow::has_vram_bitmaps() {
+            return;
+        }
+        let t0 = Instant::now();
+        const RING_BYTES: u64 = 64 << 20;
+        static RING: Mutex<Option<(ID3D12Resource, usize)>> = Mutex::new(None);
+        let (ring_buf, ring_ptr) = {
+            let mut guard = RING.lock().unwrap_or_else(|e| e.into_inner());
+            let (buf, ptr) = guard.get_or_insert_with(|| {
+                let (b, p) = self.upload_buffer(RING_BYTES).expect("vram upload ring");
+                (b, p as usize)
+            });
+            (buf.clone(), *ptr as *mut u8)
+        };
+        let mut offset = 0u64;
+        let mut bytes_total = 0u64;
+        let mut batch: Vec<(ID3D12Resource, u64, u64, u64)> = Vec::new();
+        let flush = |batch: &mut Vec<(ID3D12Resource, u64, u64, u64)>, submitted: &mut u64, sync_meta: bool, wait: bool| {
+            if batch.is_empty() && !sync_meta {
+                return;
+            }
+            let fence_val = wait.then(|| {
+                *submitted += 1;
+                *submitted
+            });
+            self.run_copy_list(
+                |list| {
+                    for (dst, dst_off, src_off, len) in batch.iter() {
+                        // SAFETY: valid upload ring and destination VRAM buffer regions.
+                        unsafe { list.CopyBufferRegion(dst, *dst_off, &ring_buf, *src_off, *len) };
+                    }
+                    if sync_meta {
+                        crate::memory::sync_vram_pre(list);
+                        crate::shadow::sync_bitmaps_pre(list);
+                    }
+                },
+                fence_val,
+            );
+            batch.clear();
+        };
+        for u in uploads {
+            bytes_total += u.len;
+            let mut done = 0u64;
+            while done < u.len {
+                let mut avail = RING_BYTES - offset;
+                if avail == 0 {
+                    flush(&mut batch, submitted, false, true);
+                    offset = 0;
+                    avail = RING_BYTES;
+                }
+                let chunk = (u.len - done).min(avail);
+                // SAFETY: `u.src_ptr + done` kept live by `u._cpu`; `ring_ptr + offset` mapped.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (u.src_ptr as *const u8).add(done as usize),
+                        ring_ptr.add(offset as usize),
+                        chunk as usize,
+                    );
+                }
+                batch.push((u.dst.clone(), u.dst_off + done, offset, chunk));
+                offset = (offset + chunk).next_multiple_of(16).min(RING_BYTES);
+                done += chunk;
+            }
+        }
+        flush(&mut batch, submitted, true, false);
+        G3_VRAM_STATS[0].fetch_add(bytes_total, Ordering::Relaxed);
+        G3_VRAM_STATS[2].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// Gathers GPU-written VRAM shadow ranges for `runs` and copies them plus
+    /// VRAM dirty bitmaps back to CPU backing via a reusable 32 MiB readback ring.
+    fn readback_vram_for_runs(&self, runs: &[&HostList], submitted: &mut u64) {
+        let mut seen = std::collections::HashSet::new();
+        let mut reads = Vec::new();
+        for list in runs {
+            for step in &list.deferred().copies {
+                if let Step::GpuWrite(shadow, address, len, _, _) = step
+                    && seen.insert((std::sync::Arc::as_ptr(shadow) as usize, *address, *len))
+                    && let Some((cpu_ptr, base, start, buf_len)) = shadow.vram_readback()
+                {
+                    let s = (*address as u64).max(start);
+                    let e = ((*address + *len) as u64).min(start + buf_len);
+                    if e > s {
+                        let off_in_shadow = s - start;
+                        reads.push((
+                            shadow.buffer.clone(),
+                            base + off_in_shadow,
+                            cpu_ptr + off_in_shadow as usize,
+                            e - s,
+                        ));
+                    }
+                }
+            }
+        }
+        if reads.is_empty() && !crate::memory::needs_vram_post() && !crate::shadow::has_vram_bitmaps() {
+            return;
+        }
+        let t0 = Instant::now();
+        const RING_BYTES: u64 = 32 << 20;
+        static RING: Mutex<Option<(ID3D12Resource, usize)>> = Mutex::new(None);
+        let (ring_buf, ring_ptr) = {
+            let mut guard = RING.lock().unwrap_or_else(|e| e.into_inner());
+            let (buf, ptr) = guard.get_or_insert_with(|| {
+                let (b, p) = self.mapped_buffer(RING_BYTES, true).expect("vram readback ring");
+                (b, p as usize)
+            });
+            (buf.clone(), *ptr as *mut u8)
+        };
+        let mut offset = 0u64;
+        let mut bytes_total = 0u64;
+        let mut batch: Vec<(ID3D12Resource, u64, u64, usize, u64)> = Vec::new();
+        let flush = |batch: &mut Vec<(ID3D12Resource, u64, u64, usize, u64)>, submitted: &mut u64, sync_meta: bool| {
+            *submitted += 1;
+            let fence_val = *submitted;
+            self.run_copy_list(
+                |list| {
+                    for (src, src_off, dst_off, _, len) in batch.iter() {
+                        // SAFETY: valid VRAM buffer and readback ring regions.
+                        unsafe { list.CopyBufferRegion(&ring_buf, *dst_off, src, *src_off, *len) };
+                    }
+                    if sync_meta {
+                        crate::memory::sync_vram_post(list);
+                        crate::shadow::sync_bitmaps_post(list);
+                    }
+                },
+                Some(fence_val),
+            );
+            for (_, _, ring_off, cpu_ptr, len) in batch.drain(..) {
+                // SAFETY: GPU finished writing `ring_buf`; `cpu_ptr` valid for `len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ring_ptr.add(ring_off as usize),
+                        cpu_ptr as *mut u8,
+                        len as usize,
+                    );
+                }
+            }
+        };
+        for (src, src_off, cpu_ptr, total_len) in &reads {
+            bytes_total += *total_len;
+            let mut done = 0u64;
+            while done < *total_len {
+                let mut avail = RING_BYTES - offset;
+                if avail == 0 {
+                    flush(&mut batch, submitted, false);
+                    offset = 0;
+                    avail = RING_BYTES;
+                }
+                let chunk = (*total_len - done).min(avail);
+                batch.push((src.clone(), *src_off + done, offset, *cpu_ptr + done as usize, chunk));
+                offset = (offset + chunk).next_multiple_of(16).min(RING_BYTES);
+                done += chunk;
+            }
+        }
+        flush(&mut batch, submitted, true);
+        G3_VRAM_STATS[1].fetch_add(bytes_total, Ordering::Relaxed);
+        G3_VRAM_STATS[3].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+
+    fn run_copy_list<F: FnOnce(&ID3D12GraphicsCommandList)>(&self, record: F, wait_fence: Option<u64>) {
+        static CMD: Mutex<Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>> = Mutex::new(None);
+        let mut guard = CMD.lock().unwrap_or_else(|e| e.into_inner());
+        let (alloc, list) = guard.get_or_insert_with(|| {
+            // SAFETY: valid D3D12 device creating a direct allocator and closed command list.
+            unsafe {
+                let alloc: ID3D12CommandAllocator = self
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .unwrap();
+                let list: ID3D12GraphicsCommandList = self
+                    .device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .unwrap();
+                let _ = list.Close();
+                (alloc, list)
+            }
+        });
+        // SAFETY: `alloc` and `list` are exclusively held under `CMD`.
+        unsafe {
+            let _ = alloc.Reset();
+            let _ = list.Reset(&*alloc, None);
+            record(list);
+            let _ = list.Close();
+            let cmd: Option<ID3D12CommandList> = list.cast().ok();
+            self.queue.ExecuteCommandLists(&[cmd]);
+            if let Some(fence_val) = wait_fence
+                && self.queue.Signal(&self.fence, fence_val).is_ok()
+                && self.fence.SetEventOnCompletion(fence_val, self.event).is_ok()
+            {
+                WaitForSingleObject(self.event, INFINITE);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn run_test_copy_sync<F: FnOnce(&ID3D12GraphicsCommandList)>(&self, record: F) {
+        // SAFETY: valid D3D12 device creating a test fence.
+        let Ok(fence): windows::core::Result<ID3D12Fence> =
+            (unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) })
+        else {
+            return;
+        };
+        self.run_copy_list(record, None);
+        // SAFETY: valid test fence and host event/queue.
+        unsafe {
+            if self.queue.Signal(&fence, 1).is_ok()
+                && fence.SetEventOnCompletion(1, self.event).is_ok()
+            {
+                WaitForSingleObject(self.event, INFINITE);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_upload_buffer(&self, dst: &ID3D12Resource, dst_off: u64, src: *const u8, len: u64) {
+        let Some((up, ptr)) = self.upload_buffer(len.max(1)) else { return };
+        // SAFETY: `src` valid for `len` bytes; `ptr` mapped.
+        unsafe { std::ptr::copy_nonoverlapping(src, ptr, len as usize) };
+        self.run_test_copy_sync(|list| {
+            // SAFETY: valid test buffer regions.
+            unsafe { list.CopyBufferRegion(dst, dst_off, &up, 0, len) };
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_test_vram_uploads(&self) {
+        let uploads = crate::shadow::take_vram_uploads();
+        if !uploads.is_empty() {
+            let mut dummy = 0u64;
+            if let Ok(mut guard) = self.submitted.try_lock() {
+                self.upload_vram_copies(&uploads, &mut guard);
+            } else {
+                self.upload_vram_copies(&uploads, &mut dummy);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_readback_buffer(&self, src: &ID3D12Resource, src_off: u64, dst: *mut u8, len: u64) {
+        let Some((rb, ptr)) = self.mapped_buffer(len.max(1), true) else { return };
+        self.run_test_copy_sync(|list| {
+            // SAFETY: valid test buffer regions.
+            unsafe { list.CopyBufferRegion(&rb, 0, src, src_off, len) };
+        });
+        // SAFETY: GPU copy finished before fence wait returned.
+        unsafe { std::ptr::copy_nonoverlapping(ptr, dst, len as usize) };
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -4505,6 +5000,60 @@ impl Meter {
                 let mirror_fast = crate::descriptor::host::take_mirror_fast();
                 let (readable_fast, window_hits, window_fills) = crate::draw::take_fast_stats();
                 crate::list::thin::line(copy_frames);
+                // main33 per-group telemetry lines (Group 1 guard, Group 2 submit/prepare, Group 3 RAM/VRAM).
+                crate::watch::log_guard_line(copy_frames);
+                {
+                    let f = copy_frames.max(1.0);
+                    let pf_cnt = G2_FLUSH_STATS[0].swap(0, Ordering::Relaxed);
+                    let pf_us = G2_FLUSH_STATS[1].swap(0, Ordering::Relaxed);
+                    let g2 = crate::descriptor::take_g2_sync_stats();
+                    let mf_short = crate::descriptor::host::take_mirror_short_hits();
+                    let ind_saved = crate::draw::take_indirect_barriers_saved();
+                    let pf_on = crate::live::parallel_flush();
+                    let pj_on = crate::live::port_journal();
+                    let mf_mode = crate::live::mirror_fast();
+                    let ikr_on = crate::live::indirect_keep_readable();
+                    if pf_on || pj_on || mf_mode != 0 || ikr_on || g2[0] > 0 || mf_short > 0 || ind_saved > 0 {
+                        tracing::info!(
+                            "main33_g2_submit: parallel_flush={} ({:.1}/f {:.2}ms) port_journal={} (wait={:.2}ms early={:.1}/f late={:.1}/f asked={:.1}/f) \
+                             mirror_fast={} (heaps_par={:.1}/f short_hits={:.0}/f sync={:.2}ms) indirect_keep_readable={} (barriers_saved={:.0}/f)",
+                            u8::from(pf_on),
+                            pf_cnt as f64 / f,
+                            pf_us as f64 / 1e3 / f,
+                            u8::from(pj_on),
+                            g2[0] as f64 / 1e6 / f,
+                            g2[1] as f64 / f,
+                            g2[2] as f64 / f,
+                            g2[3] as f64 / f,
+                            crate::live::format_mirror_fast(mf_mode),
+                            g2[4] as f64 / f,
+                            mf_short as f64 / f,
+                            g2[5] as f64 / 1e3 / f,
+                            u8::from(ikr_on),
+                            ind_saved as f64 / f,
+                        );
+                    }
+                    let vs_mb = vram_shadow_mb();
+                    let pr_on = crate::live::pool_reclaim();
+                    let vg_mb = vram_gate_mb();
+                    let swept = crate::placement::take_swept_heaps();
+                    let g3: [u64; 5] = std::array::from_fn(|i| G3_VRAM_STATS[i].swap(0, Ordering::Relaxed));
+                    if vs_mb > 0 || pr_on || vg_mb > 0 || swept > 0 || g3.iter().any(|&v| v > 0) {
+                        let (vs_used, vs_cnt) = crate::shadow::vram_shadow_usage();
+                        tracing::info!(
+                            "main33_g3_ram: vram_shadow={:.0}/{vs_mb}MB (copies={vs_cnt} up={:.1}MB/f {:.2}ms rb={:.1}MB/f {:.2}ms) \
+                             pool_reclaim={} (swept={:.1}/f) vram_gate={vg_mb}MB (denied={:.1}/f)",
+                            vs_used as f64 / 1e6,
+                            g3[0] as f64 / 1e6 / f,
+                            g3[2] as f64 / 1e3 / f,
+                            g3[1] as f64 / 1e6 / f,
+                            g3[3] as f64 / 1e3 / f,
+                            u8::from(pr_on),
+                            swept as f64 / f,
+                            g3[4] as f64 / f,
+                        );
+                    }
+                }
                 if jb_in > 0
                     || sip_scanned > 0
                     || skip_tabled > 0
