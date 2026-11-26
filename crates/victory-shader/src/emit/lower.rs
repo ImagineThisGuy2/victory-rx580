@@ -1585,84 +1585,6 @@ impl<'a> Lower<'a> {
         true
     }
 
-    /// Whether the preserved 16-bit half (`keep_high`: bits 16..31; else bits
-    /// 0..15) of a half-register write to `reg` is ignored by every consumer
-    /// (port of 06a8105).
-    fn other_half_dead(&self, inst: &Inst, reg: u8, keep_high: bool) -> bool {
-        let Some(written) = inst.write(Reg::V(reg)) else {
-            return true;
-        };
-        let const_u32 = |op: &Operand| match *op {
-            Operand::Const(k @ 128..=208) => crate::resource::inline(k),
-            Operand::Literal(n) => Some(n),
-            _ => None,
-        };
-        for block in &self.x.p.blocks {
-            if block.phis.iter().any(|phi| phi.args.contains(&written)) {
-                return false;
-            }
-            for u in &block.insts {
-                if !u.reads.iter().any(|&(_, w)| w == written) {
-                    continue;
-                }
-                let Fields::Valu(vu) = &u.fields else {
-                    return false;
-                };
-                for &(r, w) in &u.reads {
-                    if w != written {
-                        continue;
-                    }
-                    let Reg::V(vr) = r else { return false };
-                    let mut matched_slot = false;
-                    for (k, op) in vu.src.iter().enumerate() {
-                        if !matches!(*op, Operand::Vector { reg: sr, .. } if sr == vr) {
-                            continue;
-                        }
-                        matched_slot = true;
-                        let dead = if let Some(sdwa) = vu.sdwa
-                            && k < 2
-                        {
-                            let sel = sdwa.src_sel[k];
-                            if keep_high {
-                                matches!(sel, 0 | 1 | 4)
-                            } else {
-                                matches!(sel, 2 | 3 | 5)
-                            }
-                        } else if matches!(
-                            u.name(),
-                            "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16"
-                        ) && (vu.opsel_hi >> k & 1) != 0
-                        {
-                            let hi = (vu.opsel >> k & 1) != 0;
-                            if keep_high { !hi } else { hi }
-                        } else if u.name() == "v_pack_b32_f16" && k < 2 {
-                            let hi = (vu.opsel >> k & 1) != 0;
-                            if keep_high { !hi } else { hi }
-                        } else if u.name() == "v_and_b32" && k < 2 {
-                            let other = vu.src.get(1 - k).and_then(const_u32);
-                            other.is_some_and(|m| {
-                                if keep_high {
-                                    m & 0xFFFF_0000 == 0
-                                } else {
-                                    m & 0x0000_FFFF == 0
-                                }
-                            })
-                        } else {
-                            false
-                        };
-                        if !dead {
-                            return false;
-                        }
-                    }
-                    if !matched_slot {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
     /// Whether `phi_val` is only read as the preserved-destination operand of
     /// `v_movreld_b32` (a loop-carried dynamically-indexed VGPR array, port of
     /// 06a8105).
@@ -6210,6 +6132,8 @@ impl<'a> Lower<'a> {
                 // When a chained constant left shift discards every bit of the
                 // upper source word, avoid materialising an uninitialised high
                 // register (such as entry barycentric v1 reused for packing).
+                // Only fire when the high word is actually an entry barycentric
+                // so valid shaders stay bit-for-bit unchanged.
                 let x = if name == "v_lshlrev_b64"
                     && v.abs == 0
                     && v.neg == 0
@@ -6217,6 +6141,9 @@ impl<'a> Lower<'a> {
                     && v.dpp.is_none()
                     && let Some(sh) = const_shift
                     && let Some(&Operand::Vector { reg: sreg, .. }) = v.src.get(1)
+                    && inst
+                        .read(Reg::V(sreg + 1))
+                        .is_some_and(|o| self.is_barycentric_input(o))
                     && self.shl64_hi_shifted_out(inst, reg, sh & 63, 8)
                 {
                     self.s.flags |= flags::INT64;
@@ -6681,23 +6608,17 @@ impl<'a> Lower<'a> {
                 };
                 // A high half kept from a value with no DXIL form (a first
                 // interpolation half) stays unknown: only the low half is.
-                // When every consumer ignores the untouched half, keep zero.
-                let keep_high = name != "v_fma_mixhi_f16";
                 let mut unknown = None;
-                let old = if self.other_half_dead(inst, reg, keep_high) {
-                    self.s.m.i32(0)
-                } else {
-                    match inst.read(Reg::V(reg)) {
-                        Some(o) => match self.i32_of(o) {
-                            Ok(x) => x,
-                            Err(w) if name == "v_fma_mixlo_f16" && guard.is_none() => {
-                                unknown = Some(w);
-                                self.s.m.i32(0)
-                            }
-                            Err(w) => return Err(w),
-                        },
-                        None => self.s.m.i32(0),
-                    }
+                let old = match inst.read(Reg::V(reg)) {
+                    Some(o) => match self.i32_of(o) {
+                        Ok(x) => x,
+                        Err(w) if name == "v_fma_mixlo_f16" && guard.is_none() => {
+                            unknown = Some(w);
+                            self.s.m.i32(0)
+                        }
+                        Err(w) => return Err(w),
+                    },
+                    None => self.s.m.i32(0),
                 };
                 let h = self.narrow16(r);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
@@ -8471,13 +8392,9 @@ impl<'a> Lower<'a> {
     /// results keep the register's high half (GFX10).
     fn low_half(&mut self, inst: &Inst, reg: u8, x: V) -> V {
         let c = self.cur;
-        let old = if self.other_half_dead(inst, reg, true) {
-            self.s.m.i32(0)
-        } else {
-            match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
-                Some(Ok(o)) => o,
-                _ => self.s.m.i32(0),
-            }
+        let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+            Some(Ok(o)) => o,
+            _ => self.s.m.i32(0),
         };
         let (high, low) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF));
         let old = self.s.m.bin(c, Bin::And, old, high);
@@ -10664,7 +10581,9 @@ impl<'a> Lower<'a> {
                 } else if must_run {
                     for w in &inst.writes {
                         let kills = match w.0 {
-                            Reg::V(v) => Self::full_vgpr_overwrite(inst, v),
+                            Reg::V(v) if matches!(inst.fields, Fields::Valu(_)) => {
+                                Self::full_vgpr_overwrite(inst, v)
+                            }
                             _ => guard.is_none(),
                         };
                         if kills {
