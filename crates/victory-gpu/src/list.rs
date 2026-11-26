@@ -140,8 +140,23 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
+/// Takes an open host list from [`SPARE`] if available, else creates one.
+#[cfg(windows)]
+fn take_host_list() -> Option<crate::host::HostList> {
+    if let Some(spare) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return Some(spare);
+    }
+    match crate::host::host()?.new_list() {
+        Ok(list) => Some(list),
+        Err(e) => {
+            tracing::warn!(error = %e, "no host command list");
+            None
+        }
+    }
+}
+
 /// The host list a title list's calls record into (its current segment),
-/// if there is a host GPU.
+/// acquired lazily from [`SPARE`] or the host device on first recording.
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
@@ -150,11 +165,30 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
     let k = list.segment.load(std::sync::atomic::Ordering::Relaxed);
-    let hosts = list.hosts.lock().unwrap_or_else(|e| e.into_inner());
-    let current: *const crate::host::HostList = std::sync::Arc::as_ptr(hosts.get(k)?);
+    let mut hosts = list.hosts.lock().unwrap_or_else(|e| e.into_inner());
+    while hosts.len() <= k {
+        hosts.push(std::sync::Arc::new(take_host_list()?));
+    }
+    let current: *const crate::host::HostList = std::sync::Arc::as_ptr(&hosts[k]);
     // SAFETY: the list holds this host list until it is reset or released
     // (an `Arc` does not move it), and the title records into a list from
     // one thread at a time.
+    Some(unsafe { &*current })
+}
+
+/// The current segment if already allocated (used by `close`, so closing an
+/// empty title list does not allocate a host list).
+#[cfg(windows)]
+fn existing_host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    let k = list.segment.load(std::sync::atomic::Ordering::Relaxed);
+    let hosts = list.hosts.lock().unwrap_or_else(|e| e.into_inner());
+    let current: *const crate::host::HostList = std::sync::Arc::as_ptr(hosts.get(k)?);
+    // SAFETY: as in `host_list`.
     Some(unsafe { &*current })
 }
 
@@ -232,17 +266,16 @@ fn wait(this: This, wait: crate::hold::ValueWait) {
     let _ = (this, wait);
 }
 
-/// Moves a title list's recording on to its next host list (made, or one
-/// it held since an earlier recording, reset then): that host list.
+/// Moves a title list's recording on to its next host list (from [`SPARE`]
+/// or newly created): that host list.
 #[cfg(windows)]
 fn next_segment<'a>(this: This) -> Option<&'a crate::host::HostList> {
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
     let k = list.segment.load(std::sync::atomic::Ordering::Relaxed) + 1;
     let mut hosts = list.hosts.lock().unwrap_or_else(|e| e.into_inner());
-    if hosts.len() <= k {
-        let made = crate::host::host()?.new_list().ok()?;
-        hosts.push(std::sync::Arc::new(made));
+    while hosts.len() <= k {
+        hosts.push(std::sync::Arc::new(take_host_list()?));
     }
     list.segment.store(k, std::sync::atomic::Ordering::Relaxed);
     let next: *const crate::host::HostList = std::sync::Arc::as_ptr(&hosts[k]);
@@ -251,39 +284,55 @@ fn next_segment<'a>(this: This) -> Option<&'a crate::host::HostList> {
     Some(unsafe { &*next })
 }
 
-/// After the title list's last submission: its host lists start again,
-/// and a host list a queue still holds (`crate::hold`) is left to the
-/// queue and replaced. The last one left so, which should keep what the
-/// title list owned.
+/// After the title list's last submission: detaches every segment from the
+/// title list. Unheld segments are immediately recycled into [`SPARE`] (or
+/// dropped past `spare_limit`); held segments stay with the queue until it
+/// runs them (returning the last held one so `leave` attaches title-list
+/// state to it). The title list acquires a host list lazily on its next
+/// recorded command, so idle title lists hold zero D3D12 command allocators.
 #[cfg(windows)]
 fn restart(this: This) -> Option<std::sync::Arc<crate::host::HostList>> {
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
-    let used = list.segment.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let mut hosts = list.hosts.lock().unwrap_or_else(|e| e.into_inner());
+    let _used = list.segment.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let drained: Vec<_> = {
+        let mut hosts = list.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        hosts.drain(..).collect()
+    };
     let mut left = None;
-    for (k, h) in hosts.iter_mut().enumerate() {
-        if std::sync::Arc::strong_count(h) > 1 {
+    for (k, h) in drained.into_iter().enumerate() {
+        if std::sync::Arc::strong_count(&h) > 1 {
             EARLY_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             EARLY_RESETS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            h.mark_detached();
             tracing::debug!(segment = k, "a list reset while a queue still holds part of it: that part keeps its own host list");
-            let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
-            match spare.map(Ok).or_else(|| crate::host::host().map(|host| host.new_list())) {
-                Some(Ok(fresh)) => left = Some(std::mem::replace(h, std::sync::Arc::new(fresh))),
-                _ => continue,
-            }
-        } else if k <= used {
-            h.reset();
+            left = Some(h);
+        } else {
+            recycle(h);
         }
     }
     left
 }
 
-/// Host lists [`restart`] left to a queue, back once they ran: the next
-/// ones it hands out (a host list and its allocators are not free to make;
-/// Grand Theft Auto VI resets up to 21 lists a frame while they are held).
+/// Host lists [`restart`] or queue execution returned: popped by
+/// [`take_host_list`] so active recording threads reuse allocators without
+/// keeping hundreds of idle ones alive.
 #[cfg(windows)]
 static SPARE: std::sync::Mutex<Vec<crate::host::HostList>> = std::sync::Mutex::new(Vec::new());
+
+static RECYCLE_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RECYCLE_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RECYCLE_SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(kept_in_spare, dropped_over_limit, still_shared)` counts for `recycle`.
+pub(crate) fn recycle_counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        RECYCLE_KEPT.load(Relaxed),
+        RECYCLE_DROPPED.load(Relaxed),
+        RECYCLE_SHARED.load(Relaxed),
+    )
+}
 
 /// Maximum idle host lists kept in [`SPARE`] (`VICTORY_SPARE_LISTS`, default
 /// 16; was 64). Lowering it prevents dozens of idle command allocators from
@@ -300,19 +349,38 @@ fn spare_limit() -> usize {
     })
 }
 
-/// A host list a queue has run: one no title list holds any more is reset
-/// (with a fresh allocator) and kept for [`restart`] up to [`spare_limit`].
+/// A host list a queue has run or [`restart`] detached: if we are its sole
+/// owner, reset (with a fresh allocator) and keep in [`SPARE`] up to
+/// [`spare_limit`], otherwise drop it to free its D3D12 allocators.
 #[cfg(windows)]
 pub(crate) fn recycle(list: std::sync::Arc<crate::host::HostList>) {
     let limit = spare_limit();
-    if let Ok(list) = std::sync::Arc::try_unwrap(list) {
-        if limit == 0 || SPARE.lock().unwrap_or_else(|e| e.into_inner()).len() >= limit {
-            return;
+    match std::sync::Arc::try_unwrap(list) {
+        Ok(list) => {
+            if limit == 0 || SPARE.lock().unwrap_or_else(|e| e.into_inner()).len() >= limit {
+                RECYCLE_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            list.reset_renew();
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            if spare.len() < limit {
+                spare.push(list);
+                RECYCLE_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                RECYCLE_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
-        list.reset_renew();
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.len() < limit {
-            spare.push(list);
+        Err(shared) => {
+            RECYCLE_SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if shared.is_detached() {
+                static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    tracing::warn!(
+                        strong = std::sync::Arc::strong_count(&shared),
+                        "detached HostList still shared at recycle (unexpected Arc holder)"
+                    );
+                }
+            }
         }
     }
 }
@@ -413,18 +481,7 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        hosts: std::sync::Mutex::new(
-            crate::host::host()
-                .and_then(|h| match h.new_list() {
-                    Ok(list) => Some(std::sync::Arc::new(list)),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "no host command list");
-                        None
-                    }
-                })
-                .into_iter()
-                .collect(),
-        ),
+        hosts: std::sync::Mutex::new(Vec::new()),
         #[cfg(windows)]
         segment: Default::default(),
         #[cfg(windows)]
@@ -458,12 +515,22 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
 }
 extern "system" fn list_release(this: This) -> u32 {
     // A queue may still hold some of its host lists; they are its own, and
-    // the last of them takes what the list owned.
+    // the last of them takes what the list owned. Unheld segments are
+    // recycled (or dropped past `spare_limit`).
     #[cfg(windows)]
     if !this.is_null() && object::refs(this) == 1 {
         // SAFETY: the title passes one of our lists.
         let list = unsafe { &*this.cast::<List>() };
-        let held = list.hosts.lock().unwrap_or_else(|e| e.into_inner()).iter().rfind(|h| std::sync::Arc::strong_count(h) > 1).cloned();
+        let drained: Vec<_> = list.hosts.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+        let mut held = None;
+        for h in drained {
+            if std::sync::Arc::strong_count(&h) > 1 {
+                h.mark_detached();
+                held = Some(h);
+            }
+            // Unheld segments are dropped directly (a released list may not
+            // have been closed, so calling reset on it is not safe).
+        }
         if held.is_some() {
             EARLY_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             EARLY_RESETS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -481,7 +548,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
+    if let Some(host) = existing_host_list(this) {
         host.close();
     }
     S_OK

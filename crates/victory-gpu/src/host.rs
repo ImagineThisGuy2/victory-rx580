@@ -836,6 +836,9 @@ pub(crate) struct HostList {
     prelude: (Mutex<ID3D12CommandAllocator>, ID3D12GraphicsCommandList),
     /// Prelude recordings since `prelude.0` was created.
     prelude_resets: std::sync::atomic::AtomicU64,
+    /// Detached from its title `List` (early reset or list release) and owned
+    /// solely by the held queue until `list::recycle` (diagnostics).
+    detached: std::sync::atomic::AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// Which list this is, for the name that tells it apart in device-removed
@@ -1465,6 +1468,7 @@ impl Host {
                 memory_writer: false.into(),
                 prelude: (Mutex::new(prelude_allocator), prelude),
                 prelude_resets: std::sync::atomic::AtomicU64::new(0),
+                detached: false.into(),
                 pipelines: Mutex::default(),
                 id,
                 budget: OnceLock::new(),
@@ -2107,6 +2111,16 @@ impl HostList {
         }
     }
 
+    /// Marks this host list detached from its title `List` (early reset or
+    /// release), so `list::recycle` expects to be its sole remaining owner.
+    pub(crate) fn mark_detached(&self) {
+        self.detached.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Relaxed)
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -2114,12 +2128,14 @@ impl HostList {
     }
 
     /// As [`HostList::reset`], also forcing allocator renewal (when renewal
-    /// is enabled) so idle spare lists hold fresh minimal allocators.
+    /// is enabled) and freeing upload scratch chunks so idle spare lists hold
+    /// minimal memory.
     pub(crate) fn reset_renew(&self) {
         self.reset_inner(true);
     }
 
     fn reset_inner(&self, force_renew: bool) {
+        self.detached.store(false, Ordering::Relaxed);
         *self.deferred() = Deferred::default();
         let states_len = {
             let mut s = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -2150,7 +2166,9 @@ impl HostList {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             let bytes: u64 = scratch.chunks.iter().map(|c| c.capacity).sum();
             (scratch.current, scratch.used) = (0, 0);
-            if renew_mb > 0 && bytes >= (renew_mb << 20) && scratch.chunks.len() > 1 {
+            if force_renew {
+                scratch.chunks.clear();
+            } else if renew_mb > 0 && bytes >= (renew_mb << 20) && scratch.chunks.len() > 1 {
                 scratch.chunks.truncate(1);
             }
             bytes
@@ -2195,6 +2213,23 @@ impl HostList {
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
+        }
+        // When parking into SPARE, also renew a used prelude allocator so the
+        // idle list holds no stale prelude command-buffer pages.
+        if force_renew && renew_mb > 0 && self.prelude_resets.load(Ordering::Relaxed) > 0 {
+            let (prelude_alloc_lock, prelude_list) = &self.prelude;
+            let mut prelude_alloc = prelude_alloc_lock.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the prelude is closed and not executing.
+            unsafe {
+                if let Some(fresh) = host()
+                    .and_then(|h| h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok())
+                    && prelude_list.Reset(&fresh, None).and_then(|()| prelude_list.Close()).is_ok()
+                {
+                    *prelude_alloc = fresh;
+                    self.prelude_resets.store(0, Ordering::Relaxed);
+                    PRELUDE_ALLOCATORS_RENEWED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -3575,10 +3610,11 @@ impl Meter {
             {
                 if let Some([(local, budget), (system, system_budget)]) = video_memory() {
                     let (commit, working_set) = process_memory();
+                    let (rec_kept, rec_drop, rec_shared) = crate::list::recycle_counts();
                     tracing::info!(
                         "video memory: {local:.0} MB of a {budget:.0} MB budget on the card, \
                          {system:.0} MB of {system_budget:.0} MB in system memory; process commit {:.0} MB, \
-                         working set {:.0} MB; Rust heap {:.0} MB; placed textures made {:.0} MB; list upload memory {} blocks {:.0} MB;                          title memory copies {:.0} MB in {} (loose windows {:.0} MB in {});                          made so far: upload {:.0} MB, readback {:.0} MB, shared {:.0} MB; title view heaps made {} released {}, host heaps made {}, page tables alive {} let go {}; host lists alive {} (made {}, spare {}, early resets {}, allocators renewed {}+{})",
+                         working set {:.0} MB; Rust heap {:.0} MB; placed textures made {:.0} MB; list upload memory {} blocks {:.0} MB;                          title memory copies {:.0} MB in {} (loose windows {:.0} MB in {});                          made so far: upload {:.0} MB, readback {:.0} MB, shared {:.0} MB; title view heaps made {} released {}, host heaps made {}, page tables alive {} let go {}; host lists alive {} (made {}, spare {}, early resets {}, recycle kept/drop/shared {}/{}/{}, allocators renewed {}+{})",
                         commit as f64 / 1e6,
                         working_set as f64 / 1e6,
                         crate::copystat::HEAP_BYTES.load(Ordering::Relaxed) as f64 / 1e6,
@@ -3601,6 +3637,9 @@ impl Meter {
                         LISTS_MADE.load(Ordering::Relaxed),
                         crate::list::spare_len(),
                         crate::list::early_resets_total(),
+                        rec_kept,
+                        rec_drop,
+                        rec_shared,
                         ALLOCATORS_RENEWED.load(Ordering::Relaxed),
                         PRELUDE_ALLOCATORS_RENEWED.load(Ordering::Relaxed),
                     );
