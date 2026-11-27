@@ -1505,11 +1505,21 @@ impl HostHeap {
                 s
             }
         };
+        let short_mode = super::mirror_fast_mode() & 2 != 0 && !self.sampler;
         if stale.len() >= 64 {
-            crate::texture::in_parallel(stale.len(), |k| {
-                let i = stale[k];
-                self.mirror(i, start + u64::from(i) * 32, false);
-            });
+            if short_mode {
+                let chunks: Vec<&[u32]> = stale.chunks(64).collect();
+                crate::texture::in_parallel(chunks.len(), |c| {
+                    self.mirror_batch_short(chunks[c], start, 32);
+                });
+            } else {
+                crate::texture::in_parallel(stale.len(), |k| {
+                    let i = stale[k];
+                    self.mirror(i, start + u64::from(i) * 32, false);
+                });
+            }
+        } else if short_mode && stale.len() >= 8 {
+            self.mirror_batch_short(&stale, start, 32);
         } else {
             for i in stale {
                 self.mirror(i, start + u64::from(i) * 32, false);

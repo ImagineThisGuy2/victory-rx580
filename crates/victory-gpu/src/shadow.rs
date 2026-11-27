@@ -565,16 +565,10 @@ impl Shadow {
             // By 64 KiB piece: the copy compared with its bytes before the
             // submission, title memory read only where the GPU wrote.
             const PIECE: usize = 64 << 10;
-            let mut title = vec![0u8; PIECE];
-            let mut synced = Vec::new();
+            let mut pieces: Vec<(usize, usize)> = Vec::with_capacity((to - from).div_ceil(PIECE));
             let mut at = from;
             while at < to {
                 let n = (PIECE - (start + at) % PIECE).min(to - at);
-                // SAFETY: inside the mapping; only the submitting thread
-                // writes it.
-                let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                let old = &before[at - from..at - from + n];
-                let title = &mut title[..n];
                 // A whole piece is compared once per submission, whichever
                 // declared ranges overlap it: then what the GPU wrote there
                 // went back.
@@ -582,27 +576,78 @@ impl Shadow {
                     at += n;
                     continue;
                 }
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::CompareBytes, n as u64);
-                if host != old && crate::host::read_into((start + at) as *const u8, title) {
-                    // Title memory with the GPU's bytes put in; the copy
-                    // takes the title's bytes in turn.
-                    if merge_gpu_writes(title, host, old) {
-                        let _writing = crate::watch::writing(start + at, n);
-                        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-                        written += n;
-                    }
-                    synced.push((start + at) / PAGE);
-                }
+                pieces.push((at, n));
                 at += n;
+            }
+            let total_bytes: u64 = pieces.iter().map(|&(_, n)| n as u64).sum();
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::CompareBytes, total_bytes);
+            let _ = total_bytes;
+            // Find which pieces actually differ from `before` (usually 0 pieces).
+            // Parallelize across worker threads when >= 256 KiB (4+ pieces);
+            // `self.before` is locked and the GPU is done with `self.data`, so
+            // read-only comparison across disjoint pieces is race-free.
+            let changed_pieces: Vec<(usize, usize)> = if pieces.len() >= 4 {
+                let data_addr = self.data as usize;
+                let dirty: Vec<std::sync::atomic::AtomicBool> =
+                    (0..pieces.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+                crate::texture::in_parallel(pieces.len(), |i| {
+                    let (at, n) = pieces[i];
+                    // SAFETY: inside the mapping; read-only while `self.before` is held and GPU is done.
+                    let host = unsafe { std::slice::from_raw_parts((data_addr as *const u8).add(at), n) };
+                    let old = &before[at - from..at - from + n];
+                    if host != old {
+                        dirty[i].store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+                pieces
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| dirty[i].load(std::sync::atomic::Ordering::Relaxed).then_some(p))
+                    .collect()
+            } else {
+                pieces
+                    .into_iter()
+                    .filter(|&(at, n)| {
+                        // SAFETY: inside the mapping; read-only check.
+                        let host = unsafe { std::slice::from_raw_parts(self.data.add(at), n) };
+                        let old = &before[at - from..at - from + n];
+                        host != old
+                    })
+                    .collect()
+            };
+            let mut synced = Vec::new();
+            if !changed_pieces.is_empty() {
+                let mut title = vec![0u8; PIECE];
+                for (at, n) in changed_pieces {
+                    // SAFETY: inside the mapping; only the submitting thread
+                    // writes it.
+                    let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                    let old = &before[at - from..at - from + n];
+                    let title = &mut title[..n];
+                    if crate::host::read_into((start + at) as *const u8, title) {
+                        // Title memory with the GPU's bytes put in; the copy
+                        // takes the title's bytes in turn.
+                        if merge_gpu_writes(title, host, old) {
+                            let _writing = crate::watch::writing(start + at, n);
+                            crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+                            written += n;
+                        }
+                        synced.push((start + at) / PAGE);
+                    }
+                }
             }
             // Pages made equal to title memory are current in the copy, so
             // our own write is not taken for the title's; others keep what
             // they had (a title write there shows at the next refresh).
-            let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
-            if let Some(t) = &self.tracked {
+            if !synced.is_empty()
+                && let Some(t) = &self.tracked
+            {
+                let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
                 let whole: Vec<usize> = synced.into_iter().filter(|p| (first..last).contains(p)).collect();
-                t.taken(&whole);
+                if !whole.is_empty() {
+                    t.taken(&whole);
+                }
             }
         }
         // Every submitted step that declared the range is done with it (one
