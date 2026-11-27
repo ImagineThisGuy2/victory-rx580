@@ -163,6 +163,14 @@ static PREP_CACHE_KEEP: AtomicBool = AtomicBool::new(false);
 /// prefix-max-end block-skip span index and key `FIND_CACHE` on `prep_generation()`
 /// (`find_fix`: 0 off default, 1 on).
 static FIND_FIX: AtomicBool = AtomicBool::new(false);
+/// Task J: persistent submit-thread worker pool (`work_pool`: 0 off default, 1 auto
+/// `(cores-2).clamp(2,4)`, or `2..=5` explicit total threads) replacing single-threaded
+/// `in_parallel` on 4-6 core CPUs across `Batch::flush`, `Shadow::update_free`,
+/// texture detile, copy-back, and `make_read`.
+static WORK_POOL: AtomicU32 = AtomicU32::new(0);
+/// Task J: pre-refresh non-overlapping read-only buffers of the waiting piece during
+/// `late_wait` GPU settles (`late_prewarm`: 0 off default, 1 on).
+static LATE_PREWARM: AtomicBool = AtomicBool::new(false);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -411,6 +419,14 @@ pub(crate) fn init() {
         let find_fix = std::env::var("VICTORY_FIND_FIX")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         FIND_FIX.store(find_fix, Relaxed);
+        let work_pool = std::env::var("VICTORY_WORK_POOL")
+            .ok()
+            .and_then(|v| parse_work_pool(&v))
+            .unwrap_or(0);
+        WORK_POOL.store(work_pool, Relaxed);
+        let late_prewarm = std::env::var("VICTORY_LATE_PREWARM")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        LATE_PREWARM.store(late_prewarm, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -804,6 +820,26 @@ pub(crate) fn prep_cache_keep() -> bool {
 pub(crate) fn find_fix() -> bool {
     init();
     FIND_FIX.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn work_pool() -> u32 {
+    init();
+    WORK_POOL.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn late_prewarm() -> bool {
+    init();
+    LATE_PREWARM.load(Relaxed)
+}
+
+fn parse_work_pool(val: &str) -> Option<u32> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0),
+        "1" | "on" | "true" | "yes" | "auto" => Some(1),
+        s => s.parse::<u32>().ok().filter(|&n| (2..=5).contains(&n)),
+    }
 }
 
 pub(crate) fn async_mesh() -> bool {
@@ -1577,6 +1613,26 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid find_fix ignored");
                 }
             }
+            "work_pool" => {
+                if let Some(next) = parse_work_pool(val) {
+                    let prev = WORK_POOL.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: work_pool={next} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid work_pool ignored");
+                }
+            }
+            "late_prewarm" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = LATE_PREWARM.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: late_prewarm={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid late_prewarm ignored");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -2098,5 +2154,16 @@ mod tests {
         apply_text("sync_pool=0\nmesh_batch_cap=0\nprep_cache_keep=0\nfind_fix=0\n");
         assert!(!sync_pool() && mesh_batch_cap() == 0 && !prep_cache_keep() && !find_fix());
         assert_eq!(clear_shot_line("timeline=1\nshot=1\n"), "timeline=0\nshot=0\n");
+    }
+
+    #[test]
+    fn taskj_switches_default_off_and_toggle_live() {
+        assert!(work_pool() == 0 && !late_prewarm());
+        apply_text("work_pool=1\nlate_prewarm=1\n");
+        assert!(work_pool() == 1 && late_prewarm());
+        apply_text("work_pool=4\n");
+        assert_eq!(work_pool(), 4);
+        apply_text("work_pool=0\nlate_prewarm=0\n");
+        assert!(work_pool() == 0 && !late_prewarm());
     }
 }

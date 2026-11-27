@@ -1146,11 +1146,10 @@ impl HostHeap {
     /// against `self.seen` and inspects only changed slots; otherwise reads
     /// each page via `read_into`, skips empty slots without touching `VIEWS`,
     /// checks only tagged slots under `VIEWS.read()`, and mirrors stale slots.
-    pub(crate) fn sync_pages(&self, pages: &[(usize, usize)], start: u64, step: u64, count: u32) {
+    pub(crate) fn sync_pages(&self, pages: &[(usize, usize)], start: u64, step: u64, count: u32) -> (u64, u64) {
         #[cfg(target_arch = "x86_64")]
         if crate::safecopy::sync_in_place() && step == 32 && start % 32 == 0 && self.count > 0 {
-            self.sync_pages_in_place(pages, start, count);
-            return;
+            return self.sync_pages_in_place(pages, start, count);
         }
         if let Ok(mut seen) = self.seen.try_lock()
             && !seen.is_empty()
@@ -1261,6 +1260,7 @@ impl HostHeap {
             let _ = looked;
             s
         };
+        let stale_n = stale.len() as u64;
         let short_mode = super::mirror_fast_mode() & 2 != 0 && !self.sampler;
         if stale.len() >= 64 {
             if short_mode {
@@ -1281,6 +1281,7 @@ impl HostHeap {
                 self.mirror(i, start + u64::from(i) * step, false);
             }
         }
+        (stale_n, stale_n)
     }
 
     /// `VICTORY_MIRROR_FAST=short|all` (ka1 59b827e0): within a batch of stale
@@ -1406,7 +1407,7 @@ impl HostHeap {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn sync_pages_in_place(&self, pages: &[(usize, usize)], start: u64, count: u32) {
+    fn sync_pages_in_place(&self, pages: &[(usize, usize)], start: u64, count: u32) -> (u64, u64) {
         let limit = count.min(self.count) as usize;
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
         let mut disjoint = true;
@@ -1424,7 +1425,7 @@ impl HostHeap {
             ranges.push((first, last));
         }
         if ranges.is_empty() {
-            return;
+            return (0, 0);
         }
         if !disjoint {
             ranges.sort_unstable();
@@ -1446,7 +1447,8 @@ impl HostHeap {
         let diag = crate::live::diag_timers();
         #[cfg(feature = "diagnostics")]
         let t_scan = diag.then(std::time::Instant::now);
-        let stale: Vec<u32> = {
+        let use_pool = sync_pool_on() || crate::texture::work_pool_threads() >= 2;
+        let (changed_total, stale): (u64, Vec<u32>) = {
             let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
             let need_bytes = (self.count as usize) * 32;
             if was_skip && !skip_tables {
@@ -1550,14 +1552,23 @@ impl HostHeap {
                 let chunks: Vec<&[(usize, usize)]> = ranges.chunks(CHUNK).collect();
                 let results: Vec<Mutex<(u64, u64, u64, Vec<u32>)>> =
                     (0..chunks.len()).map(|_| Mutex::new((0, 0, 0, Vec::new()))).collect();
-                crate::texture::in_parallel(chunks.len(), |c| {
-                    let res = scan_chunk(chunks[c]);
-                    *results[c].lock().unwrap_or_else(|e| e.into_inner()) = res;
-                });
+                if use_pool {
+                    crate::texture::in_parallel_pooled(chunks.len(), 1, |c| {
+                        let res = scan_chunk(chunks[c]);
+                        *results[c].lock().unwrap_or_else(|e| e.into_inner()) = res;
+                    });
+                } else {
+                    crate::texture::in_parallel(chunks.len(), |c| {
+                        let res = scan_chunk(chunks[c]);
+                        *results[c].lock().unwrap_or_else(|e| e.into_inner()) = res;
+                    });
+                }
                 let mut all = Vec::new();
+                let mut chg_sum = 0u64;
                 for r in results {
                     let (scanned, changed, skipped, s) =
                         r.into_inner().unwrap_or_else(|e| e.into_inner());
+                    chg_sum += changed;
                     SYNC_IN_PLACE_STATS[0].fetch_add(changed, std::sync::atomic::Ordering::Relaxed);
                     SYNC_IN_PLACE_STATS[1].fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
                     if skipped > 0 {
@@ -1567,7 +1578,7 @@ impl HostHeap {
                     crate::copystat::add(crate::copystat::C::SyncSlots, scanned);
                     all.extend(s);
                 }
-                all
+                (chg_sum, all)
             } else {
                 let (scanned, changed, skipped, s) = scan_chunk(&ranges);
                 SYNC_IN_PLACE_STATS[0].fetch_add(changed, std::sync::atomic::Ordering::Relaxed);
@@ -1577,7 +1588,7 @@ impl HostHeap {
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::SyncSlots, scanned);
-                s
+                (changed, s)
             }
         };
         #[cfg(feature = "diagnostics")]
@@ -1608,10 +1619,10 @@ impl HostHeap {
                 }
             }
         }
+        let stale_total = stale.len() as u64;
         #[cfg(feature = "diagnostics")]
         let t_mirror = diag.then(std::time::Instant::now);
         let short_mode = super::mirror_fast_mode() & 2 != 0 && !self.sampler;
-        let use_pool = sync_pool_on();
         if stale.len() >= 64 {
             if short_mode {
                 let chunks: Vec<&[u32]> = stale.chunks(64).collect();
@@ -1649,6 +1660,7 @@ impl HostHeap {
                 t.elapsed().as_micros() as u64,
             );
         }
+        (changed_total, stale_total)
     }
 
     /// Lock-free check (`fast_record=1`): returns the packed view `key` if host

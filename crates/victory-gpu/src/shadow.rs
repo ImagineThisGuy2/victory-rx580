@@ -634,7 +634,7 @@ impl Shadow {
                 let data_addr = self.data as usize;
                 let dirty: Vec<std::sync::atomic::AtomicBool> =
                     (0..pieces.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-                crate::texture::in_parallel(pieces.len(), |i| {
+                let check = |i: usize| {
                     let (at, n) = pieces[i];
                     // SAFETY: inside the mapping; read-only while `self.before` is held and GPU is done.
                     let host = unsafe { std::slice::from_raw_parts((data_addr as *const u8).add(at), n) };
@@ -642,7 +642,12 @@ impl Shadow {
                     if host != old {
                         dirty[i].store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                });
+                };
+                if crate::texture::work_pool_threads() >= 2 {
+                    crate::texture::in_parallel_work(pieces.len(), 1, check);
+                } else {
+                    crate::texture::in_parallel(pieces.len(), check);
+                }
                 pieces
                     .into_iter()
                     .enumerate()
@@ -908,7 +913,20 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WatchUs, started.elapsed().as_micros() as u64);
             // Cut to the range: next to it shaders may be writing the copy.
-            let mut copied: usize = runs.into_iter().map(|(a, b)| self.copy(a, b)).sum();
+            let runs_bytes: usize = runs.iter().map(|&(a, b)| b.saturating_sub(a)).sum();
+            let mut copied: usize = if crate::texture::work_pool_threads() >= 2
+                && runs.len() >= 2
+                && runs_bytes >= (256 << 10)
+            {
+                let sum = std::sync::atomic::AtomicUsize::new(0);
+                crate::texture::in_parallel_work(runs.len(), 1, |i| {
+                    let (a, b) = runs[i];
+                    sum.fetch_add(self.copy(a, b), std::sync::atomic::Ordering::Relaxed);
+                });
+                sum.load(std::sync::atomic::Ordering::Relaxed)
+            } else {
+                runs.into_iter().map(|(a, b)| self.copy(a, b)).sum()
+            };
             for (a, b) in unmapped {
                 // SAFETY: inside the mapping (`take_split` cuts to the buffer).
                 unsafe { self.data.add(a - self.start as usize).write_bytes(0, b - a) };
@@ -1479,11 +1497,16 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
         let results: Vec<Prepared> = if candidates.len() >= 4 {
             let slots: Vec<Mutex<Prepared>> =
                 (0..candidates.len()).map(|_| Mutex::new(Prepared::Skip)).collect();
-            crate::texture::in_parallel(candidates.len(), |i| {
+            let work = |i: usize| {
                 let (ref copy, page) = candidates[i];
                 let res = prep_one(i, copy, page);
                 *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = res;
-            });
+            };
+            if crate::texture::work_pool_threads() >= 2 {
+                crate::texture::in_parallel_work(candidates.len(), 1, work);
+            } else {
+                crate::texture::in_parallel(candidates.len(), work);
+            }
             slots
                 .into_iter()
                 .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))

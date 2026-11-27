@@ -294,6 +294,218 @@ pub(crate) fn take_submit_steps() -> [(&'static str, u64, u64); SUBMIT_STEPS] {
     })
 }
 
+/// Task J: per-step kernel cost counters (`submit_kern:` 5 s log line).
+/// Buckets `0..9` = `SubmitStep`, `9` = `heaps_bg` (`"victory-heaps"`), `10` = `title_other`.
+pub(crate) const KERN_HEAPS_BG: u8 = 9;
+pub(crate) const KERN_OTHER: u8 = 10;
+const KERN_BUCKETS: usize = 11;
+const KERN_BUCKET_NAMES: [&str; KERN_BUCKETS] = [
+    "sync_heaps",
+    "late_check",
+    "settle_cb",
+    "housekeep",
+    "uploads",
+    "deferred",
+    "batch_flush",
+    "prelude",
+    "d3d_submit",
+    "heaps_bg",
+    "title_other",
+];
+static KERN_VP_CALLS: [AtomicU64; KERN_BUCKETS] = [const { AtomicU64::new(0) }; KERN_BUCKETS];
+static KERN_VP_US: [AtomicU64; KERN_BUCKETS] = [const { AtomicU64::new(0) }; KERN_BUCKETS];
+static KERN_GW_US: [AtomicU64; KERN_BUCKETS] = [const { AtomicU64::new(0) }; KERN_BUCKETS];
+static KERN_FAULTS: [AtomicU64; KERN_BUCKETS] = [const { AtomicU64::new(0) }; KERN_BUCKETS];
+/// Monotonic cumulative counters per bucket so individual slow-call loggers can take exact deltas.
+static KERN_VP_MONO: [AtomicU64; KERN_BUCKETS] = [const { AtomicU64::new(0) }; KERN_BUCKETS];
+static KERN_GW_MONO: [AtomicU64; KERN_BUCKETS] = [const { AtomicU64::new(0) }; KERN_BUCKETS];
+static KERN_FLT_FLUSH_MONO: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static STEP_TAG: std::cell::Cell<u8> = const { std::cell::Cell::new(KERN_OTHER) };
+}
+
+#[inline]
+pub(crate) fn current_step_tag() -> u8 {
+    STEP_TAG.with(|c| c.get())
+}
+
+/// RAII scope attributing `VirtualProtect` and `GUARDS` lock waits on the current
+/// thread (and any `in_parallel_pooled` / `in_parallel_work` workers it dispatches)
+/// to kernel-cost bucket `tag`.
+pub(crate) struct StepScope {
+    prev: u8,
+}
+
+impl StepScope {
+    #[inline]
+    pub(crate) fn enter(tag: u8) -> Self {
+        let prev = STEP_TAG.with(|c| c.replace(tag.min(KERN_OTHER)));
+        Self { prev }
+    }
+}
+
+impl Drop for StepScope {
+    #[inline]
+    fn drop(&mut self) {
+        STEP_TAG.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+pub(crate) fn note_step_vp(us: u64) {
+    let idx = (current_step_tag() as usize).min(KERN_BUCKETS - 1);
+    KERN_VP_CALLS[idx].fetch_add(1, Relaxed);
+    KERN_VP_US[idx].fetch_add(us, Relaxed);
+    KERN_VP_MONO[idx].fetch_add(1, Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_step_guard_wait(us: u64) {
+    if us == 0 {
+        return;
+    }
+    let idx = (current_step_tag() as usize).min(KERN_BUCKETS - 1);
+    KERN_GW_US[idx].fetch_add(us, Relaxed);
+    KERN_GW_MONO[idx].fetch_add(us, Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_step_faults(tag: u8, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let idx = (tag as usize).min(KERN_BUCKETS - 1);
+    KERN_FAULTS[idx].fetch_add(delta, Relaxed);
+    if idx == SubmitStep::BatchFlush as usize {
+        KERN_FLT_FLUSH_MONO.fetch_add(delta, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn batch_flush_faults_now() -> u64 {
+    KERN_FLT_FLUSH_MONO.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn step_kern_mono(tag: u8) -> (u64, u64) {
+    let idx = (tag as usize).min(KERN_BUCKETS - 1);
+    (KERN_VP_MONO[idx].load(Relaxed), KERN_GW_MONO[idx].load(Relaxed))
+}
+
+pub(crate) struct StepKernStat {
+    pub(crate) name: &'static str,
+    pub(crate) vp_calls: u64,
+    pub(crate) vp_us: u64,
+    pub(crate) gw_us: u64,
+    pub(crate) faults: u64,
+}
+
+pub(crate) fn take_submit_kern() -> Vec<StepKernStat> {
+    let mut out = Vec::with_capacity(KERN_BUCKETS);
+    for i in 0..KERN_BUCKETS {
+        let vp_calls = KERN_VP_CALLS[i].swap(0, Relaxed);
+        let vp_us = KERN_VP_US[i].swap(0, Relaxed);
+        let gw_us = KERN_GW_US[i].swap(0, Relaxed);
+        let faults = KERN_FAULTS[i].swap(0, Relaxed);
+        if vp_calls > 0 || vp_us > 0 || gw_us > 0 || faults > 0 {
+            out.push(StepKernStat {
+                name: KERN_BUCKET_NAMES[i],
+                vp_calls,
+                vp_us,
+                gw_us,
+                faults,
+            });
+        }
+    }
+    out.sort_by(|a, b| (b.vp_us + b.gw_us).cmp(&(a.vp_us + a.gw_us)).then_with(|| b.faults.cmp(&a.faults)));
+    out
+}
+
+/// Task J Q2: top 3 slowest `sync_heaps` calls (and `sync_heaps_for_submission` waits) per 5 s.
+#[derive(Clone)]
+pub(crate) struct SlowSync {
+    pub(crate) us: u64,
+    pub(crate) is_wait: bool,
+    pub(crate) heaps: u32,
+    pub(crate) dirty_pages: u64,
+    pub(crate) changed_slots: u64,
+    pub(crate) stale_slots: u64,
+    pub(crate) take_us: u64,
+    pub(crate) vp_calls: u64,
+    pub(crate) gw_us: u64,
+    pub(crate) faults: u64,
+    pub(crate) top_heap_slots: u32,
+    pub(crate) top_heap_dirty: u32,
+}
+
+static SLOW_SYNC: Mutex<Vec<SlowSync>> = Mutex::new(Vec::new());
+
+pub(crate) fn note_slow_sync(entry: SlowSync) {
+    if entry.us < 2_000 {
+        return;
+    }
+    let mut g = SLOW_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    let same_kind = |e: &SlowSync| e.is_wait == entry.is_wait;
+    let count = g.iter().filter(|e| same_kind(e)).count();
+    if count < 3 {
+        g.push(entry);
+    } else if let Some((min_i, min_e)) = g
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| same_kind(e))
+        .min_by_key(|(_, e)| e.us)
+        && entry.us > min_e.us
+    {
+        g[min_i] = entry;
+    }
+}
+
+pub(crate) fn take_slow_sync() -> Vec<SlowSync> {
+    let mut v = std::mem::take(&mut *SLOW_SYNC.lock().unwrap_or_else(|e| e.into_inner()));
+    v.sort_by(|a, b| a.is_wait.cmp(&b.is_wait).then_with(|| b.us.cmp(&a.us)));
+    v
+}
+
+/// Task J Q2: top 3 slowest `Batch::flush` calls per 5 s with full inputs.
+#[derive(Clone)]
+pub(crate) struct SlowFlush {
+    pub(crate) us: u64,
+    pub(crate) items: u32,
+    pub(crate) span_bytes: u64,
+    pub(crate) copied_bytes: u64,
+    pub(crate) threads: u32,
+    pub(crate) vp_calls: u64,
+    pub(crate) gw_us: u64,
+    pub(crate) faults: u64,
+    pub(crate) top_addr: usize,
+    pub(crate) top_span: usize,
+    pub(crate) top_copied: usize,
+    pub(crate) top_us: u64,
+}
+
+static SLOW_FLUSH: Mutex<Vec<SlowFlush>> = Mutex::new(Vec::new());
+
+pub(crate) fn note_slow_flush(entry: SlowFlush) {
+    if entry.us < 2_000 {
+        return;
+    }
+    let mut g = SLOW_FLUSH.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() < 3 {
+        g.push(entry);
+    } else if let Some((min_i, min_e)) = g.iter().enumerate().min_by_key(|(_, e)| e.us)
+        && entry.us > min_e.us
+    {
+        g[min_i] = entry;
+    }
+}
+
+pub(crate) fn take_slow_flush() -> Vec<SlowFlush> {
+    let mut v = std::mem::take(&mut *SLOW_FLUSH.lock().unwrap_or_else(|e| e.into_inner()));
+    v.sort_by(|a, b| b.us.cmp(&a.us));
+    v
+}
+
 /// Task H: sub-breakdown of `RecordOp::State` (`state_ops:` 5 s log line).
 #[repr(usize)]
 #[derive(Clone, Copy)]

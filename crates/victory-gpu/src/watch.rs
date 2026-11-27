@@ -834,7 +834,9 @@ fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
 #[track_caller]
 fn guards() -> Held {
     let line = std::panic::Location::caller().line();
+    let t_wait = std::time::Instant::now();
     let guard = GUARDS.write().unwrap_or_else(|e| e.into_inner());
+    crate::copystat::note_step_guard_wait(t_wait.elapsed().as_micros() as u64);
     Held(Some(guard), std::time::Instant::now(), line)
 }
 
@@ -843,7 +845,9 @@ fn guards() -> Held {
 #[track_caller]
 fn guards_shared() -> HeldShared {
     let line = std::panic::Location::caller().line();
+    let t_wait = std::time::Instant::now();
     let guard = GUARDS.read().unwrap_or_else(|e| e.into_inner());
+    crate::copystat::note_step_guard_wait(t_wait.elapsed().as_micros() as u64);
     HeldShared(Some(guard), std::time::Instant::now(), line)
 }
 
@@ -1175,6 +1179,8 @@ fn open_pages(g: &Guards, pages: &[usize]) -> usize {
             let run = &guarded[first..=i];
             i += 1;
             let mut old = 0;
+            #[cfg(feature = "diagnostics")]
+            let t_vp = std::time::Instant::now();
             // SAFETY: blocks we made read-only (failing harmlessly if unmapped).
             let ok = unsafe {
                 VirtualProtect(
@@ -1184,10 +1190,16 @@ fn open_pages(g: &Guards, pages: &[usize]) -> usize {
                     &mut old,
                 ) != 0
             };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::note_step_vp(t_vp.elapsed().as_micros() as u64);
             if !ok && run.len() > 1 {
                 for &page in run {
+                    #[cfg(feature = "diagnostics")]
+                    let t_vp = std::time::Instant::now();
                     // SAFETY: as above, one page at a time on a split/unmapped run.
                     unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) };
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::note_step_vp(t_vp.elapsed().as_micros() as u64);
                 }
             }
         }
@@ -1217,6 +1229,8 @@ fn open_pages(g: &Guards, pages: &[usize]) -> usize {
         let run = &guarded[first..=i];
         i += 1;
         let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        let t_vp = std::time::Instant::now();
         // SAFETY: blocks we made read-only (failing harmlessly if unmapped).
         let ok = unsafe {
             VirtualProtect(
@@ -1226,10 +1240,16 @@ fn open_pages(g: &Guards, pages: &[usize]) -> usize {
                 &mut old,
             ) != 0
         };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::note_step_vp(t_vp.elapsed().as_micros() as u64);
         if !ok && run.len() > 1 {
             for &page in run {
+                #[cfg(feature = "diagnostics")]
+                let t_vp = std::time::Instant::now();
                 // SAFETY: as above, one page at a time on a split/unmapped run.
                 unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) };
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::note_step_vp(t_vp.elapsed().as_micros() as u64);
             }
         }
     }
@@ -1618,8 +1638,13 @@ fn protect_noting_at(
             G1_STATS[G1_WI_PROTECTS].fetch_add(1, Ordering::Relaxed);
         }
         let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        let t_vp = std::time::Instant::now();
         // SAFETY: title memory; only its protection changes.
-        unsafe { VirtualProtect((from * PAGE) as *const _, (to - from) * PAGE, PAGE_READONLY, &mut old) != 0 }
+        let ok = unsafe { VirtualProtect((from * PAGE) as *const _, (to - from) * PAGE, PAGE_READONLY, &mut old) != 0 };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::note_step_vp(t_vp.elapsed().as_micros() as u64);
+        ok
     };
     let query_region = |at: usize| -> Option<MEMORY_BASIC_INFORMATION> {
         if wi {

@@ -990,6 +990,76 @@ fn prewarm(segments: &[std::sync::Arc<HostList>], flight_writes: &[(usize, usize
     }
 }
 
+/// Task J `late_prewarm=1` stats: `[calls, us, copied_bytes]`.
+static LATE_PREWARM_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[inline]
+fn late_prewarm_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::late_prewarm()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_PREWARM").is_some_and(|v| v == "1"))
+    }
+}
+
+/// Task J (`late_prewarm=1`): while in-flight GPU work is still executing before
+/// `settle_late_locked` sleeps on `WaitForSingleObject`, pre-refreshes read-only
+/// `Step::Refresh` (and `Step::Heap` if `prewarm_heaps=1`) ranges of `segments`
+/// that do not overlap any `Step::GpuWrite` of the flying submissions and precede
+/// any title-writing `Step::Copy`/`Step::Run`/`Step::Fill`.
+fn prewarm_for_late(
+    segments: &[std::sync::Arc<HostList>],
+    flight_writes: &[(usize, usize, usize)],
+) {
+    let started = Instant::now();
+    let mut batch = Batch::default();
+    #[cfg(feature = "diagnostics")]
+    let heaps_too = crate::live::prewarm_heaps();
+    #[cfg(not(feature = "diagnostics"))]
+    let heaps_too = std::env::var_os("VICTORY_PREWARM_HEAPS").is_some_and(|v| v == "1");
+    'outer: for list in segments {
+        for step in &list.deferred().copies {
+            match step {
+                Step::Copy(..) | Step::Run(_) | Step::Fill(..) => break 'outer,
+                Step::Heap(viewed) if heaps_too => {
+                    crate::bindless::refresh(viewed, |shadow, address, len| {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let end = address.saturating_add(len);
+                        let overlaps = flight_writes
+                            .iter()
+                            .any(|&(wk, wa, wb)| wk == key && address < wb && wa < end);
+                        if !overlaps {
+                            batch.add(shadow, address, len);
+                        }
+                    });
+                }
+                Step::Refresh(shadow, address, len) => {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let end = address.saturating_add(*len);
+                    let overlaps = flight_writes
+                        .iter()
+                        .any(|&(wk, wa, wb)| wk == key && *address < wb && wa < end);
+                    if !overlaps {
+                        batch.add(shadow, *address, *len);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let copied = batch.flush();
+    if copied > 0 || !batch.current.is_empty() {
+        LATE_PREWARM_STATS[0].fetch_add(1, Ordering::Relaxed);
+        LATE_PREWARM_STATS[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        LATE_PREWARM_STATS[2].fetch_add(copied as u64, Ordering::Relaxed);
+    }
+}
+
 /// Indirect argument clamp & mesh fallback capacity diagnostics since the last
 /// frame-rate line (populated from each `HostList`'s budget buffer after GPU completion).
 static INDIRECT_BUDGET_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2986,6 +3056,12 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             let settle_cpu_t0 = Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let _settle_scope = crate::copystat::StepScope::enter(
+                crate::copystat::SubmitStep::SettleCopyBack as u8,
+            );
+            #[cfg(feature = "diagnostics")]
+            let settle_flt0 = crate::copystat::page_faults();
             LATE_WHY_US[why.min(LATE_WHY_N - 1)].fetch_add(wait_us, Ordering::Relaxed);
             SUBMISSION_US[1].fetch_add(wait_us, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -3105,6 +3181,11 @@ impl Host {
             crate::texture::recycle();
             #[cfg(feature = "diagnostics")]
             {
+                crate::copystat::note_step_faults(
+                    crate::copystat::SubmitStep::SettleCopyBack as u8,
+                    crate::copystat::page_faults().saturating_sub(settle_flt0),
+                );
+                drop(_settle_scope);
                 crate::copystat::submit_step(crate::copystat::SubmitStep::SettleCopyBack, settle_cpu_t0);
                 if timeline::active() {
                     timeline::event("settle_cb", settle_cpu_t0, format!("fl={flight_count}"));
@@ -3206,13 +3287,22 @@ impl Host {
         } else {
             SYNC_NEEDED_STATS[1].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            let sync_t0 = Instant::now();
+            let _sync_scope = crate::copystat::StepScope::enter(
+                crate::copystat::SubmitStep::SyncHeaps as u8,
+            );
+            #[cfg(feature = "diagnostics")]
+            let (sync_t0, sync_flt0) = (Instant::now(), crate::copystat::page_faults());
             #[cfg(feature = "diagnostics")]
             let syncing = crate::watch::Timed(sync_t0, crate::copystat::C::SyncHeapsUs);
             crate::descriptor::sync_heaps_for_submission();
             #[cfg(feature = "diagnostics")]
             {
                 drop(syncing);
+                crate::copystat::note_step_faults(
+                    crate::copystat::SubmitStep::SyncHeaps as u8,
+                    crate::copystat::page_faults().saturating_sub(sync_flt0),
+                );
+                drop(_sync_scope);
                 crate::copystat::submit_step(crate::copystat::SubmitStep::SyncHeaps, sync_t0);
                 if timeline::active() {
                     timeline::event("sync_heaps", sync_t0, format!("heaps={}", heaps.len()));
@@ -3223,10 +3313,19 @@ impl Host {
         // Settle prior flights ONLY if this submission has a real CPU-visible hazard.
         if late_flying() {
             #[cfg(feature = "diagnostics")]
-            let chk_t0 = Instant::now();
+            let _chk_scope = crate::copystat::StepScope::enter(
+                crate::copystat::SubmitStep::LateCheck as u8,
+            );
+            #[cfg(feature = "diagnostics")]
+            let (chk_t0, chk_flt0) = (Instant::now(), crate::copystat::page_faults());
             let blocked = late_blocked(&seg_refs, &heaps, &textures);
             #[cfg(feature = "diagnostics")]
             {
+                crate::copystat::note_step_faults(
+                    crate::copystat::SubmitStep::LateCheck as u8,
+                    crate::copystat::page_faults().saturating_sub(chk_flt0),
+                );
+                drop(_chk_scope);
                 crate::copystat::submit_step(crate::copystat::SubmitStep::LateCheck, chk_t0);
                 if timeline::active() {
                     let why = blocked.map_or("ok", |(w, _, _)| LATE_WHY_NAMES[w.min(LATE_WHY_N - 1)]);
@@ -3234,18 +3333,37 @@ impl Host {
                 }
             }
             if let Some((why, addr, len)) = blocked {
+                if late_prewarm_on() {
+                    let flight_writes: Vec<(usize, usize, usize)> = {
+                        let line = LATE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+                        line.written_shadows
+                            .iter()
+                            .map(|(s, a, b, _)| (std::sync::Arc::as_ptr(s) as usize, *a, *b))
+                            .collect()
+                    };
+                    prewarm_for_late(&segments, &flight_writes);
+                }
                 self.settle_late_locked(&mut submitted, &mut work, why, addr, len);
             }
         }
         // Only run eviction / idle-shadow release / read-mark flush when GPU is settled.
         if !late_flying() {
             #[cfg(feature = "diagnostics")]
-            let hk_t0 = Instant::now();
+            let _hk_scope = crate::copystat::StepScope::enter(
+                crate::copystat::SubmitStep::Housekeep as u8,
+            );
+            #[cfg(feature = "diagnostics")]
+            let (hk_t0, hk_flt0) = (Instant::now(), crate::copystat::page_faults());
             crate::resource::evict_unused();
             crate::shadow::let_go_idle();
             crate::shadow::flush_forgotten();
             #[cfg(feature = "diagnostics")]
             {
+                crate::copystat::note_step_faults(
+                    crate::copystat::SubmitStep::Housekeep as u8,
+                    crate::copystat::page_faults().saturating_sub(hk_flt0),
+                );
+                drop(_hk_scope);
                 crate::copystat::submit_step(crate::copystat::SubmitStep::Housekeep, hk_t0);
                 if timeline::active() {
                     timeline::event("housekeep", hk_t0, String::new());
@@ -3254,7 +3372,11 @@ impl Host {
         }
 
         #[cfg(feature = "diagnostics")]
-        let up_t0 = Instant::now();
+        let _up_scope = crate::copystat::StepScope::enter(
+            crate::copystat::SubmitStep::Uploads as u8,
+        );
+        #[cfg(feature = "diagnostics")]
+        let (up_t0, up_flt0) = (Instant::now(), crate::copystat::page_faults());
         #[cfg(feature = "diagnostics")]
         let uploading = crate::watch::Timed(up_t0, crate::copystat::C::UploadsUs);
         let uploads = (!heaps.is_empty() || !textures.is_empty())
@@ -3263,6 +3385,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         {
             drop(uploading);
+            crate::copystat::note_step_faults(
+                crate::copystat::SubmitStep::Uploads as u8,
+                crate::copystat::page_faults().saturating_sub(up_flt0),
+            );
+            drop(_up_scope);
             crate::copystat::submit_step(crate::copystat::SubmitStep::Uploads, up_t0);
             if timeline::active() {
                 timeline::event(
@@ -3291,12 +3418,28 @@ impl Host {
                 .collect();
             for list in &runs {
                 #[cfg(feature = "diagnostics")]
-                let (def_t0, flush_before) = (Instant::now(), crate::copystat::batch_flush_us_now());
+                let _def_scope = crate::copystat::StepScope::enter(
+                    crate::copystat::SubmitStep::DeferredBuild as u8,
+                );
+                #[cfg(feature = "diagnostics")]
+                let (def_t0, flush_before, def_flt0, fl_flt0) = (
+                    Instant::now(),
+                    crate::copystat::batch_flush_us_now(),
+                    crate::copystat::page_faults(),
+                    crate::copystat::batch_flush_faults_now(),
+                );
                 list.run_deferred(&mut batch);
                 #[cfg(feature = "diagnostics")]
                 {
                     let def_us = def_t0.elapsed().as_micros() as u64;
                     let flush_delta = crate::copystat::batch_flush_us_now().saturating_sub(flush_before);
+                    let def_flt = crate::copystat::page_faults().saturating_sub(def_flt0);
+                    let fl_flt = crate::copystat::batch_flush_faults_now().saturating_sub(fl_flt0);
+                    crate::copystat::note_step_faults(
+                        crate::copystat::SubmitStep::DeferredBuild as u8,
+                        def_flt.saturating_sub(fl_flt),
+                    );
+                    drop(_def_scope);
                     crate::copystat::submit_step_us(
                         crate::copystat::SubmitStep::DeferredBuild,
                         def_us.saturating_sub(flush_delta),
@@ -3319,12 +3462,23 @@ impl Host {
                     new_writes.extend(d.writes.iter().copied());
                 }
                 #[cfg(feature = "diagnostics")]
-                let pre_t0 = Instant::now();
+                let _pre_scope = crate::copystat::StepScope::enter(
+                    crate::copystat::SubmitStep::Prelude as u8,
+                );
+                #[cfg(feature = "diagnostics")]
+                let (pre_t0, pre_flt0) = (Instant::now(), crate::copystat::page_faults());
                 #[cfg(feature = "diagnostics")]
                 let _timed = crate::watch::Timed(pre_t0, crate::copystat::C::PreludeUs);
                 let prelude = list.prelude();
                 #[cfg(feature = "diagnostics")]
-                crate::copystat::submit_step(crate::copystat::SubmitStep::Prelude, pre_t0);
+                {
+                    crate::copystat::note_step_faults(
+                        crate::copystat::SubmitStep::Prelude as u8,
+                        crate::copystat::page_faults().saturating_sub(pre_flt0),
+                    );
+                    drop(_pre_scope);
+                    crate::copystat::submit_step(crate::copystat::SubmitStep::Prelude, pre_t0);
+                }
                 if let Some(p) = &prelude {
                     lists.push(Some(p.clone()));
                 }
@@ -3345,7 +3499,11 @@ impl Host {
             timeline::event("batch_flush", t_fl_final, String::new());
         }
         #[cfg(feature = "diagnostics")]
-        let sub_t0 = Instant::now();
+        let _sub_scope = crate::copystat::StepScope::enter(
+            crate::copystat::SubmitStep::D3dSubmit as u8,
+        );
+        #[cfg(feature = "diagnostics")]
+        let (sub_t0, sub_flt0) = (Instant::now(), crate::copystat::page_faults());
         if vram_shadow_enabled() {
             let vram_uploads = crate::shadow::take_vram_uploads();
             self.upload_vram_copies(&vram_uploads, &mut submitted);
@@ -3404,6 +3562,11 @@ impl Host {
         };
         #[cfg(feature = "diagnostics")]
         {
+            crate::copystat::note_step_faults(
+                crate::copystat::SubmitStep::D3dSubmit as u8,
+                crate::copystat::page_faults().saturating_sub(sub_flt0),
+            );
+            drop(_sub_scope);
             crate::copystat::submit_step(crate::copystat::SubmitStep::D3dSubmit, sub_t0);
             if timeline::active() {
                 timeline::event("d3d_submit", sub_t0, format!("t={target}"));
@@ -5711,21 +5874,55 @@ impl Batch {
 
     /// Does the refreshes; returns the bytes copied.
     fn flush(&mut self) -> usize {
-        let flush_started = std::time::Instant::now();
-        #[cfg(feature = "diagnostics")]
-        let _timed = crate::watch::Timed(flush_started, crate::copystat::C::FlushUs);
         self.pending.clear();
-        let items: Vec<_> = self.refreshes.drain(..).collect();
+        let mut items: Vec<_> = self.refreshes.drain(..).collect();
         if items.is_empty() {
             return 0;
         }
+        let flush_started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let _timed = crate::watch::Timed(flush_started, crate::copystat::C::FlushUs);
+        #[cfg(feature = "diagnostics")]
+        let _fl_scope = crate::copystat::StepScope::enter(
+            crate::copystat::SubmitStep::BatchFlush as u8,
+        );
+        #[cfg(feature = "diagnostics")]
+        let ((vp0, gw0), flt0) = (
+            crate::copystat::step_kern_mono(crate::copystat::SubmitStep::BatchFlush as u8),
+            crate::copystat::page_faults(),
+        );
         let total_span: usize = items.iter().map(|&(_, f, t)| t.saturating_sub(f)).sum();
-        let run_par = if parallel_flush_on() {
+        let wp_threads = crate::texture::work_pool_threads();
+        let run_par = if wp_threads >= 2 {
+            items.len() >= 2
+        } else if parallel_flush_on() {
             items.len() >= 2
         } else {
             items.len() >= 4 && total_span >= (256 << 10)
         };
-        let results: Vec<(usize, u64)> = if run_par {
+        let (results, used_threads): (Vec<(usize, u64)>, usize) = if run_par && wp_threads >= 2 {
+            G2_FLUSH_STATS[0].fetch_add(1, Ordering::Relaxed);
+            // Sort largest span first so stragglers start immediately on worker 0.
+            items.sort_unstable_by_key(|&(_, f, t)| std::cmp::Reverse(t.saturating_sub(f)));
+            let copied_out: Vec<std::sync::atomic::AtomicUsize> =
+                (0..items.len()).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
+            let us_out: Vec<std::sync::atomic::AtomicU64> =
+                (0..items.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+            let used = crate::texture::in_parallel_work(items.len(), 1, |i| {
+                let (ref shadow, from, to) = items[i];
+                let started = std::time::Instant::now();
+                let copied = shadow.update(from, to - from);
+                let us = started.elapsed().as_micros() as u64;
+                copied_out[i].store(copied, Ordering::Relaxed);
+                us_out[i].store(us, Ordering::Relaxed);
+            });
+            let res = copied_out
+                .into_iter()
+                .zip(us_out)
+                .map(|(c, u)| (c.into_inner(), u.into_inner()))
+                .collect();
+            (res, used)
+        } else if run_par {
             G2_FLUSH_STATS[0].fetch_add(1, Ordering::Relaxed);
             // Every item names a distinct `Arc<Shadow>` (merged by `pending`),
             // so their host mappings and per-shadow state are strictly disjoint.
@@ -5738,22 +5935,62 @@ impl Batch {
                 let us = started.elapsed().as_micros() as u64;
                 *out[i].lock().unwrap_or_else(|e| e.into_inner()) = (copied, us);
             });
-            out.into_iter()
+            let res = out
+                .into_iter()
                 .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-                .collect()
+                .collect();
+            let legacy_t = std::thread::available_parallelism()
+                .map_or(4, |n| n.get() / 4)
+                .clamp(1, 4)
+                .min(items.len());
+            (res, legacy_t)
         } else {
-            items
+            let res = items
                 .iter()
                 .map(|&(ref shadow, from, to)| {
                     let started = std::time::Instant::now();
                     let copied = shadow.update(from, to - from);
                     (copied, started.elapsed().as_micros() as u64)
                 })
-                .collect()
+                .collect();
+            (res, 1)
         };
-        G2_FLUSH_STATS[1].fetch_add(flush_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let flush_us = flush_started.elapsed().as_micros() as u64;
+        G2_FLUSH_STATS[1].fetch_add(flush_us, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::submit_step(crate::copystat::SubmitStep::BatchFlush, flush_started);
+        {
+            let ((vp1, gw1), flt1) = (
+                crate::copystat::step_kern_mono(crate::copystat::SubmitStep::BatchFlush as u8),
+                crate::copystat::page_faults(),
+            );
+            let flt_d = flt1.saturating_sub(flt0);
+            crate::copystat::note_step_faults(crate::copystat::SubmitStep::BatchFlush as u8, flt_d);
+            crate::copystat::submit_step_us(crate::copystat::SubmitStep::BatchFlush, flush_us);
+            let mut total_copied = 0u64;
+            let mut top = (0usize, 0usize, 0usize, 0u64);
+            for ((_, from, to), &(copied, us)) in items.iter().zip(&results) {
+                total_copied += copied as u64;
+                if us > top.3 {
+                    top = (*from, to.saturating_sub(*from), copied, us);
+                }
+            }
+            crate::copystat::note_slow_flush(crate::copystat::SlowFlush {
+                us: flush_us,
+                items: items.len() as u32,
+                span_bytes: total_span as u64,
+                copied_bytes: total_copied,
+                threads: used_threads as u32,
+                vp_calls: vp1.saturating_sub(vp0),
+                gw_us: gw1.saturating_sub(gw0),
+                faults: flt_d,
+                top_addr: top.0,
+                top_span: top.1,
+                top_copied: top.2,
+                top_us: top.3,
+            });
+            drop(_fl_scope);
+        }
+        let _ = used_threads;
         let mut total = 0;
         for ((shadow, from, to), (copied, us)) in items.into_iter().zip(results) {
             #[cfg(feature = "diagnostics")]
@@ -7509,6 +7746,97 @@ impl Meter {
                             ind_saved as f64 / f,
                         );
                     }
+                    // Task J: per-step kernel costs (`submit_kern:`), top-3 slow sync/flush (`slow_sync:`, `slow_flush:`),
+                    // and idle-core worker pool + late_prewarm telemetry (`taskj_cpu:`).
+                    let skern = crate::copystat::take_submit_kern();
+                    if !skern.is_empty() {
+                        let parts: Vec<String> = skern
+                            .iter()
+                            .map(|k| {
+                                format!(
+                                    "{}[vp={:.0}({:.1}ms) gw={:.1}ms flt={:.0}]",
+                                    k.name,
+                                    k.vp_calls as f64 / f,
+                                    k.vp_us as f64 / 1e3 / f,
+                                    k.gw_us as f64 / 1e3 / f,
+                                    k.faults as f64 / f,
+                                )
+                            })
+                            .collect();
+                        tracing::info!("submit_kern: {}", parts.join(" | "));
+                    }
+                    let ssync = crate::copystat::take_slow_sync();
+                    if !ssync.is_empty() {
+                        let parts: Vec<String> = ssync
+                            .iter()
+                            .map(|s| {
+                                if s.is_wait {
+                                    format!("wait={:.1}ms", s.us as f64 / 1e3)
+                                } else {
+                                    format!(
+                                        "{:.1}ms(h={} dp={} chg={} stale={} take={:.1}ms vp={} gw={:.1}ms flt={} top={}s/{}dp)",
+                                        s.us as f64 / 1e3,
+                                        s.heaps,
+                                        s.dirty_pages,
+                                        s.changed_slots,
+                                        s.stale_slots,
+                                        s.take_us as f64 / 1e3,
+                                        s.vp_calls,
+                                        s.gw_us as f64 / 1e3,
+                                        s.faults,
+                                        s.top_heap_slots,
+                                        s.top_heap_dirty,
+                                    )
+                                }
+                            })
+                            .collect();
+                        tracing::info!("slow_sync (top3): {}", parts.join(" | "));
+                    }
+                    let sfl = crate::copystat::take_slow_flush();
+                    if !sfl.is_empty() {
+                        let parts: Vec<String> = sfl
+                            .iter()
+                            .map(|fl| {
+                                format!(
+                                    "{:.1}ms(n={} span={:.1}MB cp={:.1}MB t={} vp={} gw={:.1}ms flt={} top={:#x}+{}KB->{}KB/{:.1}ms)",
+                                    fl.us as f64 / 1e3,
+                                    fl.items,
+                                    fl.span_bytes as f64 / (1 << 20) as f64,
+                                    fl.copied_bytes as f64 / (1 << 20) as f64,
+                                    fl.threads,
+                                    fl.vp_calls,
+                                    fl.gw_us as f64 / 1e3,
+                                    fl.faults,
+                                    fl.top_addr,
+                                    fl.top_span >> 10,
+                                    fl.top_copied >> 10,
+                                    fl.top_us as f64 / 1e3,
+                                )
+                            })
+                            .collect();
+                        tracing::info!("slow_flush (top3): {}", parts.join(" | "));
+                    }
+                    let wp_mode = crate::live::work_pool();
+                    let wp_t = crate::texture::work_pool_threads();
+                    let wp_calls = crate::texture::take_work_pool_calls();
+                    let lp_on = crate::live::late_prewarm();
+                    let lp_s = [
+                        LATE_PREWARM_STATS[0].swap(0, Ordering::Relaxed),
+                        LATE_PREWARM_STATS[1].swap(0, Ordering::Relaxed),
+                        LATE_PREWARM_STATS[2].swap(0, Ordering::Relaxed),
+                    ];
+                    if wp_mode != 0 || wp_calls > 0 || lp_on || lp_s[0] > 0 {
+                        tracing::info!(
+                            "taskj_cpu: work_pool={}(t={} calls={:.1}/f) late_prewarm={} (runs={:.1}/f {:.1}ms {:.1}MB/f)",
+                            wp_mode,
+                            wp_t,
+                            wp_calls as f64 / f,
+                            u8::from(lp_on),
+                            lp_s[0] as f64 / f,
+                            lp_s[1] as f64 / 1e3 / f,
+                            lp_s[2] as f64 / (1 << 20) as f64 / f,
+                        );
+                    }
                     let vs_mb = vram_shadow_mb();
                     let pr_on = crate::live::pool_reclaim();
                     let vg_mb = vram_gate_mb();
@@ -8963,6 +9291,54 @@ mod present_plane_tests {
         let (k, ns) = crate::copystat::take_stale_diag();
         assert_eq!(k[6], 12);
         assert_eq!(ns[4], 99_000);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn taskj_step_kern_slow_log_and_work_pool() {
+        let _ = crate::copystat::take_submit_kern();
+        {
+            let _scope = crate::copystat::StepScope::enter(
+                crate::copystat::SubmitStep::BatchFlush as u8,
+            );
+            let sum = std::sync::atomic::AtomicUsize::new(0);
+            let used = crate::texture::in_parallel_work_with(64, 4, 3, |i| {
+                if i == 0 {
+                    crate::copystat::note_step_vp(120);
+                    crate::copystat::note_step_guard_wait(45);
+                }
+                sum.fetch_add(i + 1, Ordering::Relaxed);
+            });
+            assert_eq!(sum.load(Ordering::Relaxed), 64 * 65 / 2);
+            assert!(used >= 2);
+            crate::copystat::note_step_faults(crate::copystat::SubmitStep::BatchFlush as u8, 7);
+        }
+        let sk = crate::copystat::take_submit_kern();
+        let bf = sk.iter().find(|k| k.name == "batch_flush").expect("batch_flush kern");
+        assert_eq!(bf.vp_calls, 1);
+        assert_eq!(bf.vp_us, 120);
+        assert_eq!(bf.gw_us, 45);
+        assert_eq!(bf.faults, 7);
+
+        let _ = crate::copystat::take_slow_flush();
+        crate::copystat::note_slow_flush(crate::copystat::SlowFlush {
+            us: 63_400,
+            items: 12,
+            span_bytes: 8 << 20,
+            copied_bytes: 2 << 20,
+            threads: 4,
+            vp_calls: 15,
+            gw_us: 3_200,
+            faults: 40,
+            top_addr: 0x1000,
+            top_span: 4 << 20,
+            top_copied: 1 << 20,
+            top_us: 40_000,
+        });
+        let sf = crate::copystat::take_slow_flush();
+        assert_eq!(sf.len(), 1);
+        assert_eq!(sf[0].us, 63_400);
+        assert_eq!(sf[0].threads, 4);
     }
 }
 

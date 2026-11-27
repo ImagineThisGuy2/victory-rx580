@@ -184,12 +184,18 @@ fn mirror(handle: u64) {
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     let t0 = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let tag = crate::copystat::current_step_tag();
+    #[cfg(feature = "diagnostics")]
+    let ((vp0, gw0), flt0) = (crate::copystat::step_kern_mono(tag), crate::copystat::page_faults());
     // Read-held throughout: a heap is not dropped while its slots are made.
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "diagnostics")]
     let t_take = std::time::Instant::now();
     let mut work: Vec<(&host::HostHeap, Vec<(usize, usize)>, u64, u64, u32)> = Vec::new();
     let mut total_pages = 0u64;
+    let mut top_heap_slots = 0u32;
+    let mut top_heap_dirty = 0u32;
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -207,18 +213,25 @@ pub(crate) fn sync_heaps() {
             }
         }
         if !pages.is_empty() {
-            total_pages += pages.len() as u64;
+            let p_n = pages.len() as u32;
+            if p_n > top_heap_dirty {
+                top_heap_dirty = p_n;
+                top_heap_slots = heap.desc.count;
+            }
+            total_pages += u64::from(p_n);
             work.push((host, pages, start, step, heap.desc.count));
         }
     }
     #[cfg(feature = "diagnostics")]
+    let take_us = t_take.elapsed().as_micros() as u64;
+    #[cfg(feature = "diagnostics")]
     {
-        crate::copystat::sync_sub_us(
-            crate::copystat::SyncSub::TakePages,
-            t_take.elapsed().as_micros() as u64,
-        );
+        crate::copystat::sync_sub_us(crate::copystat::SyncSub::TakePages, take_us);
         crate::copystat::sync_sub_counts(work.is_empty(), total_pages, 0);
     }
+    let dirty_heaps = work.len() as u32;
+    let changed_slots = AtomicU64::new(0);
+    let stale_slots = AtomicU64::new(0);
     if mirror_fast_mode() & 1 != 0 && work.len() >= 2 {
         // `VICTORY_MIRROR_FAST=heaps|all` (ka1 59b827e0): mirror changed heaps
         // in parallel (largest heap on calling thread, others >= 4 pages on
@@ -231,16 +244,24 @@ pub(crate) fn sync_heaps() {
             for item in rest {
                 if item.1.len() >= 4 {
                     parallel_count += 1;
+                    let cs = &changed_slots;
+                    let ss = &stale_slots;
                     s.spawn(move || {
-                        item.0.sync_pages(&item.1, item.2, item.3, item.4);
+                        let (c, st) = item.0.sync_pages(&item.1, item.2, item.3, item.4);
+                        cs.fetch_add(c, Ordering::Relaxed);
+                        ss.fetch_add(st, Ordering::Relaxed);
                     });
                 } else {
                     small.push(item);
                 }
             }
-            first.0.sync_pages(&first.1, first.2, first.3, first.4);
+            let (c, st) = first.0.sync_pages(&first.1, first.2, first.3, first.4);
+            changed_slots.fetch_add(c, Ordering::Relaxed);
+            stale_slots.fetch_add(st, Ordering::Relaxed);
             for item in small {
-                item.0.sync_pages(&item.1, item.2, item.3, item.4);
+                let (c, st) = item.0.sync_pages(&item.1, item.2, item.3, item.4);
+                changed_slots.fetch_add(c, Ordering::Relaxed);
+                stale_slots.fetch_add(st, Ordering::Relaxed);
             }
         });
         if parallel_count > 0 {
@@ -248,10 +269,36 @@ pub(crate) fn sync_heaps() {
         }
     } else {
         for (host, pages, start, step, count) in work {
-            host.sync_pages(&pages, start, step, count);
+            let (c, st) = host.sync_pages(&pages, start, step, count);
+            changed_slots.fetch_add(c, Ordering::Relaxed);
+            stale_slots.fetch_add(st, Ordering::Relaxed);
         }
     }
-    G2_SYNC_STATS[5].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let elapsed_us = t0.elapsed().as_micros() as u64;
+    G2_SYNC_STATS[5].fetch_add(elapsed_us, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        let ((vp1, gw1), flt1) = (crate::copystat::step_kern_mono(tag), crate::copystat::page_faults());
+        let flt_d = flt1.saturating_sub(flt0);
+        if tag == crate::copystat::KERN_HEAPS_BG {
+            crate::copystat::note_step_faults(tag, flt_d);
+        }
+        crate::copystat::note_slow_sync(crate::copystat::SlowSync {
+            us: elapsed_us,
+            is_wait: false,
+            heaps: dirty_heaps,
+            dirty_pages: total_pages,
+            changed_slots: changed_slots.load(Ordering::Relaxed),
+            stale_slots: stale_slots.load(Ordering::Relaxed),
+            take_us,
+            vp_calls: vp1.saturating_sub(vp0),
+            gw_us: gw1.saturating_sub(gw0),
+            faults: flt_d,
+            top_heap_slots,
+            top_heap_dirty,
+        });
+    }
+    let _ = (dirty_heaps, top_heap_slots, top_heap_dirty);
 }
 
 /// Group 2 heap-sync / port-journal counters:
@@ -327,6 +374,8 @@ fn ensure_sync_worker() {
                         }
                         g.1 + 1
                     };
+                    #[cfg(feature = "diagnostics")]
+                    let _scope = crate::copystat::StepScope::enter(crate::copystat::KERN_HEAPS_BG);
                     sync_heaps();
                     let mut g = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
                     g.1 = round;
@@ -460,7 +509,23 @@ pub(crate) fn sync_heaps_for_submission() {
         target
     };
     let _ = target;
-    G2_SYNC_STATS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let wait_ns = t0.elapsed().as_nanos() as u64;
+    G2_SYNC_STATS[0].fetch_add(wait_ns, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::note_slow_sync(crate::copystat::SlowSync {
+        us: wait_ns / 1000,
+        is_wait: true,
+        heaps: 0,
+        dirty_pages: 0,
+        changed_slots: 0,
+        stale_slots: 0,
+        take_us: 0,
+        vp_calls: 0,
+        gw_us: 0,
+        faults: 0,
+        top_heap_slots: 0,
+        top_heap_dirty: 0,
+    });
 }
 
 /// Makes the views of slots `slots` that were left null (textures the title
@@ -489,9 +554,15 @@ pub(crate) fn make_read(slots: &[u32]) {
     tests::while_making(slots);
     // Several at a time (each a committed texture; hundreds in a new shot,
     // 7 % of the submitting thread when made one by one, run evict5).
-    crate::texture::in_parallel(placed.len(), |i| {
-        let _ = host::placed_texture(&placed[i]);
-    });
+    if crate::texture::work_pool_threads() >= 2 {
+        crate::texture::in_parallel_work(placed.len(), 1, |i| {
+            let _ = host::placed_texture(&placed[i]);
+        });
+    } else {
+        crate::texture::in_parallel(placed.len(), |i| {
+            let _ = host::placed_texture(&placed[i]);
+        });
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
