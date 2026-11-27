@@ -171,6 +171,12 @@ static WORK_POOL: AtomicU32 = AtomicU32::new(0);
 /// Task J: pre-refresh non-overlapping read-only buffers of the waiting piece during
 /// `late_wait` GPU settles (`late_prewarm`: 0 off default, 1 on).
 static LATE_PREWARM: AtomicBool = AtomicBool::new(false);
+/// Task K: 64-shard cache-aligned 2 MiB `GUARDS` + zero-lock-across-`VirtualProtect`/`save`
+/// + lock-free `BUSY_RANGES` fast path (`guards_shard`: 0 off default, 1 on).
+static GUARDS_SHARD: AtomicBool = AtomicBool::new(false);
+/// Task K: frame-based hot-page rest keeping repeatedly written pages unprotected
+/// for `N` whole frames (`hot_frames`: 0 off default, 1..=60).
+static HOT_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -427,6 +433,14 @@ pub(crate) fn init() {
         let late_prewarm = std::env::var("VICTORY_LATE_PREWARM")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         LATE_PREWARM.store(late_prewarm, Relaxed);
+        let guards_shard = std::env::var("VICTORY_GUARDS_SHARD")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        GUARDS_SHARD.store(guards_shard, Relaxed);
+        let hot_frames = std::env::var("VICTORY_HOT_FRAMES")
+            .ok()
+            .and_then(|v| parse_hot_frames(&v))
+            .unwrap_or(0);
+        HOT_FRAMES.store(hot_frames, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -832,6 +846,26 @@ pub(crate) fn work_pool() -> u32 {
 pub(crate) fn late_prewarm() -> bool {
     init();
     LATE_PREWARM.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn guards_shard() -> bool {
+    init();
+    GUARDS_SHARD.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn hot_frames() -> u64 {
+    init();
+    HOT_FRAMES.load(Relaxed)
+}
+
+fn parse_hot_frames(val: &str) -> Option<u64> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0),
+        "on" | "true" | "yes" => Some(4),
+        s => s.parse::<u64>().ok().filter(|&n| n <= 60),
+    }
 }
 
 fn parse_work_pool(val: &str) -> Option<u32> {
@@ -1633,6 +1667,26 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid late_prewarm ignored");
                 }
             }
+            "guards_shard" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = GUARDS_SHARD.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: guards_shard={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid guards_shard ignored");
+                }
+            }
+            "hot_frames" => {
+                if let Some(next) = parse_hot_frames(val) {
+                    let prev = HOT_FRAMES.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: hot_frames={next} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid hot_frames ignored");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -2165,5 +2219,16 @@ mod tests {
         assert_eq!(work_pool(), 4);
         apply_text("work_pool=0\nlate_prewarm=0\n");
         assert!(work_pool() == 0 && !late_prewarm());
+    }
+
+    #[test]
+    fn taskk_switches_default_off_and_toggle_live() {
+        assert!(!guards_shard() && hot_frames() == 0);
+        apply_text("guards_shard=1\nhot_frames=8\n");
+        assert!(guards_shard() && hot_frames() == 8);
+        apply_text("hot_frames=on\n");
+        assert_eq!(hot_frames(), 4);
+        apply_text("guards_shard=0\nhot_frames=0\n");
+        assert!(!guards_shard() && hot_frames() == 0);
     }
 }

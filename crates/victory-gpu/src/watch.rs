@@ -284,6 +284,229 @@ pub(crate) fn take_taskf_watch_stats() -> [u64; 6] {
     std::array::from_fn(|i| TASKF_WATCH_STATS[i].swap(0, Ordering::Relaxed))
 }
 
+/// Task K: 64 cache-line-aligned 2 MiB shards + zero-lock-across-`VirtualProtect`/`save`
+/// (`VICTORY_GUARDS_SHARD`, live `guards_shard`, default OFF).
+pub(crate) fn guards_shard() -> bool {
+    #[cfg(test)]
+    if let Some(v) = GUARDS_SHARD_IN_TEST.get() {
+        return v;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::guards_shard()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_GUARDS_SHARD").is_some_and(|v| v == "1"))
+    }
+}
+
+/// Task K: frame-based hot-page rest keeping repeatedly written pages unprotected
+/// for `N` whole frames (`VICTORY_HOT_FRAMES`, live `hot_frames`, default 0 = OFF).
+pub(crate) fn hot_frames() -> u64 {
+    #[cfg(test)]
+    if let Some(v) = HOT_FRAMES_IN_TEST.get() {
+        return v;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::hot_frames()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("VICTORY_HOT_FRAMES")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&n| n <= 60)
+                .unwrap_or(0)
+        })
+    }
+}
+
+/// Monotonic frame counter bumped in `frame_done()` for `hot_frames`.
+static CURRENT_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Task K counters: `[0]` hot_frames kept skips, `[1]` shard lock ops.
+static TASKK_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Task K #1: holder-role hold-time histogram + top-5 longest holds (`guards_hold:`, `guards_top5:`).
+#[repr(usize)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardRole {
+    OnWrite = 0,
+    TakeSplit = 1,
+    Writing = 2,
+    WritingDrop = 3,
+    Taken = 4,
+    TrackAdd = 5,
+    TrackDrop = 6,
+    BatchLand = 7,
+    RemapAlias = 8,
+    Retake = 9,
+}
+const GUARD_ROLES: usize = 10;
+const GUARD_ROLE_NAMES: [&str; GUARD_ROLES] = [
+    "on_write",
+    "take_split",
+    "writing",
+    "writing_drop",
+    "taken",
+    "track_add",
+    "track_drop",
+    "batch_land",
+    "remap_alias",
+    "retake",
+];
+#[cfg(feature = "diagnostics")]
+static ROLE_CALLS: [AtomicU64; GUARD_ROLES] = [const { AtomicU64::new(0) }; GUARD_ROLES];
+#[cfg(feature = "diagnostics")]
+static ROLE_US: [AtomicU64; GUARD_ROLES] = [const { AtomicU64::new(0) }; GUARD_ROLES];
+#[cfg(feature = "diagnostics")]
+static ROLE_MAX_US: [AtomicU64; GUARD_ROLES] = [const { AtomicU64::new(0) }; GUARD_ROLES];
+#[cfg(feature = "diagnostics")]
+static ROLE_IS_WRITE: [AtomicU64; GUARD_ROLES] = [const { AtomicU64::new(0) }; GUARD_ROLES];
+/// Histogram buckets: `[0]` <10us, `[1]` 10-100us, `[2]` 100us-1ms, `[3]` 1-5ms, `[4]` >=5ms.
+#[cfg(feature = "diagnostics")]
+static ROLE_HIST: [[AtomicU64; 5]; GUARD_ROLES] =
+    [const { [const { AtomicU64::new(0) }; 5] }; GUARD_ROLES];
+
+#[cfg(feature = "diagnostics")]
+#[derive(Clone)]
+struct GuardHoldTop {
+    us: u64,
+    role: GuardRole,
+    is_write: bool,
+    step: &'static str,
+    vp_calls: u64,
+    pages: usize,
+}
+
+#[cfg(feature = "diagnostics")]
+static TOP_HOLDS: Mutex<Vec<GuardHoldTop>> = Mutex::new(Vec::new());
+
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn record_guard_hold(role: GuardRole, is_write: bool, us: u64, vp_calls: u64, pages: usize) {
+    let idx = role as usize;
+    ROLE_CALLS[idx].fetch_add(1, Ordering::Relaxed);
+    ROLE_US[idx].fetch_add(us, Ordering::Relaxed);
+    ROLE_MAX_US[idx].fetch_max(us, Ordering::Relaxed);
+    if is_write {
+        ROLE_IS_WRITE[idx].fetch_add(1, Ordering::Relaxed);
+    }
+    let b = if us < 10 {
+        0
+    } else if us < 100 {
+        1
+    } else if us < 1_000 {
+        2
+    } else if us < 5_000 {
+        3
+    } else {
+        4
+    };
+    ROLE_HIST[idx][b].fetch_add(1, Ordering::Relaxed);
+    if us >= 500 {
+        let entry = GuardHoldTop {
+            us,
+            role,
+            is_write,
+            step: crate::copystat::current_step_name(),
+            vp_calls,
+            pages,
+        };
+        if let Ok(mut g) = TOP_HOLDS.try_lock() {
+            if g.len() < 5 {
+                g.push(entry);
+            } else if let Some((min_i, min_e)) = g.iter().enumerate().min_by_key(|(_, e)| e.us)
+                && entry.us > min_e.us
+            {
+                g[min_i] = entry;
+            }
+        }
+    }
+}
+
+/// Logs Task K `guards_hold:`, `guards_top5:`, and `taskk_guard:` every 5 s.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn log_guard_hold_lines(frames: f64) {
+    let f = frames.max(1.0);
+    let mut rows: Vec<(usize, u64, u64, u64, u64, [u64; 5])> = Vec::with_capacity(GUARD_ROLES);
+    for i in 0..GUARD_ROLES {
+        let calls = ROLE_CALLS[i].swap(0, Ordering::Relaxed);
+        let us = ROLE_US[i].swap(0, Ordering::Relaxed);
+        let max_us = ROLE_MAX_US[i].swap(0, Ordering::Relaxed);
+        let wr = ROLE_IS_WRITE[i].swap(0, Ordering::Relaxed);
+        let hist = std::array::from_fn(|b| ROLE_HIST[i][b].swap(0, Ordering::Relaxed));
+        if calls > 0 {
+            rows.push((i, calls, us, max_us, wr, hist));
+        }
+    }
+    if !rows.is_empty() {
+        rows.sort_by(|a, b| b.2.cmp(&a.2));
+        let parts: Vec<String> = rows
+            .iter()
+            .take(8)
+            .map(|&(i, calls, us, max_us, wr, hist)| {
+                let rw = if wr == calls {
+                    "W"
+                } else if wr == 0 {
+                    "R"
+                } else {
+                    "RW"
+                };
+                format!(
+                    "{}({rw}) {:.0}x {:.1}ms max={:.2}ms [{:.0}/{:.0}/{:.0}/{:.0}/{:.0}]",
+                    GUARD_ROLE_NAMES[i],
+                    calls as f64 / f,
+                    us as f64 / 1e3 / f,
+                    max_us as f64 / 1e3,
+                    hist[0] as f64 / f,
+                    hist[1] as f64 / f,
+                    hist[2] as f64 / f,
+                    hist[3] as f64 / f,
+                    hist[4] as f64 / f,
+                )
+            })
+            .collect();
+        tracing::info!("guards_hold (<10u/100u/1m/5m/5m+): {}", parts.join(" | "));
+    }
+    let mut tops = std::mem::take(&mut *TOP_HOLDS.lock().unwrap_or_else(|e| e.into_inner()));
+    if !tops.is_empty() {
+        tops.sort_by(|a, b| b.us.cmp(&a.us));
+        let parts: Vec<String> = tops
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}({}) {:.2}ms step={} vp={} p={}",
+                    GUARD_ROLE_NAMES[t.role as usize],
+                    if t.is_write { "W" } else { "R" },
+                    t.us as f64 / 1e3,
+                    t.step,
+                    t.vp_calls,
+                    t.pages,
+                )
+            })
+            .collect();
+        tracing::info!("guards_top5 (>0.5ms): {}", parts.join(" | "));
+    }
+    let gs = guards_shard();
+    let hf = hot_frames();
+    let hf_kept = TASKK_STATS[0].swap(0, Ordering::Relaxed);
+    let sh_ops = TASKK_STATS[1].swap(0, Ordering::Relaxed);
+    if gs || hf > 0 || hf_kept > 0 || sh_ops > 0 {
+        tracing::info!(
+            "taskk_guard: guards_shard={} (shard_ops={:.0}/f) hot_frames={} (kept={:.0}/f)",
+            u8::from(gs),
+            sh_ops as f64 / f,
+            hf,
+            hf_kept as f64 / f,
+        );
+    }
+}
+
 /// Task F: fast watch path (`VICTORY_WATCH_FAST`, live `watch_fast`, default OFF).
 pub(crate) fn watch_fast() -> bool {
     #[cfg(test)]
@@ -546,6 +769,8 @@ thread_local! {
     static WATCH_INTERVALS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static WATCH_FAST_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static HOT_REST_IN_TEST: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    static GUARDS_SHARD_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static HOT_FRAMES_IN_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether a write fault opens only the faulting view and leaves alias views
@@ -674,251 +899,431 @@ pub(crate) struct Tracked {
     untracked: Vec<(usize, usize)>,
 }
 
-struct Guards {
-    /// Blocks (pages) we made read-only (atomic bitset; mutable under shared
-    /// lock when the caller holds the page's [`Claims`]).
-    protected: Blocks,
-    /// The trackers holding each page.
-    holders: BTreeMap<usize, Vec<Arc<Changed>>>,
-    /// Pages `[first, last)` of writes the guards do not see that are under
-    /// way ([`Writing`]): not guarded until they end, or the write fails.
-    busy: Vec<(usize, usize)>,
-    /// Pages showing the same physical pages elsewhere, both ways, as the
-    /// runtime told when it mapped them: a write at one marks the others,
-    /// with no question to the runtime (whose lock its page mappings hold
-    /// for long).
-    alias_of: BTreeMap<usize, Vec<usize>>,
-    /// Pages opened by a write fault and when, for [`guard_rest`]. Behind its
-    /// own lock so shared fault handlers can update it concurrently.
-    opened: Mutex<Option<HashMap<usize, Instant>>>,
-    /// Tracked pages written this frame and the frame before (diagnostics).
-    #[cfg(feature = "diagnostics")]
-    written: Mutex<BTreeSet<usize>>,
-    #[cfg(feature = "diagnostics")]
-    written_before: BTreeSet<usize>,
+/// 64 cache-line-aligned shards partitioned by 2 MiB region (`32 * 64 KiB` pages
+/// per shard). Single source of truth for `holders`, `alias_of`, and `opened` so
+/// toggling `guards_shard=0 <-> 1` live requires zero migration and cannot race.
+const GUARD_SHARDS: usize = 64;
+
+#[inline]
+fn shard_idx(page: usize) -> usize {
+    (page >> 5) & (GUARD_SHARDS - 1)
 }
 
-impl Guards {
-    fn is_busy(&self, page: usize) -> bool {
-        self.busy.iter().any(|&(a, b)| (a..b).contains(&page))
-    }
+struct ShardData {
+    holders: BTreeMap<usize, Vec<Arc<Changed>>>,
+    alias_of: BTreeMap<usize, Vec<usize>>,
+}
 
-    fn effective_rest(page: usize, base_rest: Duration, hot: Duration) -> (Duration, bool) {
-        if !hot.is_zero() && hot > base_rest && HOT_PAGES.contains(page) {
-            (hot, true)
-        } else {
-            (base_rest, false)
+#[repr(align(64))]
+struct GuardShard {
+    inner: RwLock<ShardData>,
+    /// Pages opened by a write fault in this shard: `(opened_at, hot_until_frame)`.
+    opened: Mutex<Option<HashMap<usize, (Instant, u64)>>>,
+}
+
+impl GuardShard {
+    const fn new() -> Self {
+        Self {
+            inner: RwLock::new(ShardData {
+                holders: BTreeMap::new(),
+                alias_of: BTreeMap::new(),
+            }),
+            opened: Mutex::new(None),
         }
     }
+}
 
-    fn rests(&self, page: usize, rest: Duration) -> bool {
-        self.rests_at(page, rest, hot_rest(), Instant::now(), watch_fast())
+static SHARDS: [GuardShard; GUARD_SHARDS] = [const { GuardShard::new() }; GUARD_SHARDS];
+/// Blocks (pages) we made read-only (already lock-free `AtomicBits`).
+static PROTECTED_SET: Blocks = Blocks::new();
+/// Active `Writing` / `BatchWriting` ranges `[first, last)` with an O(1) lock-free
+/// empty fast path (`BUSY_RANGE_COUNT == 0`).
+static BUSY_RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static BUSY_RANGE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Legacy global `GUARDS` gate — ONLY acquired when `guards_shard() == false`.
+/// Strict lock order: `GUARDS_GLOBAL` (outer, if taken) -> `SHARDS[s]` (inner,
+/// one shard at a time, never two shards simultaneously) -> `Changed::0`.
+static GUARDS_GLOBAL: RwLock<()> = RwLock::new(());
+
+#[inline]
+fn is_busy_page(page: usize) -> bool {
+    if BUSY_RANGE_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
     }
+    BUSY_RANGES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(a, b)| (a..b).contains(&page))
+}
 
-    fn rests_at(&self, page: usize, rest: Duration, hot: Duration, now: Instant, fast: bool) -> bool {
-        let (limit, is_hot) = Self::effective_rest(page, rest, hot);
-        if limit.is_zero() {
-            return false;
+fn push_busy_range(first: usize, last: usize) {
+    let mut b = BUSY_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    b.push((first, last));
+    BUSY_RANGE_COUNT.store(b.len(), Ordering::Release);
+}
+
+fn push_busy_ranges(runs: &[(usize, usize)]) {
+    let mut b = BUSY_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    b.extend_from_slice(runs);
+    BUSY_RANGE_COUNT.store(b.len(), Ordering::Release);
+}
+
+fn pop_busy_range(first: usize, last: usize) {
+    let mut b = BUSY_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = b.iter().position(|&r| r == (first, last)) {
+        b.swap_remove(i);
+    }
+    BUSY_RANGE_COUNT.store(b.len(), Ordering::Release);
+}
+
+fn pop_busy_ranges(runs: &[(usize, usize)]) {
+    let mut b = BUSY_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    for &(first, last) in runs {
+        if let Some(i) = b.iter().position(|&r| r == (first, last)) {
+            b.swap_remove(i);
         }
-        if fast && !RESTING.contains(page) {
-            TASKF_WATCH_STATS[TF_REST_FAST_SKIP].fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        let still_resting = match opened.as_mut() {
-            Some(m) => match m.get(&page) {
-                Some(&at) => {
-                    if now.saturating_duration_since(at) < limit {
-                        true
-                    } else {
-                        if fast {
-                            m.remove(&page);
-                            RESTING.clear(page);
-                        }
-                        false
-                    }
+    }
+    BUSY_RANGE_COUNT.store(b.len(), Ordering::Release);
+}
+
+fn effective_rest(page: usize, base_rest: Duration, hot: Duration) -> (Duration, bool) {
+    if !hot.is_zero() && hot > base_rest && HOT_PAGES.contains(page) {
+        (hot, true)
+    } else {
+        (base_rest, false)
+    }
+}
+
+fn rests_at_page(
+    page: usize,
+    rest: Duration,
+    hot: Duration,
+    hf: u64,
+    now: Instant,
+    cur_frame: u64,
+    fast: bool,
+) -> bool {
+    let (limit, is_hot_ms) = effective_rest(page, rest, hot);
+    let check_hf = hf > 0 && HOT_PAGES.contains(page);
+    if limit.is_zero() && !check_hf {
+        return false;
+    }
+    if (fast || guards_shard()) && !RESTING.contains(page) && !check_hf {
+        TASKF_WATCH_STATS[TF_REST_FAST_SKIP].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let shard = &SHARDS[shard_idx(page)];
+    let mut opened = shard.opened.lock().unwrap_or_else(|e| e.into_inner());
+    let (still_ms, still_hf) = match opened.as_mut() {
+        Some(m) => match m.get(&page).copied() {
+            Some((at, until_frame)) => {
+                let ms_ok = !limit.is_zero() && now.saturating_duration_since(at) < limit;
+                let hf_ok = check_hf && cur_frame < until_frame;
+                if check_hf && !hf_ok {
+                    HOT_PAGES.clear(page);
+                    SEEN_FAULT.clear(page);
                 }
-                None => {
-                    if fast {
-                        RESTING.clear(page);
-                    }
-                    false
-                }
-            },
-            None => {
-                if fast {
+                if !ms_ok && !hf_ok && (fast || guards_shard()) {
+                    m.remove(&page);
                     RESTING.clear(page);
                 }
-                false
+                (ms_ok, hf_ok)
             }
-        };
-        if still_resting && is_hot {
-            TASKF_WATCH_STATS[TF_HOT_KEPT].fetch_add(1, Ordering::Relaxed);
-        }
-        still_resting
-    }
-
-    fn alias_open(&self, page: usize, rest: Duration) -> bool {
-        self.alias_open_at(page, rest, hot_rest(), Instant::now(), watch_fast())
-    }
-
-    fn alias_open_at(
-        &self,
-        page: usize,
-        rest: Duration,
-        hot: Duration,
-        now: Instant,
-        fast: bool,
-    ) -> bool {
-        self.alias_of.get(&page).is_some_and(|o| {
-            o.iter()
-                .any(|&a| self.is_busy(a) || self.rests_at(a, rest, hot, now, fast))
-        })
-    }
-
-    fn note_opened(&self, page: usize) {
-        const MANY: usize = 1 << 13;
-        let hot_ms = hot_rest().as_millis();
-        if hot_ms > 0 && !SEEN_FAULT.try_set(page) {
-            HOT_PAGES.set(page);
-        }
-        let retain_ms = 50u128.max(hot_ms + 50);
-        let now = Instant::now();
-        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        let map = opened.get_or_insert_with(HashMap::new);
-        if map.len() >= MANY {
-            map.retain(|&p, at| {
-                let keep = now.saturating_duration_since(*at).as_millis() < retain_ms;
-                if !keep {
-                    RESTING.clear(p);
+            None => {
+                if check_hf {
+                    HOT_PAGES.clear(page);
                 }
-                keep
-            });
-            if map.len() >= MANY {
-                for &p in map.keys() {
-                    RESTING.clear(p);
+                if fast || guards_shard() {
+                    RESTING.clear(page);
                 }
-                map.clear();
+                (false, false)
             }
+        },
+        None => {
+            if check_hf {
+                HOT_PAGES.clear(page);
+            }
+            if fast || guards_shard() {
+                RESTING.clear(page);
+            }
+            (false, false)
         }
-        map.insert(page, now);
-        RESTING.set(page);
+    };
+    if still_hf {
+        TASKK_STATS[0].fetch_add(1, Ordering::Relaxed);
+        return true;
     }
+    if still_ms && is_hot_ms {
+        TASKF_WATCH_STATS[TF_HOT_KEPT].fetch_add(1, Ordering::Relaxed);
+    }
+    still_ms
 }
 
-static GUARDS: RwLock<Guards> = RwLock::new(Guards {
-    protected: Blocks::new(),
-    holders: BTreeMap::new(),
-    busy: Vec::new(),
-    alias_of: BTreeMap::new(),
-    opened: Mutex::new(None),
+fn note_opened_page(page: usize) {
+    const MANY_PER_SHARD: usize = 512;
+    let hot_ms = hot_rest().as_millis();
+    let hf = hot_frames();
+    let cur_frame = CURRENT_FRAME.load(Ordering::Relaxed);
+    if (hot_ms > 0 || hf > 0) && !SEEN_FAULT.try_set(page) {
+        HOT_PAGES.set(page);
+    }
+    let until_frame = if hf > 0 && HOT_PAGES.contains(page) {
+        cur_frame.saturating_add(hf)
+    } else {
+        0
+    };
+    let retain_ms = 50u128.max(hot_ms + 50);
+    let now = Instant::now();
+    let shard = &SHARDS[shard_idx(page)];
+    let mut opened = shard.opened.lock().unwrap_or_else(|e| e.into_inner());
+    let map = opened.get_or_insert_with(HashMap::new);
+    if map.len() >= MANY_PER_SHARD {
+        map.retain(|&p, &mut (at, until)| {
+            let keep = now.saturating_duration_since(at).as_millis() < retain_ms
+                || (hf > 0 && cur_frame < until);
+            if !keep {
+                RESTING.clear(p);
+                if hf > 0 {
+                    HOT_PAGES.clear(p);
+                }
+            }
+            keep
+        });
+        if map.len() >= MANY_PER_SHARD {
+            for &p in map.keys() {
+                RESTING.clear(p);
+            }
+            map.clear();
+        }
+    }
+    map.insert(page, (now, until_frame));
+    RESTING.set(page);
+}
+
+struct ShardReadGuard<'a> {
+    guard: Option<std::sync::RwLockReadGuard<'a, ShardData>>,
     #[cfg(feature = "diagnostics")]
-    written: Mutex::new(BTreeSet::new()),
-    #[cfg(feature = "diagnostics")]
-    written_before: BTreeSet::new(),
-});
-
-#[cfg(not(feature = "diagnostics"))]
-fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
-    GUARDS.write().unwrap_or_else(|e| e.into_inner())
+    started: Option<(Instant, GuardRole, u64, usize)>,
 }
 
-#[cfg(not(feature = "diagnostics"))]
-fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
-    GUARDS.read().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The guard lock (exclusive), timed while held by the line that took it
-/// (diagnostics: [`held_times`]).
-#[cfg(feature = "diagnostics")]
-#[track_caller]
-fn guards() -> Held {
-    let line = std::panic::Location::caller().line();
-    let t_wait = std::time::Instant::now();
-    let guard = GUARDS.write().unwrap_or_else(|e| e.into_inner());
-    crate::copystat::note_step_guard_wait(t_wait.elapsed().as_micros() as u64);
-    Held(Some(guard), std::time::Instant::now(), line)
-}
-
-/// The guard lock (shared, for `VICTORY_PORT_GUARD=1`), timed while held.
-#[cfg(feature = "diagnostics")]
-#[track_caller]
-fn guards_shared() -> HeldShared {
-    let line = std::panic::Location::caller().line();
-    let t_wait = std::time::Instant::now();
-    let guard = GUARDS.read().unwrap_or_else(|e| e.into_inner());
-    crate::copystat::note_step_guard_wait(t_wait.elapsed().as_micros() as u64);
-    HeldShared(Some(guard), std::time::Instant::now(), line)
-}
-
-#[cfg(feature = "diagnostics")]
-struct Held(Option<std::sync::RwLockWriteGuard<'static, Guards>>, std::time::Instant, u32);
-
-#[cfg(feature = "diagnostics")]
-impl std::ops::Deref for Held {
-    type Target = Guards;
-    fn deref(&self) -> &Guards {
-        self.0.as_ref().expect("held until dropped")
+impl std::ops::Deref for ShardReadGuard<'_> {
+    type Target = ShardData;
+    fn deref(&self) -> &ShardData {
+        self.guard.as_ref().expect("held until dropped")
     }
 }
 
-#[cfg(feature = "diagnostics")]
-impl std::ops::DerefMut for Held {
-    fn deref_mut(&mut self) -> &mut Guards {
-        self.0.as_mut().expect("held until dropped")
-    }
-}
-
-#[cfg(feature = "diagnostics")]
-struct HeldShared(Option<std::sync::RwLockReadGuard<'static, Guards>>, std::time::Instant, u32);
-
-#[cfg(feature = "diagnostics")]
-impl std::ops::Deref for HeldShared {
-    type Target = Guards;
-    fn deref(&self) -> &Guards {
-        self.0.as_ref().expect("held until dropped")
-    }
-}
-
-#[cfg(feature = "diagnostics")]
-impl Drop for HeldShared {
+impl Drop for ShardReadGuard<'_> {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let us = self.1.elapsed().as_micros() as u64;
-        drop(self.0.take());
-        let line = u64::from(self.2);
-        if let Some(slot) = HELD
-            .iter()
-            .find(|s| s[0].load(Relaxed) == line || s[0].compare_exchange(0, line, Relaxed, Relaxed).is_ok())
-        {
-            slot[1].fetch_add(us, Relaxed);
-            slot[2].fetch_max(us, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let meta = self.started.take();
+        drop(self.guard.take());
+        #[cfg(feature = "diagnostics")]
+        if let Some((t0, role, vp0, pages)) = meta {
+            let us = t0.elapsed().as_micros() as u64;
+            let vp = crate::copystat::current_step_vp_mono().saturating_sub(vp0);
+            record_guard_hold(role, false, us, vp, pages);
         }
     }
 }
 
-/// Per line taking the guard lock: the line, microseconds held in all, the
-/// longest hold (no allocation: the fault handler takes the lock).
+struct ShardWriteGuard<'a> {
+    guard: Option<std::sync::RwLockWriteGuard<'a, ShardData>>,
+    #[cfg(feature = "diagnostics")]
+    started: Option<(Instant, GuardRole, u64, usize)>,
+}
+
+impl std::ops::Deref for ShardWriteGuard<'_> {
+    type Target = ShardData;
+    fn deref(&self) -> &ShardData {
+        self.guard.as_ref().expect("held until dropped")
+    }
+}
+
+impl std::ops::DerefMut for ShardWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ShardData {
+        self.guard.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for ShardWriteGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        let meta = self.started.take();
+        drop(self.guard.take());
+        #[cfg(feature = "diagnostics")]
+        if let Some((t0, role, vp0, pages)) = meta {
+            let us = t0.elapsed().as_micros() as u64;
+            let vp = crate::copystat::current_step_vp_mono().saturating_sub(vp0);
+            record_guard_hold(role, true, us, vp, pages);
+        }
+    }
+}
+
+#[inline]
+fn shard_read(shard: usize, role: GuardRole, pages: usize, track: bool) -> ShardReadGuard<'static> {
+    if track {
+        TASKK_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(feature = "diagnostics")]
+    let t_wait = track.then(Instant::now);
+    let g = SHARDS[shard].inner.read().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    if let Some(tw) = t_wait {
+        crate::copystat::note_step_guard_wait(tw.elapsed().as_micros() as u64);
+    }
+    ShardReadGuard {
+        guard: Some(g),
+        #[cfg(feature = "diagnostics")]
+        started: track.then(|| (Instant::now(), role, crate::copystat::current_step_vp_mono(), pages)),
+    }
+}
+
+#[inline]
+fn shard_write(shard: usize, role: GuardRole, pages: usize, track: bool) -> ShardWriteGuard<'static> {
+    if track {
+        TASKK_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(feature = "diagnostics")]
+    let t_wait = track.then(Instant::now);
+    let g = SHARDS[shard].inner.write().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    if let Some(tw) = t_wait {
+        crate::copystat::note_step_guard_wait(tw.elapsed().as_micros() as u64);
+    }
+    ShardWriteGuard {
+        guard: Some(g),
+        #[cfg(feature = "diagnostics")]
+        started: track.then(|| (Instant::now(), role, crate::copystat::current_step_vp_mono(), pages)),
+    }
+}
+
+/// Legacy global exclusive lock guard (ONLY taken when `guards_shard() == false`).
+struct HeldGlobal {
+    guard: Option<std::sync::RwLockWriteGuard<'static, ()>>,
+    #[cfg(feature = "diagnostics")]
+    started: Instant,
+    #[cfg(feature = "diagnostics")]
+    line: u32,
+    #[cfg(feature = "diagnostics")]
+    role: GuardRole,
+    #[cfg(feature = "diagnostics")]
+    vp0: u64,
+    #[cfg(feature = "diagnostics")]
+    pages: usize,
+}
+
+impl Drop for HeldGlobal {
+    fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        let us = self.started.elapsed().as_micros() as u64;
+        drop(self.guard.take());
+        #[cfg(feature = "diagnostics")]
+        {
+            let vp = crate::copystat::current_step_vp_mono().saturating_sub(self.vp0);
+            record_guard_hold(self.role, true, us, vp, self.pages);
+            let line = u64::from(self.line);
+            if let Some(slot) = HELD
+                .iter()
+                .find(|s| s[0].load(Ordering::Relaxed) == line || s[0].compare_exchange(0, line, Ordering::Relaxed, Ordering::Relaxed).is_ok())
+            {
+                slot[1].fetch_add(us, Ordering::Relaxed);
+                slot[2].fetch_max(us, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Legacy global shared lock guard (ONLY taken when `guards_shard() == false`).
+struct HeldGlobalShared {
+    guard: Option<std::sync::RwLockReadGuard<'static, ()>>,
+    #[cfg(feature = "diagnostics")]
+    started: Instant,
+    #[cfg(feature = "diagnostics")]
+    line: u32,
+    #[cfg(feature = "diagnostics")]
+    role: GuardRole,
+    #[cfg(feature = "diagnostics")]
+    vp0: u64,
+    #[cfg(feature = "diagnostics")]
+    pages: usize,
+}
+
+impl Drop for HeldGlobalShared {
+    fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        let us = self.started.elapsed().as_micros() as u64;
+        drop(self.guard.take());
+        #[cfg(feature = "diagnostics")]
+        {
+            let vp = crate::copystat::current_step_vp_mono().saturating_sub(self.vp0);
+            record_guard_hold(self.role, false, us, vp, self.pages);
+            let line = u64::from(self.line);
+            if let Some(slot) = HELD
+                .iter()
+                .find(|s| s[0].load(Ordering::Relaxed) == line || s[0].compare_exchange(0, line, Ordering::Relaxed, Ordering::Relaxed).is_ok())
+            {
+                slot[1].fetch_add(us, Ordering::Relaxed);
+                slot[2].fetch_max(us, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[track_caller]
+fn guards_global(role: GuardRole, pages: usize) -> HeldGlobal {
+    #[cfg(feature = "diagnostics")]
+    let line = std::panic::Location::caller().line();
+    #[cfg(feature = "diagnostics")]
+    let t_wait = Instant::now();
+    let guard = GUARDS_GLOBAL.write().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::note_step_guard_wait(t_wait.elapsed().as_micros() as u64);
+    HeldGlobal {
+        guard: Some(guard),
+        #[cfg(feature = "diagnostics")]
+        started: Instant::now(),
+        #[cfg(feature = "diagnostics")]
+        line,
+        #[cfg(feature = "diagnostics")]
+        role,
+        #[cfg(feature = "diagnostics")]
+        vp0: crate::copystat::current_step_vp_mono(),
+        #[cfg(feature = "diagnostics")]
+        pages,
+    }
+}
+
+#[track_caller]
+fn guards_global_shared(role: GuardRole, pages: usize) -> HeldGlobalShared {
+    #[cfg(feature = "diagnostics")]
+    let line = std::panic::Location::caller().line();
+    #[cfg(feature = "diagnostics")]
+    let t_wait = Instant::now();
+    let guard = GUARDS_GLOBAL.read().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::note_step_guard_wait(t_wait.elapsed().as_micros() as u64);
+    HeldGlobalShared {
+        guard: Some(guard),
+        #[cfg(feature = "diagnostics")]
+        started: Instant::now(),
+        #[cfg(feature = "diagnostics")]
+        line,
+        #[cfg(feature = "diagnostics")]
+        role,
+        #[cfg(feature = "diagnostics")]
+        vp0: crate::copystat::current_step_vp_mono(),
+        #[cfg(feature = "diagnostics")]
+        pages,
+    }
+}
+
+/// Per line taking the legacy global guard lock: the line, microseconds held in
+/// all, the longest hold (no allocation: the fault handler takes the lock).
 #[cfg(feature = "diagnostics")]
 static HELD: [[std::sync::atomic::AtomicU64; 3]; 16] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 16];
-
-#[cfg(feature = "diagnostics")]
-impl Drop for Held {
-    fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let us = self.1.elapsed().as_micros() as u64;
-        drop(self.0.take());
-        let line = u64::from(self.2);
-        if let Some(slot) = HELD
-            .iter()
-            .find(|s| s[0].load(Relaxed) == line || s[0].compare_exchange(0, line, Relaxed, Relaxed).is_ok())
-        {
-            slot[1].fetch_add(us, Relaxed);
-            slot[2].fetch_max(us, Relaxed);
-        }
-    }
-}
 
 /// Since the last call, per line of this file taking the guard lock: (line,
 /// milliseconds held, longest hold in milliseconds), most held first.
@@ -934,30 +1339,95 @@ pub(crate) fn held_times() -> Vec<(u64, f64, f64)> {
     out
 }
 
-/// (page, other page) for the pages (page numbers) showing the same memory
-/// as `pages` elsewhere.
-fn aliases(g: &Guards, pages: &[usize]) -> Vec<(usize, usize)> {
-    pages
-        .iter()
-        .flat_map(|&p| g.alias_of.get(&p).into_iter().flatten().map(move |&a| (p, a)))
-        .collect()
+/// Aliases of a single page (clones under a brief shard read lock, then drops it).
+fn aliases_of_page(page: usize, role: GuardRole, track: bool) -> ([usize; 16], usize, Vec<usize>) {
+    let g = shard_read(shard_idx(page), role, 1, track);
+    let mut stack = [0usize; 16];
+    let mut extra = Vec::new();
+    let mut n = 0usize;
+    if let Some(list) = g.alias_of.get(&page) {
+        if list.len() <= stack.len() {
+            for &a in list {
+                stack[n] = a;
+                n += 1;
+            }
+        } else {
+            extra.extend_from_slice(list);
+        }
+    }
+    (stack, n, extra)
+}
+
+/// `(page, other page)` for the pages showing the same memory as `pages` elsewhere.
+/// Groups lookups by shard so each touched shard is locked once and dropped immediately.
+fn aliases_of_pages(pages: &[usize], role: GuardRole, track: bool) -> Vec<(usize, usize)> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    let mut by_shard: [Vec<usize>; GUARD_SHARDS] = [const { Vec::new() }; GUARD_SHARDS];
+    for &p in pages {
+        by_shard[shard_idx(p)].push(p);
+    }
+    let mut out = Vec::new();
+    for (s, list) in by_shard.iter().enumerate() {
+        if list.is_empty() {
+            continue;
+        }
+        let g = shard_read(s, role, list.len(), track);
+        if g.alias_of.is_empty() {
+            continue;
+        }
+        for &p in list {
+            if let Some(others) = g.alias_of.get(&p) {
+                for &a in others {
+                    out.push((p, a));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn alias_open_at_page(
+    page: usize,
+    rest: Duration,
+    hot: Duration,
+    hf: u64,
+    now: Instant,
+    cur_frame: u64,
+    fast: bool,
+    role: GuardRole,
+    track: bool,
+) -> bool {
+    let (stack, n, extra) = aliases_of_page(page, role, track);
+    if !extra.is_empty() {
+        extra
+            .iter()
+            .any(|&a| is_busy_page(a) || rests_at_page(a, rest, hot, hf, now, cur_frame, fast))
+    } else {
+        stack[..n]
+            .iter()
+            .any(|&a| is_busy_page(a) || rests_at_page(a, rest, hot, hf, now, cur_frame, fast))
+    }
 }
 
 /// Guards the other mappings of taken pages. Returns source pages whose alias
-/// could not be claimed under shared-lock mode (its source page stays dirty).
-fn guard_aliases(g: &Guards, pairs: &[(usize, usize)], rest: Duration, claims: Option<&mut Claims>) -> Vec<usize> {
+/// could not be claimed (its source page stays dirty). Runs `VirtualProtect`
+/// with ZERO shard locks held.
+fn guard_aliases(
+    pairs: &[(usize, usize)],
+    rest: Duration,
+    claims: Option<&mut Claims>,
+) -> Vec<usize> {
     if pairs.is_empty() {
         return Vec::new();
     }
-    let fast = watch_fast();
+    let fast = watch_fast() || guards_shard();
     let mut skipped_sources = Vec::new();
     let mut others = Vec::with_capacity(pairs.len());
     if let Some(claims) = claims {
         for &(src, alias) in pairs {
-            // Under `watch_fast=1`, an alias already in `g.protected` needs no
-            // `VirtualProtect`, and claiming `src` already serializes against
-            // any `on_write` fault on `alias` (since `on_write` claims `[alias, ...alias_of[alias]]`).
-            if fast && g.protected.contains(alias) {
+            if fast && PROTECTED_SET.contains(alias) {
                 TASKF_WATCH_STATS[TF_ALIAS_SKIP].fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -969,7 +1439,7 @@ fn guard_aliases(g: &Guards, pairs: &[(usize, usize)], rest: Duration, claims: O
         }
     } else {
         for &(_, alias) in pairs {
-            if fast && g.protected.contains(alias) {
+            if fast && PROTECTED_SET.contains(alias) {
                 TASKF_WATCH_STATS[TF_ALIAS_SKIP].fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -981,7 +1451,7 @@ fn guard_aliases(g: &Guards, pairs: &[(usize, usize)], rest: Duration, claims: O
     }
     others.sort_unstable();
     others.dedup();
-    protect(g, &others, rest);
+    protect(&others, rest);
     skipped_sources
 }
 
@@ -1061,11 +1531,22 @@ fn track_from_pages(start: usize, end: usize, pages: Vec<usize>, copy: bool) -> 
     let bit = if untracked.is_empty() { dirty_bit() } else { None };
     set_dirty(bit, true);
     let changed = Arc::new(Changed(Mutex::new(pages.iter().copied().collect()), Mutex::default(), bit, copy));
-    let mut g = guards();
+    let sharded = guards_shard();
+    let _global = (!sharded).then(|| guards_global(GuardRole::TrackAdd, pages.len()));
+    let mut by_shard: [Vec<usize>; GUARD_SHARDS] = [const { Vec::new() }; GUARD_SHARDS];
     for &page in &pages {
-        g.holders.entry(page).or_default().push(changed.clone());
+        by_shard[shard_idx(page)].push(page);
     }
-    drop(g);
+    for (s, list) in by_shard.iter().enumerate() {
+        if list.is_empty() {
+            continue;
+        }
+        let mut g = shard_write(s, GuardRole::TrackAdd, list.len(), sharded);
+        for &page in list {
+            g.holders.entry(page).or_default().push(changed.clone());
+        }
+    }
+    drop(_global);
     Some(Tracked {
         start,
         end,
@@ -1128,39 +1609,100 @@ impl Drop for Tracked {
     /// was set when that tracker took its page), and with it opened a write
     /// here went unseen there.
     fn drop(&mut self) {
-        let mut g = guards();
-        let mut free = Vec::new();
-        for page in self.start / PAGE..self.end.div_ceil(PAGE) {
-            if let Some(holders) = g.holders.get_mut(&page) {
-                holders.retain(|c| !Arc::ptr_eq(c, &self.changed));
-                if holders.is_empty() {
-                    g.holders.remove(&page);
-                    free.push(page);
+        let first = self.start / PAGE;
+        let last = self.end.div_ceil(PAGE);
+        let page_count = last.saturating_sub(first);
+        let sharded = guards_shard();
+        let _global = (!sharded).then(|| guards_global(GuardRole::TrackDrop, page_count));
+        let mut by_shard: [Vec<usize>; GUARD_SHARDS] = [const { Vec::new() }; GUARD_SHARDS];
+        for page in first..last {
+            by_shard[shard_idx(page)].push(page);
+        }
+        let mut free: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (s, list) in by_shard.iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let mut g = shard_write(s, GuardRole::TrackDrop, list.len(), sharded);
+            for &page in list {
+                if let Some(holders) = g.holders.get_mut(&page) {
+                    holders.retain(|c| !Arc::ptr_eq(c, &self.changed));
+                    if holders.is_empty() {
+                        g.holders.remove(&page);
+                        let aliases = g.alias_of.get(&page).cloned().unwrap_or_default();
+                        free.push((page, aliases));
+                    }
                 }
             }
         }
         let mut to_open = Vec::new();
-        for page in free {
-            let watched_elsewhere = g.alias_of.get(&page).is_some_and(|o| o.iter().any(|p| g.holders.contains_key(p)));
+        for (page, aliases) in free {
+            if !PROTECTED_SET.contains(page) {
+                continue;
+            }
+            let watched_elsewhere = aliases.iter().any(|&a| {
+                let g = shard_read(shard_idx(a), GuardRole::TrackDrop, 1, sharded);
+                g.holders.contains_key(&a)
+            });
             if !watched_elsewhere {
                 to_open.push(page);
             }
         }
-        open_pages(&mut g, &to_open);
+        if to_open.is_empty() {
+            return;
+        }
+        if sharded {
+            to_open.sort_unstable();
+            to_open.dedup();
+            // Acquire per-page `Claims` with ZERO shard locks held, re-verify
+            // that no new tracker claimed the page since we released our shard
+            // write lock, then open with ZERO shard locks held.
+            for chunk in to_open.chunks(64) {
+                let _claims = Claims::wait_for(chunk);
+                let mut still_free = Vec::with_capacity(chunk.len());
+                for &page in chunk {
+                    if !PROTECTED_SET.contains(page) {
+                        continue;
+                    }
+                    let (held, aliases) = {
+                        let g = shard_read(shard_idx(page), GuardRole::TrackDrop, 1, true);
+                        (
+                            g.holders.contains_key(&page),
+                            g.alias_of.get(&page).cloned().unwrap_or_default(),
+                        )
+                    };
+                    if held {
+                        continue;
+                    }
+                    let watched_elsewhere = aliases.iter().any(|&a| {
+                        let g = shard_read(shard_idx(a), GuardRole::TrackDrop, 1, true);
+                        g.holders.contains_key(&a)
+                    });
+                    if !watched_elsewhere {
+                        still_free.push(page);
+                    }
+                }
+                if !still_free.is_empty() {
+                    open_pages(&still_free);
+                }
+            }
+        } else {
+            open_pages(&to_open);
+        }
     }
 }
 
 /// Gives write access back to guarded pages in `pages` (batched by contiguous
 /// runs so `VirtualProtect` is called once per run instead of per page).
-/// Returns how many guarded pages were opened.
-fn open_pages(g: &Guards, pages: &[usize]) -> usize {
+/// Returns how many guarded pages were opened. Never requires a shard lock.
+fn open_pages(pages: &[usize]) -> usize {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     // Stack fast path for small VEH fault slices (zero heap allocation).
     if pages.len() <= 8 {
         let mut stack = [0usize; 8];
         let mut count = 0usize;
         for &p in pages {
-            if g.protected.remove(p) {
+            if PROTECTED_SET.remove(p) {
                 stack[count] = p;
                 count += 1;
             }
@@ -1213,7 +1755,7 @@ fn open_pages(g: &Guards, pages: &[usize]) -> usize {
     let mut guarded: Vec<usize> = pages
         .iter()
         .copied()
-        .filter(|&p| g.protected.remove(p))
+        .filter(|&p| PROTECTED_SET.remove(p))
         .collect();
     if guarded.is_empty() {
         return 0;
@@ -1312,10 +1854,16 @@ impl Tracked {
         // behind a large refresh's `VirtualProtect` sequence.
         let rest = guard_rest();
         let hot = hot_rest();
+        let hf = hot_frames();
+        let sharded = guards_shard();
         let pg = port_guard();
         let wi = watch_intervals();
         let wf = watch_fast();
-        let chunk_size = if wf && pg {
+        let chunk_size = if sharded {
+            // Task K: ZERO `RwLock` held across `VirtualProtect`, so batch large
+            // contiguous runs into fewer `VirtualProtect` syscalls!
+            2048
+        } else if wf && pg {
             // Smaller chunks under `watch_fast` keep `GUARDS.read()` and per-page
             // `BUSY` claims short so faulting title threads and streaming writes
             // never pile up behind a 512-page `VirtualProtect` sweep.
@@ -1328,84 +1876,225 @@ impl Tracked {
         let mut unmapped = Vec::new();
         let t_guard = Instant::now();
         for chunk in whole.chunks(chunk_size) {
-            if pg {
+            if sharded {
+                G1_STATS[G1_SHARED_TAKES].fetch_add(1, Ordering::Relaxed);
+                let now = Instant::now();
+                let cur_frame = CURRENT_FRAME.load(Ordering::Relaxed);
+                let mut claims = Claims::none();
+                #[cfg(feature = "diagnostics")]
+                let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
+                // Fetch aliases for this chunk under brief per-shard read locks,
+                // then release ALL shard locks before claiming or calling VirtualProtect.
+                let chunk_aliases = aliases_of_pages(chunk, GuardRole::TakeSplit, true);
+                #[cfg(feature = "diagnostics")]
+                drop(asked);
+                let has_aliases = !chunk_aliases.is_empty();
+                let mut done = Vec::with_capacity(chunk.len());
+                let mut need: Vec<(usize, bool)> = Vec::new();
+                for &p in chunk {
+                    if is_busy_page(p) || rests_at_page(p, rest, hot, hf, now, cur_frame, true) {
+                        continue;
+                    }
+                    if has_aliases
+                        && chunk_aliases
+                            .iter()
+                            .filter(|&&(src, _)| src == p)
+                            .any(|&(_, a)| {
+                                is_busy_page(a)
+                                    || rests_at_page(a, rest, hot, hf, now, cur_frame, true)
+                            })
+                    {
+                        continue;
+                    }
+                    let all_aliases_protected = !has_aliases
+                        || chunk_aliases
+                            .iter()
+                            .filter(|&&(src, _)| src == p)
+                            .all(|&(_, a)| PROTECTED_SET.contains(a));
+                    if PROTECTED_SET.contains(p) && all_aliases_protected {
+                        if claims.try_one(p) {
+                            let still_all = !is_busy_page(p)
+                                && PROTECTED_SET.contains(p)
+                                && (!has_aliases
+                                    || chunk_aliases
+                                        .iter()
+                                        .filter(|&&(src, _)| src == p)
+                                        .all(|&(_, a)| PROTECTED_SET.contains(a)));
+                            if still_all {
+                                done.push(p);
+                                TASKF_WATCH_STATS[TF_ALREADY_GUARDED]
+                                    .fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            need.push((p, true));
+                        }
+                    } else {
+                        need.push((p, false));
+                    }
+                }
+                if !need.is_empty() {
+                    let skipped_src = if has_aliases {
+                        let need_pairs: Vec<(usize, usize)> = chunk_aliases
+                            .iter()
+                            .copied()
+                            .filter(|&(src, _)| need.iter().any(|&(np, _)| np == src))
+                            .collect();
+                        guard_aliases(&need_pairs, rest, Some(&mut claims))
+                    } else {
+                        Vec::new()
+                    };
+                    let mut eligible = Vec::with_capacity(need.len());
+                    for (p, already_claimed) in need {
+                        if skipped_src.contains(&p) {
+                            continue;
+                        }
+                        if !already_claimed && !claims.try_one(p) {
+                            continue;
+                        }
+                        // Dekker symmetry with `writing()`: re-check busy/rest AFTER claiming `BUSY[p]`.
+                        if is_busy_page(p) || rests_at_page(p, rest, hot, hf, now, cur_frame, true) {
+                            continue;
+                        }
+                        eligible.push(p);
+                    }
+                    done.extend(protect_noting_at(
+                        &eligible,
+                        rest,
+                        hot,
+                        hf,
+                        now,
+                        cur_frame,
+                        true,
+                        &mut unmapped,
+                    ));
+                }
+                if !done.is_empty() {
+                    // Hold `claims` across `self.changed.0` removal so a concurrent
+                    // VEH fault cannot insert `page` right before we remove it.
+                    let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                    for page in done {
+                        changed.remove(&page);
+                        self.changed.taken(page);
+                    }
+                    set_dirty(self.changed.2, !changed.is_empty());
+                }
+            } else if pg {
                 #[cfg(feature = "diagnostics")]
                 let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
-                let g = guards_shared();
+                let _g = guards_global_shared(GuardRole::TakeSplit, chunk.len());
                 #[cfg(feature = "diagnostics")]
                 drop(waited);
                 G1_STATS[G1_SHARED_TAKES].fetch_add(1, Ordering::Relaxed);
                 let now = Instant::now();
+                let cur_frame = CURRENT_FRAME.load(Ordering::Relaxed);
                 let mut claims = Claims::none();
                 let protected = if wf {
-                    // Fast path: pages already `g.protected` whose aliases are also
-                    // already `g.protected` need no `VirtualProtect` or `guard_aliases`.
+                    let chunk_aliases = aliases_of_pages(chunk, GuardRole::TakeSplit, false);
+                    let has_aliases = !chunk_aliases.is_empty();
                     let mut done = Vec::with_capacity(chunk.len());
-                    let mut need = Vec::new();
+                    let mut need: Vec<(usize, bool)> = Vec::new();
                     for &p in chunk {
-                        if g.is_busy(p)
-                            || g.rests_at(p, rest, hot, now, true)
-                            || g.alias_open_at(p, rest, hot, now, true)
+                        if is_busy_page(p)
+                            || rests_at_page(p, rest, hot, hf, now, cur_frame, true)
+                            || (has_aliases
+                                && chunk_aliases
+                                    .iter()
+                                    .filter(|&&(src, _)| src == p)
+                                    .any(|&(_, a)| {
+                                        is_busy_page(a)
+                                            || rests_at_page(a, rest, hot, hf, now, cur_frame, true)
+                                    }))
                         {
                             continue;
                         }
-                        if g.protected.contains(p)
-                            && g.alias_of
-                                .get(&p)
-                                .is_none_or(|o| o.iter().all(|&a| g.protected.contains(a)))
-                        {
+                        let all_aliases_protected = !has_aliases
+                            || chunk_aliases
+                                .iter()
+                                .filter(|&&(src, _)| src == p)
+                                .all(|&(_, a)| PROTECTED_SET.contains(a));
+                        if PROTECTED_SET.contains(p) && all_aliases_protected {
                             if claims.try_one(p) {
-                                // Re-verify under `BUSY[p]` that no fault opened `p` or an alias
-                                // right before we claimed `p`.
-                                if g.protected.contains(p)
-                                    && g.alias_of
-                                        .get(&p)
-                                        .is_none_or(|o| o.iter().all(|&a| g.protected.contains(a)))
+                                if PROTECTED_SET.contains(p)
+                                    && (!has_aliases
+                                        || chunk_aliases
+                                            .iter()
+                                            .filter(|&&(src, _)| src == p)
+                                            .all(|&(_, a)| PROTECTED_SET.contains(a)))
                                 {
                                     done.push(p);
                                     TASKF_WATCH_STATS[TF_ALREADY_GUARDED]
                                         .fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
-                                need.push(p);
+                                need.push((p, true));
                             }
                         } else {
-                            need.push(p);
+                            need.push((p, false));
                         }
                     }
                     if !need.is_empty() {
                         #[cfg(feature = "diagnostics")]
                         let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
-                        let others = aliases(&g, &need);
-                        let skipped_src = guard_aliases(&g, &others, rest, Some(&mut claims));
+                        let skipped_src = if has_aliases {
+                            let need_pairs: Vec<(usize, usize)> = chunk_aliases
+                                .iter()
+                                .copied()
+                                .filter(|&(src, _)| need.iter().any(|&(np, _)| np == src))
+                                .collect();
+                            guard_aliases(&need_pairs, rest, Some(&mut claims))
+                        } else {
+                            Vec::new()
+                        };
                         #[cfg(feature = "diagnostics")]
                         drop(asked);
                         let eligible: Vec<usize> = need
                             .into_iter()
-                            .filter(|&p| !skipped_src.contains(&p) && claims.try_one(p))
+                            .filter(|&(p, already)| {
+                                !skipped_src.contains(&p) && (already || claims.try_one(p))
+                            })
+                            .map(|(p, _)| p)
                             .collect();
-                        done.extend(protect_noting_at(&g, &eligible, rest, hot, now, true, &mut unmapped));
+                        done.extend(protect_noting_at(
+                            &eligible,
+                            rest,
+                            hot,
+                            hf,
+                            now,
+                            cur_frame,
+                            true,
+                            &mut unmapped,
+                        ));
                     }
                     done
                 } else {
                     #[cfg(feature = "diagnostics")]
                     let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
-                    let others = aliases(&g, chunk);
-                    let skipped_src = guard_aliases(&g, &others, rest, Some(&mut claims));
+                    let others = aliases_of_pages(chunk, GuardRole::TakeSplit, false);
+                    let skipped_src = guard_aliases(&others, rest, Some(&mut claims));
                     #[cfg(feature = "diagnostics")]
                     drop(asked);
                     let eligible: Vec<usize> = chunk
                         .iter()
                         .copied()
                         .filter(|&p| {
-                            !g.is_busy(p)
-                                && !g.rests_at(p, rest, hot, now, false)
-                                && !g.alias_open_at(p, rest, hot, now, false)
+                            !is_busy_page(p)
+                                && !rests_at_page(p, rest, hot, hf, now, cur_frame, false)
+                                && !alias_open_at_page(
+                                    p,
+                                    rest,
+                                    hot,
+                                    hf,
+                                    now,
+                                    cur_frame,
+                                    false,
+                                    GuardRole::TakeSplit,
+                                    false,
+                                )
                                 && !skipped_src.contains(&p)
                                 && claims.try_one(p)
                         })
                         .collect();
-                    protect_noting_at(&g, &eligible, rest, hot, now, false, &mut unmapped)
+                    protect_noting_at(&eligible, rest, hot, hf, now, cur_frame, false, &mut unmapped)
                 };
                 if !protected.is_empty() {
                     let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1418,27 +2107,38 @@ impl Tracked {
             } else {
                 #[cfg(feature = "diagnostics")]
                 let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
-                let g = guards();
+                let _g = guards_global(GuardRole::TakeSplit, chunk.len());
                 let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
                 #[cfg(feature = "diagnostics")]
                 drop(waited);
                 let now = Instant::now();
+                let cur_frame = CURRENT_FRAME.load(Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
-                let others = aliases(&g, chunk);
-                let _ = guard_aliases(&g, &others, rest, None);
+                let others = aliases_of_pages(chunk, GuardRole::TakeSplit, false);
+                let _ = guard_aliases(&others, rest, None);
                 #[cfg(feature = "diagnostics")]
                 drop(asked);
                 let eligible: Vec<usize> = chunk
                     .iter()
                     .copied()
                     .filter(|&p| {
-                        !g.is_busy(p)
-                            && !g.rests_at(p, rest, hot, now, wf)
-                            && !g.alias_open_at(p, rest, hot, now, wf)
+                        !is_busy_page(p)
+                            && !rests_at_page(p, rest, hot, hf, now, cur_frame, wf)
+                            && !alias_open_at_page(
+                                p,
+                                rest,
+                                hot,
+                                hf,
+                                now,
+                                cur_frame,
+                                wf,
+                                GuardRole::TakeSplit,
+                                false,
+                            )
                     })
                     .collect();
-                for page in protect_noting_at(&g, &eligible, rest, hot, now, wf, &mut unmapped) {
+                for page in protect_noting_at(&eligible, rest, hot, hf, now, cur_frame, wf, &mut unmapped) {
                     changed.remove(&page);
                     self.changed.taken(page);
                 }
@@ -1498,23 +2198,48 @@ impl Tracked {
             return;
         }
         let rest = guard_rest();
-        if port_guard() {
-            let g = guards_shared();
+        let hot = hot_rest();
+        let hf = hot_frames();
+        let now = Instant::now();
+        let cur_frame = CURRENT_FRAME.load(Ordering::Relaxed);
+        let sharded = guards_shard();
+        if sharded || port_guard() {
+            let _g = (!sharded).then(|| guards_global_shared(GuardRole::Taken, pages.len()));
             let mut claims = Claims::none();
-            let others = aliases(&g, pages);
-            let skipped_src = guard_aliases(&g, &others, rest, Some(&mut claims));
+            let others = aliases_of_pages(pages, GuardRole::Taken, sharded);
+            let skipped_src = guard_aliases(&others, rest, Some(&mut claims));
+            let fast = sharded || watch_fast();
             let eligible: Vec<usize> = pages
                 .iter()
                 .copied()
                 .filter(|&p| {
-                    !g.is_busy(p)
-                        && !g.rests(p, rest)
-                        && !g.alias_open(p, rest)
-                        && !skipped_src.contains(&p)
+                    !skipped_src.contains(&p)
                         && claims.try_one(p)
+                        && !is_busy_page(p)
+                        && !rests_at_page(p, rest, hot, hf, now, cur_frame, fast)
+                        && !alias_open_at_page(
+                            p,
+                            rest,
+                            hot,
+                            hf,
+                            now,
+                            cur_frame,
+                            fast,
+                            GuardRole::Taken,
+                            sharded,
+                        )
                 })
                 .collect();
-            let protected = protect(&g, &eligible, rest);
+            let protected = protect_noting_at(
+                &eligible,
+                rest,
+                hot,
+                hf,
+                now,
+                cur_frame,
+                fast,
+                &mut Vec::new(),
+            );
             if !protected.is_empty() {
                 let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
                 for page in protected {
@@ -1525,16 +2250,40 @@ impl Tracked {
             }
             return;
         }
-        let g = guards();
+        let _g = guards_global(GuardRole::Taken, pages.len());
         let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-        let others = aliases(&g, pages);
-        let _ = guard_aliases(&g, &others, rest, None);
+        let others = aliases_of_pages(pages, GuardRole::Taken, false);
+        let _ = guard_aliases(&others, rest, None);
+        let fast = watch_fast();
         let eligible: Vec<usize> = pages
             .iter()
             .copied()
-            .filter(|&p| !g.is_busy(p) && !g.rests(p, rest) && !g.alias_open(p, rest))
+            .filter(|&p| {
+                !is_busy_page(p)
+                    && !rests_at_page(p, rest, hot, hf, now, cur_frame, fast)
+                    && !alias_open_at_page(
+                        p,
+                        rest,
+                        hot,
+                        hf,
+                        now,
+                        cur_frame,
+                        fast,
+                        GuardRole::Taken,
+                        false,
+                    )
+            })
             .collect();
-        for page in protect(&g, &eligible, rest) {
+        for page in protect_noting_at(
+            &eligible,
+            rest,
+            hot,
+            hf,
+            now,
+            cur_frame,
+            fast,
+            &mut Vec::new(),
+        ) {
             changed.remove(&page);
             self.changed.taken(page);
         }
@@ -1604,9 +2353,18 @@ impl Tracked {
 /// Makes `pages` read-only where not already (in runs), and returns those
 /// now guarded or with nothing mapped (taken either way); a page that is
 /// mapped but cannot be guarded (or is resting/busy) is left out (it stays
-/// changed).
-fn protect(g: &Guards, pages: &[usize], rest: Duration) -> Vec<usize> {
-    protect_noting_at(g, pages, rest, hot_rest(), Instant::now(), watch_fast(), &mut Vec::new())
+/// changed). Never requires a shard lock.
+fn protect(pages: &[usize], rest: Duration) -> Vec<usize> {
+    protect_noting_at(
+        pages,
+        rest,
+        hot_rest(),
+        hot_frames(),
+        Instant::now(),
+        CURRENT_FRAME.load(Ordering::Relaxed),
+        watch_fast() || guards_shard(),
+        &mut Vec::new(),
+    )
 }
 
 /// [`protect`], also listing in `unmapped` the pages taken because nothing
@@ -1614,11 +2372,12 @@ fn protect(g: &Guards, pages: &[usize], rest: Duration) -> Vec<usize> {
 /// holes with zero syscalls and falls back region-by-region via `VirtualQuery`
 /// instead of page-by-page when a run hits a hole or region boundary.
 fn protect_noting_at(
-    g: &Guards,
     pages: &[usize],
     rest: Duration,
     hot: Duration,
+    hf: u64,
     now: Instant,
+    cur_frame: u64,
     fast: bool,
     unmapped_pages: &mut Vec<usize>,
 ) -> Vec<usize> {
@@ -1663,11 +2422,11 @@ fn protect_noting_at(
     let pages: Vec<usize> = pages
         .iter()
         .copied()
-        .filter(|&p| !g.is_busy(p) && !g.rests_at(p, rest, hot, now, fast))
+        .filter(|&p| !is_busy_page(p) && !rests_at_page(p, rest, hot, hf, now, cur_frame, fast))
         .collect();
     let mut i = 0;
     while i < pages.len() {
-        if g.protected.contains(pages[i]) {
+        if PROTECTED_SET.contains(pages[i]) {
             taken.push(pages[i]);
             i += 1;
             continue;
@@ -1683,7 +2442,7 @@ fn protect_noting_at(
         let first = i;
         while i + 1 < pages.len()
             && pages[i + 1] == pages[i] + 1
-            && !g.protected.contains(pages[i + 1])
+            && !PROTECTED_SET.contains(pages[i + 1])
             && !(wi && HOLES.contains(pages[i + 1]))
         {
             i += 1;
@@ -1699,7 +2458,7 @@ fn protect_noting_at(
         counted(1, run.len() as u64);
         if set(run[0], run[run.len() - 1] + 1) {
             for &page in run {
-                g.protected.insert(page);
+                PROTECTED_SET.insert(page);
                 taken.push(page);
             }
             continue;
@@ -1733,13 +2492,13 @@ fn protect_noting_at(
                     counted(1, (sub_end - cur) as u64);
                     if set(cur, sub_end) {
                         for page in cur..sub_end {
-                            g.protected.insert(page);
+                            PROTECTED_SET.insert(page);
                             taken.push(page);
                         }
                     } else {
                         for page in cur..sub_end {
                             if set(page, page + 1) {
-                                g.protected.insert(page);
+                                PROTECTED_SET.insert(page);
                                 taken.push(page);
                             } else {
                                 PROTECTED.clear(page);
@@ -1758,7 +2517,7 @@ fn protect_noting_at(
         }
         for &page in run {
             if set(page, page + 1) {
-                g.protected.insert(page);
+                PROTECTED_SET.insert(page);
                 taken.push(page);
             } else {
                 PROTECTED.clear(page);
@@ -1775,36 +2534,91 @@ fn protect_noting_at(
     taken
 }
 
-/// Pages `[first, last)` changed, and so the pages showing the same memory
-/// elsewhere: gives write access back where we guarded them and marks them
-/// in every tracker holding them. With `one_view` and [`open_one_view`],
-/// alias views stay read-only while their trackers are still marked dirty.
-/// True if one of `[first, last)` was guarded.
-fn changed(g: &Guards, first: usize, last: usize, save: bool, one_view: bool) -> bool {
-    let guarded = changed_here(g, first, last, save, true);
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
-    #[cfg(feature = "diagnostics")]
-    {
-        let held = others.iter().filter(|p| g.holders.contains_key(p)).count();
-        crate::copystat::add(crate::copystat::C::AliasMarks, held as u64);
+/// Unique shard indices spanned by page range `[first, last)`.
+fn range_shards(first: usize, last: usize) -> ([usize; GUARD_SHARDS], usize) {
+    let mut out = [0usize; GUARD_SHARDS];
+    if first >= last {
+        return (out, 0);
     }
-    let open_aliases = !(one_view && open_one_view());
-    for page in others {
-        changed_here(g, page, page + 1, save, open_aliases);
+    let b0 = first >> 5;
+    let b1 = (last - 1) >> 5;
+    if b1 - b0 >= GUARD_SHARDS - 1 {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = i;
+        }
+        return (out, GUARD_SHARDS);
     }
-    guarded
+    let mut n = 0usize;
+    for b in b0..=b1 {
+        out[n] = b & (GUARD_SHARDS - 1);
+        n += 1;
+    }
+    (out, n)
 }
 
-/// [`changed`] of `[first, last)` alone. With `save`, before the write
-/// lands: trackers armed for a page they had taken keep its bytes.
-fn changed_here(g: &Guards, first: usize, last: usize, save: bool, do_open: bool) -> bool {
-    let opened = if do_open {
-        let guarded: Vec<usize> = g.protected.range(first..last).collect();
-        open_pages(g, &guarded)
-    } else {
-        0
+/// Marks trackers holding `primary` and `aliases`, saves armed pages BEFORE
+/// opening (while pages are still read-only!), and opens guarded pages with
+/// ZERO shard locks held across `c.save()` or `VirtualProtect`.
+/// Returns true if any page in `primary` was opened.
+fn mark_and_open_pages(
+    primary: &[usize],
+    aliases: &[usize],
+    save: bool,
+    open_primary: bool,
+    open_aliases: bool,
+    role: GuardRole,
+    track: bool,
+) -> bool {
+    let collect_holders = |pages: &[usize], count_alias_marks: bool| -> Vec<(usize, Vec<Arc<Changed>>)> {
+        if pages.is_empty() {
+            return Vec::new();
+        }
+        if pages.len() == 1 {
+            let p = pages[0];
+            let g = shard_read(shard_idx(p), role, 1, track);
+            if let Some(h) = g.holders.get(&p) {
+                #[cfg(feature = "diagnostics")]
+                if count_alias_marks {
+                    crate::copystat::add(crate::copystat::C::AliasMarks, 1);
+                }
+                return vec![(p, h.clone())];
+            }
+            return Vec::new();
+        }
+        let mut by_shard: [Vec<usize>; GUARD_SHARDS] = [const { Vec::new() }; GUARD_SHARDS];
+        for &p in pages {
+            by_shard[shard_idx(p)].push(p);
+        }
+        let mut out = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let mut alias_held = 0u64;
+        for (s, list) in by_shard.iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let g = shard_read(s, role, list.len(), track);
+            for &p in list {
+                if let Some(h) = g.holders.get(&p) {
+                    #[cfg(feature = "diagnostics")]
+                    if count_alias_marks {
+                        alias_held += 1;
+                    }
+                    out.push((p, h.clone()));
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if count_alias_marks && alias_held > 0 {
+            crate::copystat::add(crate::copystat::C::AliasMarks, alias_held);
+        }
+        out
     };
-    for (&page, holders) in g.holders.range(first..last) {
+
+    let primary_holders = collect_holders(primary, false);
+    let alias_holders = collect_holders(aliases, true);
+
+    // Mark + snapshot armed bytes BEFORE `open_pages` makes pages writable!
+    for (page, holders) in primary_holders.into_iter().chain(alias_holders) {
         for c in holders {
             let first_write = {
                 let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1816,47 +2630,120 @@ fn changed_here(g: &Guards, first: usize, last: usize, save: bool, do_open: bool
             }
         }
         #[cfg(feature = "diagnostics")]
-        if watch_fast() {
-            WRITTEN_STATS.lock().unwrap_or_else(|e| e.into_inner()).0.insert(page);
-        } else {
-            g.written.lock().unwrap_or_else(|e| e.into_inner()).insert(page);
-        }
+        WRITTEN_STATS.lock().unwrap_or_else(|e| e.into_inner()).0.insert(page);
+    }
+
+    let opened = if open_primary { open_pages(primary) } else { 0 };
+    if open_aliases && !aliases.is_empty() {
+        open_pages(aliases);
     }
     opened != 0
 }
 
-/// At each presented frame (diagnostics): counts the tracked pages written
-/// in it, and those written the frame before too.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn frame_done() {
-    if watch_fast() {
-        let mut stats = WRITTEN_STATS.lock().unwrap_or_else(|e| e.into_inner());
-        let written = std::mem::take(&mut stats.0);
-        let again = written.intersection(&stats.1).count();
-        // Cool pages that stopped being written so `HOT_PAGES` stays fresh.
-        if !hot_rest().is_zero() {
-            for &p in stats.1.difference(&written) {
-                HOT_PAGES.clear(p);
-                SEEN_FAULT.clear(p);
+/// Pages `[first, last)` changed, and so the pages showing the same memory
+/// elsewhere: gives write access back where we guarded them and marks them
+/// in every tracker holding them. With `one_view` and [`open_one_view`],
+/// alias views stay read-only while their trackers are still marked dirty.
+/// True if one of `[first, last)` was guarded.
+fn changed(first: usize, last: usize, save: bool, one_view: bool, role: GuardRole, track: bool) -> bool {
+    if first >= last {
+        return false;
+    }
+    let mut primary: Vec<usize> = PROTECTED_SET.range(first..last).collect();
+    let mut aliases: Vec<usize> = Vec::new();
+    let (shards, n) = range_shards(first, last);
+    for &s in &shards[..n] {
+        let g = shard_read(s, role, 1, track);
+        for (&p, _) in g.holders.range(first..last) {
+            primary.push(p);
+        }
+        for (_, o) in g.alias_of.range(first..last) {
+            aliases.extend(o.iter().copied());
+        }
+    }
+    primary.sort_unstable();
+    primary.dedup();
+    aliases.sort_unstable();
+    aliases.dedup();
+    let open_aliases = !(one_view && open_one_view());
+    mark_and_open_pages(&primary, &aliases, save, true, open_aliases, role, track)
+}
+
+/// Sharded-mode `[first, last)` change notification: collects active pages
+/// across touched shards, acquires per-page `Claims` in chunks (Dekker-safe
+/// with concurrent `take_split`), and runs `mark_and_open_pages` with ZERO
+/// shard locks held across `c.save()` or `VirtualProtect`.
+fn changed_range_sharded(first: usize, last: usize, save: bool, one_view: bool, role: GuardRole) -> bool {
+    if first >= last {
+        return false;
+    }
+    let mut primary: Vec<usize> = PROTECTED_SET.range(first..last).collect();
+    let mut alias_pairs: Vec<(usize, usize)> = Vec::new();
+    let (shards, n) = range_shards(first, last);
+    for &s in &shards[..n] {
+        let g = shard_read(s, role, 1, true);
+        for (&p, _) in g.holders.range(first..last) {
+            primary.push(p);
+        }
+        for (&p, o) in g.alias_of.range(first..last) {
+            primary.push(p);
+            for &a in o {
+                alias_pairs.push((p, a));
             }
         }
-        crate::copystat::add(crate::copystat::C::WrittenPages, written.len() as u64);
-        crate::copystat::add(crate::copystat::C::WrittenAgain, again as u64);
-        stats.1 = written;
-        return;
     }
-    let mut g = guards();
-    let written = std::mem::take(&mut *g.written.lock().unwrap_or_else(|e| e.into_inner()));
-    let again = written.intersection(&g.written_before).count();
-    if !hot_rest().is_zero() {
-        for &p in g.written_before.difference(&written) {
+    primary.sort_unstable();
+    primary.dedup();
+    if primary.is_empty() {
+        return false;
+    }
+    let open_aliases = !(one_view && open_one_view());
+    let mut any_opened = false;
+    for chunk in primary.chunks(128) {
+        let mut chunk_aliases: Vec<usize> = if alias_pairs.is_empty() {
+            Vec::new()
+        } else {
+            alias_pairs
+                .iter()
+                .filter(|&&(src, _)| chunk.binary_search(&src).is_ok())
+                .map(|&(_, a)| a)
+                .collect()
+        };
+        chunk_aliases.sort_unstable();
+        chunk_aliases.dedup();
+        let mut claim_pages = Vec::with_capacity(chunk.len() + chunk_aliases.len());
+        claim_pages.extend_from_slice(chunk);
+        claim_pages.extend_from_slice(&chunk_aliases);
+        claim_pages.sort_unstable();
+        claim_pages.dedup();
+        let _claims = Claims::wait_for(&claim_pages);
+        if mark_and_open_pages(chunk, &chunk_aliases, save, true, open_aliases, role, true) {
+            any_opened = true;
+        }
+    }
+    any_opened
+}
+
+/// At each presented frame (diagnostics): advances the frame counter used by
+/// `hot_frames` and counts the tracked pages written in this frame and the
+/// previous frame. Never acquires `GUARDS` or shard locks.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn frame_done() {
+    CURRENT_FRAME.fetch_add(1, Ordering::Relaxed);
+    let mut stats = WRITTEN_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let written = std::mem::take(&mut stats.0);
+    let again = written.intersection(&stats.1).count();
+    // Cool pages that stopped being written when ms-based `hot_rest` is active
+    // alone (`hot_frames` expires per-page on `cur_frame >= until_frame`).
+    if !hot_rest().is_zero() && hot_frames() == 0 {
+        for &p in stats.1.difference(&written) {
             HOT_PAGES.clear(p);
             SEEN_FAULT.clear(p);
         }
     }
     crate::copystat::add(crate::copystat::C::WrittenPages, written.len() as u64);
     crate::copystat::add(crate::copystat::C::WrittenAgain, again as u64);
-    g.written_before = written;
+    stats.1 = written;
 }
 
 /// Batched version of [`Writing`] for `copy_back_marks` (`land_fast=1`): opens
@@ -1877,19 +2764,22 @@ impl Drop for BatchWriting {
         if self.runs.is_empty() {
             return;
         }
-        let g = guards();
-        let mut g = g;
+        let sharded = guards_shard();
+        let total_pages: usize = self.runs.iter().map(|&(a, b)| b.saturating_sub(a)).sum();
+        let _g = (!sharded).then(|| guards_global(GuardRole::BatchLand, total_pages));
+        pop_busy_ranges(&self.runs);
         for &(first, last) in &self.runs {
-            if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
-                g.busy.swap_remove(i);
+            if sharded {
+                changed_range_sharded(first, last, false, true, GuardRole::BatchLand);
+            } else {
+                changed(first, last, false, true, GuardRole::BatchLand, false);
             }
-            changed(&g, first, last, false, true);
         }
     }
 }
 
-/// Opens all `pages` (64 KiB page indices) for batched landing writes under a
-/// single `GUARDS.write()` lock and contiguous-run `VirtualProtect(PAGE_READWRITE)`.
+/// Opens all `pages` (64 KiB page indices) for batched landing writes under
+/// contiguous-run `VirtualProtect(PAGE_READWRITE)`.
 pub(crate) fn writing_batch(pages: &[usize]) -> BatchWriting {
     if pages.is_empty() {
         return BatchWriting::empty();
@@ -1907,18 +2797,22 @@ pub(crate) fn writing_batch(pages: &[usize]) -> BatchWriting {
     for &(first, last) in &runs {
         HOLES.clear_range(first, last);
     }
-    let mut g = guards();
+    let sharded = guards_shard();
+    let _g = (!sharded).then(|| guards_global(GuardRole::BatchLand, pages.len()));
+    push_busy_ranges(&runs);
     for &(first, last) in &runs {
-        g.busy.push((first, last));
-        changed(&g, first, last, true, true);
+        if sharded {
+            changed_range_sharded(first, last, true, true, GuardRole::BatchLand);
+        } else {
+            changed(first, last, true, true, GuardRole::BatchLand, false);
+        }
     }
     BatchWriting { runs }
 }
 
 /// Completes a batched landing write (`land_fast=1`): clears `busy`, notifies
 /// trackers of written runs, re-guards all `synced` `(tracked, page)` pairs in
-/// contiguous runs under ONE `GUARDS.write()`, and marks each owning tracker
-/// clean for its re-guarded pages.
+/// contiguous runs, and marks each owning tracker clean for its re-guarded pages.
 pub(crate) fn finish_landed_batch(mut writing: BatchWriting, synced: &[(&Tracked, usize)]) {
     TASKF_WATCH_STATS[TF_BATCH_LAND].fetch_add(1, Ordering::Relaxed);
     let runs = std::mem::take(&mut writing.runs);
@@ -1927,14 +2821,19 @@ pub(crate) fn finish_landed_batch(mut writing: BatchWriting, synced: &[(&Tracked
     }
     let rest = guard_rest();
     let hot = hot_rest();
+    let hf = hot_frames();
     let wf = watch_fast();
+    let sharded = guards_shard();
     let now = Instant::now();
-    let mut g = guards();
+    let cur_frame = CURRENT_FRAME.load(Ordering::Relaxed);
+    let _g = (!sharded).then(|| guards_global(GuardRole::BatchLand, synced.len()));
+    pop_busy_ranges(&runs);
     for &(first, last) in &runs {
-        if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
-            g.busy.swap_remove(i);
+        if sharded {
+            changed_range_sharded(first, last, false, true, GuardRole::BatchLand);
+        } else {
+            changed(first, last, false, true, GuardRole::BatchLand, false);
         }
-        changed(&g, first, last, false, true);
     }
     if synced.is_empty() {
         return;
@@ -1942,17 +2841,46 @@ pub(crate) fn finish_landed_batch(mut writing: BatchWriting, synced: &[(&Tracked
     let mut unique_pages: Vec<usize> = synced.iter().map(|&(_, p)| p).collect();
     unique_pages.sort_unstable();
     unique_pages.dedup();
-    let others = aliases(&g, &unique_pages);
-    let _ = guard_aliases(&g, &others, rest, None);
+    let others = aliases_of_pages(&unique_pages, GuardRole::BatchLand, sharded);
+    let mut claims = Claims::none();
+    let skipped_src = if sharded {
+        guard_aliases(&others, rest, Some(&mut claims))
+    } else {
+        let _ = guard_aliases(&others, rest, None);
+        Vec::new()
+    };
+    let fast = sharded || wf;
     let eligible: Vec<usize> = unique_pages
         .into_iter()
         .filter(|&p| {
-            !g.is_busy(p)
-                && !g.rests_at(p, rest, hot, now, wf)
-                && !g.alias_open_at(p, rest, hot, now, wf)
+            if sharded && (skipped_src.contains(&p) || !claims.try_one(p)) {
+                return false;
+            }
+            !is_busy_page(p)
+                && !rests_at_page(p, rest, hot, hf, now, cur_frame, fast)
+                && !alias_open_at_page(
+                    p,
+                    rest,
+                    hot,
+                    hf,
+                    now,
+                    cur_frame,
+                    fast,
+                    GuardRole::BatchLand,
+                    sharded,
+                )
         })
         .collect();
-    let protected = protect_noting_at(&g, &eligible, rest, hot, now, wf, &mut Vec::new());
+    let protected = protect_noting_at(
+        &eligible,
+        rest,
+        hot,
+        hf,
+        now,
+        cur_frame,
+        fast,
+        &mut Vec::new(),
+    );
     if protected.is_empty() {
         return;
     }
@@ -1992,11 +2920,16 @@ pub struct Writing {
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        let mut g = guards();
-        if let Some(i) = g.busy.iter().position(|&r| r == (self.first, self.last)) {
-            g.busy.swap_remove(i);
+        let sharded = guards_shard();
+        let _g = (!sharded).then(|| {
+            guards_global(GuardRole::WritingDrop, self.last.saturating_sub(self.first))
+        });
+        pop_busy_range(self.first, self.last);
+        if sharded {
+            changed_range_sharded(self.first, self.last, false, true, GuardRole::WritingDrop);
+        } else {
+            changed(self.first, self.last, false, true, GuardRole::WritingDrop, false);
         }
-        changed(&mut g, self.first, self.last, false, true);
     }
 }
 
@@ -2010,9 +2943,14 @@ pub fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     HOLES.clear_range(first, last);
-    let mut g = guards();
-    g.busy.push((first, last));
-    changed(&g, first, last, true, true);
+    let sharded = guards_shard();
+    let _g = (!sharded).then(|| guards_global(GuardRole::Writing, last.saturating_sub(first)));
+    push_busy_range(first, last);
+    if sharded {
+        changed_range_sharded(first, last, true, true, GuardRole::Writing);
+    } else {
+        changed(first, last, true, true, GuardRole::Writing, false);
+    }
     Writing { first, last }
 }
 
@@ -2021,13 +2959,38 @@ pub fn writing(at: usize, len: usize) -> Writing {
 pub fn title_memory_remapped(at: usize, len: usize) {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     HOLES.clear_range(first, last);
-    let mut g = guards();
+    let sharded = guards_shard();
+    let _g = (!sharded).then(|| guards_global(GuardRole::RemapAlias, last.saturating_sub(first)));
     // What it showed is gone already: nothing to keep.
-    changed(&g, first, last, false, false);
+    if sharded {
+        changed_range_sharded(first, last, false, false, GuardRole::RemapAlias);
+    } else {
+        changed(first, last, false, false, GuardRole::RemapAlias, false);
+    }
     // What it showed is not what it shows now: its links go, both ways.
-    let stale: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
-    for page in stale {
-        for other in g.alias_of.remove(&page).unwrap_or_default() {
+    // Remove forward links shard-by-shard, then remove back-links shard-by-shard
+    // (never holding two shard locks at once).
+    let (shards, n) = range_shards(first, last);
+    let mut back_removals: [Vec<(usize, usize)>; GUARD_SHARDS] =
+        [const { Vec::new() }; GUARD_SHARDS];
+    for &s in &shards[..n] {
+        let mut g = shard_write(s, GuardRole::RemapAlias, 1, sharded);
+        if g.alias_of.is_empty() {
+            continue;
+        }
+        let stale: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
+        for page in stale {
+            for other in g.alias_of.remove(&page).unwrap_or_default() {
+                back_removals[shard_idx(other)].push((other, page));
+            }
+        }
+    }
+    for (s, list) in back_removals.iter().enumerate() {
+        if list.is_empty() {
+            continue;
+        }
+        let mut g = shard_write(s, GuardRole::RemapAlias, list.len(), sharded);
+        for &(other, page) in list {
             if let Some(links) = g.alias_of.get_mut(&other) {
                 links.retain(|&p| p != page);
                 if links.is_empty() {
@@ -2048,28 +3011,54 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// were uploaded again for nothing: 19 % of the uploads, run evict3).
 pub(crate) fn retake(at: usize, len: usize) {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    if port_guard() {
-        let g = guards_shared();
-        let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
-        mark(&g, first, last);
-        for page in others {
-            mark(&g, page, page + 1);
-        }
+    if first >= last {
         return;
     }
-    let g = guards();
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
-    mark(&g, first, last);
-    for page in others {
-        mark(&g, page, page + 1);
+    let sharded = guards_shard();
+    let _g_shared = (!sharded && port_guard())
+        .then(|| guards_global_shared(GuardRole::Retake, last.saturating_sub(first)));
+    let _g_excl = (!sharded && !port_guard())
+        .then(|| guards_global(GuardRole::Retake, last.saturating_sub(first)));
+    let (shards, n) = range_shards(first, last);
+    let mut others = Vec::new();
+    let mut to_mark: Vec<(usize, Vec<Arc<Changed>>)> = Vec::new();
+    for &s in &shards[..n] {
+        let g = shard_read(s, GuardRole::Retake, 1, sharded);
+        for (_, o) in g.alias_of.range(first..last) {
+            others.extend(o.iter().copied());
+        }
+        for (&page, holders) in g.holders.range(first..last) {
+            let copies: Vec<Arc<Changed>> = holders.iter().filter(|c| c.3).cloned().collect();
+            if !copies.is_empty() {
+                to_mark.push((page, copies));
+            }
+        }
     }
-}
-
-/// Pages `[first, last)` count as changed in every host buffer copy's
-/// tracker holding them.
-fn mark(g: &Guards, first: usize, last: usize) {
-    for (&page, holders) in g.holders.range(first..last) {
-        for c in holders.iter().filter(|c| c.3) {
+    if !others.is_empty() {
+        others.sort_unstable();
+        others.dedup();
+        let mut by_shard: [Vec<usize>; GUARD_SHARDS] = [const { Vec::new() }; GUARD_SHARDS];
+        for p in others {
+            by_shard[shard_idx(p)].push(p);
+        }
+        for (s, list) in by_shard.iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let g = shard_read(s, GuardRole::Retake, list.len(), sharded);
+            for &page in list {
+                if let Some(holders) = g.holders.get(&page) {
+                    let copies: Vec<Arc<Changed>> = holders.iter().filter(|c| c.3).cloned().collect();
+                    if !copies.is_empty() {
+                        to_mark.push((page, copies));
+                    }
+                }
+            }
+        }
+    }
+    // Mark `c.0` with ZERO shard locks held.
+    for (page, holders) in to_mark {
+        for c in holders {
             let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
             set_dirty(c.2, true);
             set.insert(page);
@@ -2082,18 +3071,35 @@ fn mark(g: &Guards, first: usize, last: usize) {
 /// too (a write through the new mapping must not go unseen by the trackers
 /// there).
 pub fn title_memory_aliased(at: usize, others: &[usize]) {
-    let mut g = guards();
+    let sharded = guards_shard();
+    let _g = (!sharded).then(|| guards_global(GuardRole::RemapAlias, others.len() + 1));
     let page = at / PAGE;
+    // Group link insertions by shard so we never hold two shard locks at once.
+    let mut by_shard: [Vec<(usize, usize)>; GUARD_SHARDS] = [const { Vec::new() }; GUARD_SHARDS];
     for &other in others {
-        for (x, y) in [(other / PAGE, page), (page, other / PAGE)] {
+        let op = other / PAGE;
+        by_shard[shard_idx(op)].push((op, page));
+        by_shard[shard_idx(page)].push((page, op));
+    }
+    for (s, pairs) in by_shard.iter().enumerate() {
+        if pairs.is_empty() {
+            continue;
+        }
+        let mut g = shard_write(s, GuardRole::RemapAlias, pairs.len(), sharded);
+        for &(x, y) in pairs {
             let links = g.alias_of.entry(x).or_default();
             if !links.contains(&y) {
                 links.push(y);
             }
         }
     }
-    if others.iter().any(|&o| g.protected.contains(o / PAGE)) {
-        protect(&mut g, &[page], Duration::ZERO);
+    if others.iter().any(|&o| PROTECTED_SET.contains(o / PAGE)) {
+        if sharded {
+            let _claims = Claims::wait_for(&[page]);
+            protect(&[page], Duration::ZERO);
+        } else {
+            protect(&[page], Duration::ZERO);
+        }
     }
 }
 
@@ -2136,11 +3142,77 @@ pub(crate) fn install() {
             if !PROTECTED.contains(page) && writable(at) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
-            if port_guard() {
+            let sharded = guards_shard();
+            if sharded {
+                // Task K: ZERO global `GUARDS` lock and ZERO shard lock held across
+                // `Claims::wait_for`, `c.save()`, or `VirtualProtect(PAGE_READWRITE)`!
                 let began = Instant::now();
-                let g = guards_shared();
-                G1_STATS[G1_FAULT_WAIT_NS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                let alias_slice = g.alias_of.get(&page).map(Vec::as_slice).unwrap_or(&[]);
+                let (alias_stack, alias_n, alias_extra) =
+                    aliases_of_page(page, GuardRole::OnWrite, true);
+                let alias_slice: &[usize] = if !alias_extra.is_empty() {
+                    &alias_extra
+                } else {
+                    &alias_stack[..alias_n]
+                };
+                G1_STATS[G1_FAULT_WAIT_NS]
+                    .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let _claims = if alias_slice.len() < 16 {
+                    let mut stack = [0usize; 16];
+                    stack[0] = page;
+                    let mut n = 1usize;
+                    for &a in alias_slice {
+                        stack[n] = a;
+                        n += 1;
+                    }
+                    let slice = &mut stack[..n];
+                    slice.sort_unstable();
+                    let mut uniq = 1usize;
+                    for i in 1..n {
+                        if slice[i] != slice[uniq - 1] {
+                            slice[uniq] = slice[i];
+                            uniq += 1;
+                        }
+                    }
+                    Claims::wait_for(&slice[..uniq])
+                } else {
+                    let mut claim_pages = Vec::with_capacity(alias_slice.len() + 1);
+                    claim_pages.push(page);
+                    claim_pages.extend(alias_slice.iter().copied());
+                    claim_pages.sort_unstable();
+                    claim_pages.dedup();
+                    Claims::wait_for(&claim_pages)
+                };
+                if PROTECTED_SET.contains(page)
+                    && mark_and_open_pages(
+                        &[page],
+                        alias_slice,
+                        true,
+                        true,
+                        !open_one_view(),
+                        GuardRole::OnWrite,
+                        true,
+                    )
+                {
+                    note_opened_page(page);
+                    drop(_claims);
+                    G1_STATS[G1_SHARED_FAULTS].fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                drop(_claims);
+            } else if port_guard() {
+                let began = Instant::now();
+                let _g = guards_global_shared(GuardRole::OnWrite, 1);
+                G1_STATS[G1_FAULT_WAIT_NS]
+                    .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let (alias_stack, alias_n, alias_extra) =
+                    aliases_of_page(page, GuardRole::OnWrite, false);
+                let alias_slice: &[usize] = if !alias_extra.is_empty() {
+                    &alias_extra
+                } else {
+                    &alias_stack[..alias_n]
+                };
                 let _claims = if alias_slice.len() < 16 {
                     // Stack fast path: zero heap allocations inside VEH handler.
                     let mut stack = [0usize; 16];
@@ -2168,27 +3240,37 @@ pub(crate) fn install() {
                     claim_pages.dedup();
                     Claims::wait_for(&claim_pages)
                 };
-                if changed(&g, page, page + 1, true, true) {
-                    g.note_opened(page);
+                if PROTECTED_SET.contains(page)
+                    && mark_and_open_pages(
+                        &[page],
+                        alias_slice,
+                        true,
+                        true,
+                        !open_one_view(),
+                        GuardRole::OnWrite,
+                        false,
+                    )
+                {
+                    note_opened_page(page);
                     drop(_claims);
-                    drop(g);
+                    drop(_g);
                     G1_STATS[G1_SHARED_FAULTS].fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
                 drop(_claims);
-                drop(g);
+                drop(_g);
             } else {
-                let g = guards();
-                if changed(&g, page, page + 1, true, true) {
-                    g.note_opened(page);
-                    drop(g);
+                let _g = guards_global(GuardRole::OnWrite, 1);
+                if changed(page, page + 1, true, true, GuardRole::OnWrite, false) {
+                    note_opened_page(page);
+                    drop(_g);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
-                drop(g);
+                drop(_g);
             }
         }
         if writable(at) {
@@ -2765,6 +3847,115 @@ pub(crate) mod tests {
         PORT_GUARD_IN_TEST.set(None);
         WATCH_INTERVALS_IN_TEST.set(None);
         drop((a, b));
+        free(p);
+    }
+
+    #[test]
+    fn guards_shard_concurrent_faults_writing_and_drop_preserve_detection() {
+        let p = pool(12);
+        GUARDS_SHARD_IN_TEST.set(Some(true));
+        WATCH_INTERVALS_IN_TEST.set(Some(true));
+        let t = track_copy(p, 12 * PAGE, true).expect("tracked");
+        assert_eq!(t.take(p, p + 12 * PAGE), [(p, p + 12 * PAGE)]);
+        assert!(t.clean());
+
+        // Stress concurrent VEH faults, take_split, writing(), and Tracked::drop
+        // across multiple shards with ZERO global GUARDS lock.
+        std::thread::scope(|s| {
+            let t_ref = &t;
+            s.spawn(move || {
+                GUARDS_SHARD_IN_TEST.set(Some(true));
+                WATCH_INTERVALS_IN_TEST.set(Some(true));
+                for round in 0..120u32 {
+                    let idx = (round as usize) % 8;
+                    // SAFETY: committed pool page.
+                    unsafe { ((p + idx * PAGE + 24) as *mut u32).write_volatile(round) };
+                }
+            });
+            s.spawn(move || {
+                GUARDS_SHARD_IN_TEST.set(Some(true));
+                WATCH_INTERVALS_IN_TEST.set(Some(true));
+                for _ in 0..120 {
+                    let _ = t_ref.take(p, p + 12 * PAGE);
+                }
+            });
+            s.spawn(move || {
+                GUARDS_SHARD_IN_TEST.set(Some(true));
+                WATCH_INTERVALS_IN_TEST.set(Some(true));
+                for round in 0..60usize {
+                    let idx = 8 + (round % 4);
+                    let w = writing(p + idx * PAGE + 16, 32);
+                    assert!(writable(p + idx * PAGE), "writing() keeps page writable");
+                    // SAFETY: opened committed page.
+                    unsafe { ((p + idx * PAGE + 16) as *mut u32).write_volatile(round as u32) };
+                    drop(w);
+                }
+            });
+            s.spawn(move || {
+                GUARDS_SHARD_IN_TEST.set(Some(true));
+                WATCH_INTERVALS_IN_TEST.set(Some(true));
+                for _ in 0..40 {
+                    let temp = track_copy(p + 4 * PAGE, 4 * PAGE, true).expect("temp");
+                    let _ = temp.take(p + 4 * PAGE, p + 8 * PAGE);
+                    drop(temp);
+                }
+            });
+        });
+
+        // After concurrent storm, a single write must still be detected cleanly.
+        let _ = t.take(p, p + 12 * PAGE);
+        assert!(t.clean());
+        // SAFETY: committed pool page.
+        unsafe { ((p + 5 * PAGE + 64) as *mut u32).write_volatile(0xDEAD_BEEF) };
+        assert_eq!(t.take(p, p + 12 * PAGE), [(p + 5 * PAGE, p + 6 * PAGE)]);
+        assert!(t.clean());
+
+        GUARDS_SHARD_IN_TEST.set(None);
+        WATCH_INTERVALS_IN_TEST.set(None);
+        drop(t);
+        free(p);
+    }
+
+    #[test]
+    fn hot_frames_keeps_hot_page_open_for_n_frames() {
+        let p = pool(2);
+        GUARDS_SHARD_IN_TEST.set(Some(true));
+        HOT_FRAMES_IN_TEST.set(Some(3));
+        let page = p / PAGE;
+        SEEN_FAULT.clear(page);
+        HOT_PAGES.clear(page);
+        let t = track_copy(p, 2 * PAGE, true).expect("tracked");
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        assert!(!writable(p));
+
+        // 1st fault (cold): re-guarded immediately on take.
+        // SAFETY: guarded committed pool page.
+        unsafe { ((p + 16) as *mut u32).write_volatile(1) };
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)]);
+        assert!(!writable(p), "cold page re-guarded immediately under hot_frames");
+
+        // 2nd fault (promoted to hot): stays open across 3 frame_done() bumps.
+        // SAFETY: guarded committed pool page.
+        unsafe { ((p + 16) as *mut u32).write_volatile(2) };
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)]);
+        assert!(writable(p), "hot page stays writable on frame +0");
+        assert!(!t.clean(), "hot resting page stays dirty");
+
+        for step in 1..3 {
+            CURRENT_FRAME.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)]);
+            assert!(writable(p), "hot page still writable on frame +{step}");
+        }
+
+        // Frame +3: hot_frames=3 expires -> page re-guarded and clean.
+        CURRENT_FRAME.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)]);
+        assert!(!writable(p), "hot page re-guarded once hot_frames expires");
+        assert!(t.clean());
+
+        HOT_FRAMES_IN_TEST.set(None);
+        GUARDS_SHARD_IN_TEST.set(None);
+        drop(t);
         free(p);
     }
 }
