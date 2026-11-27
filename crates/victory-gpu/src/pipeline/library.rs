@@ -111,6 +111,26 @@ impl Drop for Held<'_> {
 /// Pipelines being loaded, or made and stored.
 static NAMES: Names = Names::new();
 
+/// Lets the other threads waiting for `name` go on when its holder is lost
+/// to the driver (parked after a crash or suspended in an endless compile):
+/// its `Held` never drops, so without this every later ask for the same
+/// name (e.g. an `ms_vs` index compute shared by many mesh pipelines) waits
+/// forever. They then find it in `crashed.txt` and give up.
+fn release_lost_name(name: &str) {
+    NOTED_NOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default()
+        .insert(name.to_owned());
+    {
+        let mut held = NAMES.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = held.as_mut() {
+            h.remove(name);
+        }
+    }
+    NAMES.released.notify_all();
+}
+
 const LIBRARY_FILE: &str = "host-pipelines.bin";
 const EARLY_FILE: &str = "early-pipelines.txt";
 const PREBUILT_FILE: &str = "prebuilt-pipelines.txt";
@@ -511,6 +531,7 @@ fn endless(name: &str, what: &'static str, begins: bool) {
                                 "the driver's compiler does not end a pipeline: it is left out from the next run on (crashed.txt)"
                             );
                             note_crashed(&name);
+                            release_lost_name(&name);
                             NOTED_NOW
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -549,6 +570,7 @@ unsafe extern "system" fn compiler_crashed(
     }
     tracing::error!(name, "the driver's compiler crashed making a pipeline: it is left out");
     note_crashed(&name);
+    release_lost_name(&name);
     endless(&name, "", false);
     // SAFETY: a plain call.
     let id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
