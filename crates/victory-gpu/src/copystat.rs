@@ -323,22 +323,11 @@ static KERN_FLT_FLUSH_MONO: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static STEP_TAG: std::cell::Cell<u8> = const { std::cell::Cell::new(KERN_OTHER) };
-    static THREAD_VP_MONO: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]
 pub(crate) fn current_step_tag() -> u8 {
     STEP_TAG.with(|c| c.get())
-}
-
-#[inline]
-pub(crate) fn current_step_name() -> &'static str {
-    KERN_BUCKET_NAMES[(current_step_tag() as usize).min(KERN_BUCKETS - 1)]
-}
-
-#[inline]
-pub(crate) fn current_step_vp_mono() -> u64 {
-    THREAD_VP_MONO.with(|c| c.get())
 }
 
 /// RAII scope attributing `VirtualProtect` and `GUARDS` lock waits on the current
@@ -369,7 +358,6 @@ pub(crate) fn note_step_vp(us: u64) {
     KERN_VP_CALLS[idx].fetch_add(1, Relaxed);
     KERN_VP_US[idx].fetch_add(us, Relaxed);
     KERN_VP_MONO[idx].fetch_add(1, Relaxed);
-    THREAD_VP_MONO.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
 #[inline]

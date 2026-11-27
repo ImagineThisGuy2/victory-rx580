@@ -7837,7 +7837,6 @@ impl Meter {
                             lp_s[2] as f64 / (1 << 20) as f64 / f,
                         );
                     }
-                    crate::watch::log_guard_hold_lines(f);
                     let vs_mb = vram_shadow_mb();
                     let pr_on = crate::live::pool_reclaim();
                     let vg_mb = vram_gate_mb();

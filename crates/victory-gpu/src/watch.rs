@@ -285,7 +285,7 @@ pub(crate) fn take_taskf_watch_stats() -> [u64; 6] {
 }
 
 /// Task K: 64 cache-line-aligned 2 MiB shards + zero-lock-across-`VirtualProtect`/`save`
-/// (`VICTORY_GUARDS_SHARD`, live `guards_shard`, default OFF).
+/// + merged/skipped `VirtualProtect` runs (`fast_guards=1` or `guards_shard=1`, default OFF).
 pub(crate) fn guards_shard() -> bool {
     #[cfg(test)]
     if let Some(v) = GUARDS_SHARD_IN_TEST.get() {
@@ -293,12 +293,15 @@ pub(crate) fn guards_shard() -> bool {
     }
     #[cfg(feature = "diagnostics")]
     {
-        crate::live::guards_shard()
+        crate::live::guards_shard() || crate::live::fast_guards()
     }
     #[cfg(not(feature = "diagnostics"))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_GUARDS_SHARD").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_GUARDS_SHARD").is_some_and(|v| v == "1")
+                || std::env::var_os("VICTORY_FAST_GUARDS").is_some_and(|v| v == "1")
+        })
     }
 }
 
@@ -328,186 +331,22 @@ pub(crate) fn hot_frames() -> u64 {
 
 /// Monotonic frame counter bumped in `frame_done()` for `hot_frames`.
 static CURRENT_FRAME: AtomicU64 = AtomicU64::new(0);
-/// Task K counters: `[0]` hot_frames kept skips, `[1]` shard lock ops.
-static TASKK_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Task K #1: holder-role hold-time histogram + top-5 longest holds (`guards_hold:`, `guards_top5:`).
-#[repr(usize)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum GuardRole {
-    OnWrite = 0,
-    TakeSplit = 1,
-    Writing = 2,
-    WritingDrop = 3,
-    Taken = 4,
-    TrackAdd = 5,
-    TrackDrop = 6,
-    BatchLand = 7,
-    RemapAlias = 8,
-    Retake = 9,
-}
-const GUARD_ROLES: usize = 10;
-const GUARD_ROLE_NAMES: [&str; GUARD_ROLES] = [
-    "on_write",
-    "take_split",
-    "writing",
-    "writing_drop",
-    "taken",
-    "track_add",
-    "track_drop",
-    "batch_land",
-    "remap_alias",
-    "retake",
-];
-#[cfg(feature = "diagnostics")]
-static ROLE_CALLS: [AtomicU64; GUARD_ROLES] = [const { AtomicU64::new(0) }; GUARD_ROLES];
-#[cfg(feature = "diagnostics")]
-static ROLE_US: [AtomicU64; GUARD_ROLES] = [const { AtomicU64::new(0) }; GUARD_ROLES];
-#[cfg(feature = "diagnostics")]
-static ROLE_MAX_US: [AtomicU64; GUARD_ROLES] = [const { AtomicU64::new(0) }; GUARD_ROLES];
-#[cfg(feature = "diagnostics")]
-static ROLE_IS_WRITE: [AtomicU64; GUARD_ROLES] = [const { AtomicU64::new(0) }; GUARD_ROLES];
-/// Histogram buckets: `[0]` <10us, `[1]` 10-100us, `[2]` 100us-1ms, `[3]` 1-5ms, `[4]` >=5ms.
-#[cfg(feature = "diagnostics")]
-static ROLE_HIST: [[AtomicU64; 5]; GUARD_ROLES] =
-    [const { [const { AtomicU64::new(0) }; 5] }; GUARD_ROLES];
-
-#[cfg(feature = "diagnostics")]
-#[derive(Clone)]
-struct GuardHoldTop {
-    us: u64,
-    role: GuardRole,
-    is_write: bool,
-    step: &'static str,
-    vp_calls: u64,
-    pages: usize,
+    OnWrite,
+    TakeSplit,
+    Writing,
+    WritingDrop,
+    Taken,
+    TrackAdd,
+    TrackDrop,
+    BatchLand,
+    RemapAlias,
+    Retake,
 }
 
-#[cfg(feature = "diagnostics")]
-static TOP_HOLDS: Mutex<Vec<GuardHoldTop>> = Mutex::new(Vec::new());
-
-#[cfg(feature = "diagnostics")]
-#[inline]
-fn record_guard_hold(role: GuardRole, is_write: bool, us: u64, vp_calls: u64, pages: usize) {
-    let idx = role as usize;
-    ROLE_CALLS[idx].fetch_add(1, Ordering::Relaxed);
-    ROLE_US[idx].fetch_add(us, Ordering::Relaxed);
-    ROLE_MAX_US[idx].fetch_max(us, Ordering::Relaxed);
-    if is_write {
-        ROLE_IS_WRITE[idx].fetch_add(1, Ordering::Relaxed);
-    }
-    let b = if us < 10 {
-        0
-    } else if us < 100 {
-        1
-    } else if us < 1_000 {
-        2
-    } else if us < 5_000 {
-        3
-    } else {
-        4
-    };
-    ROLE_HIST[idx][b].fetch_add(1, Ordering::Relaxed);
-    if us >= 500 {
-        let entry = GuardHoldTop {
-            us,
-            role,
-            is_write,
-            step: crate::copystat::current_step_name(),
-            vp_calls,
-            pages,
-        };
-        if let Ok(mut g) = TOP_HOLDS.try_lock() {
-            if g.len() < 5 {
-                g.push(entry);
-            } else if let Some((min_i, min_e)) = g.iter().enumerate().min_by_key(|(_, e)| e.us)
-                && entry.us > min_e.us
-            {
-                g[min_i] = entry;
-            }
-        }
-    }
-}
-
-/// Logs Task K `guards_hold:`, `guards_top5:`, and `taskk_guard:` every 5 s.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn log_guard_hold_lines(frames: f64) {
-    let f = frames.max(1.0);
-    let mut rows: Vec<(usize, u64, u64, u64, u64, [u64; 5])> = Vec::with_capacity(GUARD_ROLES);
-    for i in 0..GUARD_ROLES {
-        let calls = ROLE_CALLS[i].swap(0, Ordering::Relaxed);
-        let us = ROLE_US[i].swap(0, Ordering::Relaxed);
-        let max_us = ROLE_MAX_US[i].swap(0, Ordering::Relaxed);
-        let wr = ROLE_IS_WRITE[i].swap(0, Ordering::Relaxed);
-        let hist = std::array::from_fn(|b| ROLE_HIST[i][b].swap(0, Ordering::Relaxed));
-        if calls > 0 {
-            rows.push((i, calls, us, max_us, wr, hist));
-        }
-    }
-    if !rows.is_empty() {
-        rows.sort_by(|a, b| b.2.cmp(&a.2));
-        let parts: Vec<String> = rows
-            .iter()
-            .take(8)
-            .map(|&(i, calls, us, max_us, wr, hist)| {
-                let rw = if wr == calls {
-                    "W"
-                } else if wr == 0 {
-                    "R"
-                } else {
-                    "RW"
-                };
-                format!(
-                    "{}({rw}) {:.0}x {:.1}ms max={:.2}ms [{:.0}/{:.0}/{:.0}/{:.0}/{:.0}]",
-                    GUARD_ROLE_NAMES[i],
-                    calls as f64 / f,
-                    us as f64 / 1e3 / f,
-                    max_us as f64 / 1e3,
-                    hist[0] as f64 / f,
-                    hist[1] as f64 / f,
-                    hist[2] as f64 / f,
-                    hist[3] as f64 / f,
-                    hist[4] as f64 / f,
-                )
-            })
-            .collect();
-        tracing::info!("guards_hold (<10u/100u/1m/5m/5m+): {}", parts.join(" | "));
-    }
-    let mut tops = std::mem::take(&mut *TOP_HOLDS.lock().unwrap_or_else(|e| e.into_inner()));
-    if !tops.is_empty() {
-        tops.sort_by(|a, b| b.us.cmp(&a.us));
-        let parts: Vec<String> = tops
-            .iter()
-            .map(|t| {
-                format!(
-                    "{}({}) {:.2}ms step={} vp={} p={}",
-                    GUARD_ROLE_NAMES[t.role as usize],
-                    if t.is_write { "W" } else { "R" },
-                    t.us as f64 / 1e3,
-                    t.step,
-                    t.vp_calls,
-                    t.pages,
-                )
-            })
-            .collect();
-        tracing::info!("guards_top5 (>0.5ms): {}", parts.join(" | "));
-    }
-    let gs = guards_shard();
-    let hf = hot_frames();
-    let hf_kept = TASKK_STATS[0].swap(0, Ordering::Relaxed);
-    let sh_ops = TASKK_STATS[1].swap(0, Ordering::Relaxed);
-    if gs || hf > 0 || hf_kept > 0 || sh_ops > 0 {
-        tracing::info!(
-            "taskk_guard: guards_shard={} (shard_ops={:.0}/f) hot_frames={} (kept={:.0}/f)",
-            u8::from(gs),
-            sh_ops as f64 / f,
-            hf,
-            hf_kept as f64 / f,
-        );
-    }
-}
-
-/// Task F: fast watch path (`VICTORY_WATCH_FAST`, live `watch_fast`, default OFF).
+/// Task F: fast watch path (`VICTORY_WATCH_FAST`, live `watch_fast` / `fast_guards`, default OFF).
 pub(crate) fn watch_fast() -> bool {
     #[cfg(test)]
     if let Some(v) = WATCH_FAST_IN_TEST.get() {
@@ -515,12 +354,15 @@ pub(crate) fn watch_fast() -> bool {
     }
     #[cfg(feature = "diagnostics")]
     {
-        crate::live::watch_fast()
+        crate::live::watch_fast() || crate::live::fast_guards()
     }
     #[cfg(not(feature = "diagnostics"))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_FAST").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_WATCH_FAST").is_some_and(|v| v == "1")
+                || std::env::var_os("VICTORY_FAST_GUARDS").is_some_and(|v| v == "1")
+        })
     }
 }
 
@@ -617,12 +459,15 @@ pub(crate) fn watch_intervals() -> bool {
     }
     #[cfg(feature = "diagnostics")]
     {
-        crate::live::watch_intervals()
+        crate::live::watch_intervals() || crate::live::fast_guards()
     }
     #[cfg(not(feature = "diagnostics"))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_INTERVALS").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_WATCH_INTERVALS").is_some_and(|v| v == "1")
+                || std::env::var_os("VICTORY_FAST_GUARDS").is_some_and(|v| v == "1")
+        })
     }
 }
 
@@ -1051,7 +896,7 @@ fn rests_at_page(
         }
     };
     if still_hf {
-        TASKK_STATS[0].fetch_add(1, Ordering::Relaxed);
+        TASKF_WATCH_STATS[TF_HOT_KEPT].fetch_add(1, Ordering::Relaxed);
         return true;
     }
     if still_ms && is_hot_ms {
@@ -1101,101 +946,49 @@ fn note_opened_page(page: usize) {
     RESTING.set(page);
 }
 
-struct ShardReadGuard<'a> {
-    guard: Option<std::sync::RwLockReadGuard<'a, ShardData>>,
-    #[cfg(feature = "diagnostics")]
-    started: Option<(Instant, GuardRole, u64, usize)>,
-}
-
-impl std::ops::Deref for ShardReadGuard<'_> {
-    type Target = ShardData;
-    fn deref(&self) -> &ShardData {
-        self.guard.as_ref().expect("held until dropped")
-    }
-}
-
-impl Drop for ShardReadGuard<'_> {
-    fn drop(&mut self) {
-        #[cfg(feature = "diagnostics")]
-        let meta = self.started.take();
-        drop(self.guard.take());
-        #[cfg(feature = "diagnostics")]
-        if let Some((t0, role, vp0, pages)) = meta {
-            let us = t0.elapsed().as_micros() as u64;
-            let vp = crate::copystat::current_step_vp_mono().saturating_sub(vp0);
-            record_guard_hold(role, false, us, vp, pages);
+#[inline]
+fn shard_read(
+    shard: usize,
+    _role: GuardRole,
+    _pages: usize,
+    track: bool,
+) -> std::sync::RwLockReadGuard<'static, ShardData> {
+    match SHARDS[shard].inner.try_read() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            #[cfg(feature = "diagnostics")]
+            let t_wait = track.then(Instant::now);
+            let g = SHARDS[shard].inner.read().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            if let Some(tw) = t_wait {
+                crate::copystat::note_step_guard_wait(tw.elapsed().as_micros() as u64);
+            }
+            g
         }
-    }
-}
-
-struct ShardWriteGuard<'a> {
-    guard: Option<std::sync::RwLockWriteGuard<'a, ShardData>>,
-    #[cfg(feature = "diagnostics")]
-    started: Option<(Instant, GuardRole, u64, usize)>,
-}
-
-impl std::ops::Deref for ShardWriteGuard<'_> {
-    type Target = ShardData;
-    fn deref(&self) -> &ShardData {
-        self.guard.as_ref().expect("held until dropped")
-    }
-}
-
-impl std::ops::DerefMut for ShardWriteGuard<'_> {
-    fn deref_mut(&mut self) -> &mut ShardData {
-        self.guard.as_mut().expect("held until dropped")
-    }
-}
-
-impl Drop for ShardWriteGuard<'_> {
-    fn drop(&mut self) {
-        #[cfg(feature = "diagnostics")]
-        let meta = self.started.take();
-        drop(self.guard.take());
-        #[cfg(feature = "diagnostics")]
-        if let Some((t0, role, vp0, pages)) = meta {
-            let us = t0.elapsed().as_micros() as u64;
-            let vp = crate::copystat::current_step_vp_mono().saturating_sub(vp0);
-            record_guard_hold(role, true, us, vp, pages);
-        }
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
     }
 }
 
 #[inline]
-fn shard_read(shard: usize, role: GuardRole, pages: usize, track: bool) -> ShardReadGuard<'static> {
-    if track {
-        TASKK_STATS[1].fetch_add(1, Ordering::Relaxed);
-    }
-    #[cfg(feature = "diagnostics")]
-    let t_wait = track.then(Instant::now);
-    let g = SHARDS[shard].inner.read().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "diagnostics")]
-    if let Some(tw) = t_wait {
-        crate::copystat::note_step_guard_wait(tw.elapsed().as_micros() as u64);
-    }
-    ShardReadGuard {
-        guard: Some(g),
-        #[cfg(feature = "diagnostics")]
-        started: track.then(|| (Instant::now(), role, crate::copystat::current_step_vp_mono(), pages)),
-    }
-}
-
-#[inline]
-fn shard_write(shard: usize, role: GuardRole, pages: usize, track: bool) -> ShardWriteGuard<'static> {
-    if track {
-        TASKK_STATS[1].fetch_add(1, Ordering::Relaxed);
-    }
-    #[cfg(feature = "diagnostics")]
-    let t_wait = track.then(Instant::now);
-    let g = SHARDS[shard].inner.write().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "diagnostics")]
-    if let Some(tw) = t_wait {
-        crate::copystat::note_step_guard_wait(tw.elapsed().as_micros() as u64);
-    }
-    ShardWriteGuard {
-        guard: Some(g),
-        #[cfg(feature = "diagnostics")]
-        started: track.then(|| (Instant::now(), role, crate::copystat::current_step_vp_mono(), pages)),
+fn shard_write(
+    shard: usize,
+    _role: GuardRole,
+    _pages: usize,
+    track: bool,
+) -> std::sync::RwLockWriteGuard<'static, ShardData> {
+    match SHARDS[shard].inner.try_write() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            #[cfg(feature = "diagnostics")]
+            let t_wait = track.then(Instant::now);
+            let g = SHARDS[shard].inner.write().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            if let Some(tw) = t_wait {
+                crate::copystat::note_step_guard_wait(tw.elapsed().as_micros() as u64);
+            }
+            g
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
     }
 }
 
@@ -1206,12 +999,6 @@ struct HeldGlobal {
     started: Instant,
     #[cfg(feature = "diagnostics")]
     line: u32,
-    #[cfg(feature = "diagnostics")]
-    role: GuardRole,
-    #[cfg(feature = "diagnostics")]
-    vp0: u64,
-    #[cfg(feature = "diagnostics")]
-    pages: usize,
 }
 
 impl Drop for HeldGlobal {
@@ -1221,8 +1008,6 @@ impl Drop for HeldGlobal {
         drop(self.guard.take());
         #[cfg(feature = "diagnostics")]
         {
-            let vp = crate::copystat::current_step_vp_mono().saturating_sub(self.vp0);
-            record_guard_hold(self.role, true, us, vp, self.pages);
             let line = u64::from(self.line);
             if let Some(slot) = HELD
                 .iter()
@@ -1242,12 +1027,6 @@ struct HeldGlobalShared {
     started: Instant,
     #[cfg(feature = "diagnostics")]
     line: u32,
-    #[cfg(feature = "diagnostics")]
-    role: GuardRole,
-    #[cfg(feature = "diagnostics")]
-    vp0: u64,
-    #[cfg(feature = "diagnostics")]
-    pages: usize,
 }
 
 impl Drop for HeldGlobalShared {
@@ -1257,8 +1036,6 @@ impl Drop for HeldGlobalShared {
         drop(self.guard.take());
         #[cfg(feature = "diagnostics")]
         {
-            let vp = crate::copystat::current_step_vp_mono().saturating_sub(self.vp0);
-            record_guard_hold(self.role, false, us, vp, self.pages);
             let line = u64::from(self.line);
             if let Some(slot) = HELD
                 .iter()
@@ -1272,7 +1049,7 @@ impl Drop for HeldGlobalShared {
 }
 
 #[track_caller]
-fn guards_global(role: GuardRole, pages: usize) -> HeldGlobal {
+fn guards_global(_role: GuardRole, _pages: usize) -> HeldGlobal {
     #[cfg(feature = "diagnostics")]
     let line = std::panic::Location::caller().line();
     #[cfg(feature = "diagnostics")]
@@ -1286,17 +1063,11 @@ fn guards_global(role: GuardRole, pages: usize) -> HeldGlobal {
         started: Instant::now(),
         #[cfg(feature = "diagnostics")]
         line,
-        #[cfg(feature = "diagnostics")]
-        role,
-        #[cfg(feature = "diagnostics")]
-        vp0: crate::copystat::current_step_vp_mono(),
-        #[cfg(feature = "diagnostics")]
-        pages,
     }
 }
 
 #[track_caller]
-fn guards_global_shared(role: GuardRole, pages: usize) -> HeldGlobalShared {
+fn guards_global_shared(_role: GuardRole, _pages: usize) -> HeldGlobalShared {
     #[cfg(feature = "diagnostics")]
     let line = std::panic::Location::caller().line();
     #[cfg(feature = "diagnostics")]
@@ -1310,12 +1081,6 @@ fn guards_global_shared(role: GuardRole, pages: usize) -> HeldGlobalShared {
         started: Instant::now(),
         #[cfg(feature = "diagnostics")]
         line,
-        #[cfg(feature = "diagnostics")]
-        role,
-        #[cfg(feature = "diagnostics")]
-        vp0: crate::copystat::current_step_vp_mono(),
-        #[cfg(feature = "diagnostics")]
-        pages,
     }
 }
 

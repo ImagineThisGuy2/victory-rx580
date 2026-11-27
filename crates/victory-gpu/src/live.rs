@@ -171,6 +171,9 @@ static WORK_POOL: AtomicU32 = AtomicU32::new(0);
 /// Task J: pre-refresh non-overlapping read-only buffers of the waiting piece during
 /// `late_wait` GPU settles (`late_prewarm`: 0 off default, 1 on).
 static LATE_PREWARM: AtomicBool = AtomicBool::new(false);
+/// Task K: combined fast guards switch enabling zero-lock VP/save + 64-shard `GUARDS`
+/// + merged/skipped `VirtualProtect` runs (`fast_guards`: 0 off default, 1 on).
+static FAST_GUARDS: AtomicBool = AtomicBool::new(false);
 /// Task K: 64-shard cache-aligned 2 MiB `GUARDS` + zero-lock-across-`VirtualProtect`/`save`
 /// + lock-free `BUSY_RANGES` fast path (`guards_shard`: 0 off default, 1 on).
 static GUARDS_SHARD: AtomicBool = AtomicBool::new(false);
@@ -433,6 +436,9 @@ pub(crate) fn init() {
         let late_prewarm = std::env::var("VICTORY_LATE_PREWARM")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         LATE_PREWARM.store(late_prewarm, Relaxed);
+        let fast_guards = std::env::var("VICTORY_FAST_GUARDS")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        FAST_GUARDS.store(fast_guards, Relaxed);
         let guards_shard = std::env::var("VICTORY_GUARDS_SHARD")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         GUARDS_SHARD.store(guards_shard, Relaxed);
@@ -846,6 +852,12 @@ pub(crate) fn work_pool() -> u32 {
 pub(crate) fn late_prewarm() -> bool {
     init();
     LATE_PREWARM.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn fast_guards() -> bool {
+    init();
+    FAST_GUARDS.load(Relaxed)
 }
 
 #[inline]
@@ -1667,6 +1679,16 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid late_prewarm ignored");
                 }
             }
+            "fast_guards" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = FAST_GUARDS.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: fast_guards={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid fast_guards ignored");
+                }
+            }
             "guards_shard" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = GUARDS_SHARD.swap(next, Relaxed);
@@ -2223,12 +2245,12 @@ mod tests {
 
     #[test]
     fn taskk_switches_default_off_and_toggle_live() {
-        assert!(!guards_shard() && hot_frames() == 0);
-        apply_text("guards_shard=1\nhot_frames=8\n");
-        assert!(guards_shard() && hot_frames() == 8);
+        assert!(!fast_guards() && !guards_shard() && hot_frames() == 0);
+        apply_text("fast_guards=1\nguards_shard=1\nhot_frames=8\n");
+        assert!(fast_guards() && guards_shard() && hot_frames() == 8);
         apply_text("hot_frames=on\n");
         assert_eq!(hot_frames(), 4);
-        apply_text("guards_shard=0\nhot_frames=0\n");
-        assert!(!guards_shard() && hot_frames() == 0);
+        apply_text("fast_guards=0\nguards_shard=0\nhot_frames=0\n");
+        assert!(!fast_guards() && !guards_shard() && hot_frames() == 0);
     }
 }
