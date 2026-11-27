@@ -101,6 +101,30 @@ pub(crate) fn show_after() -> bool {
     }
 }
 
+fn stamp_rebound_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::stamp_rebound()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_REBOUND").is_some_and(|v| v == "1"))
+    }
+}
+
+fn stamp_new_tex_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::stamp_new_tex()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_NEW_TEX").is_some_and(|v| v == "1"))
+    }
+}
+
 /// Diagnostics since last frame-rate line:
 /// `[0]` already-made placed textures rebound immediately instead of nulled,
 /// `[1]` slots held on neutral by `show_after`, `[2]` slots flipped to real SRV,
@@ -1303,7 +1327,8 @@ impl HostHeap {
         if self.made_load(index) == key {
             return Some(());
         }
-        if let Prepared::Texture(_, copy) = &prepared
+        if stamp_new_tex_on()
+            && let Prepared::Texture(_, copy) = &prepared
             && copy.title_written()
             && !copy.host_written.load(std::sync::atomic::Ordering::Relaxed)
             && !copy.uploaded.load(std::sync::atomic::Ordering::Relaxed)
@@ -1685,16 +1710,19 @@ impl HostHeap {
         };
         if let Prepared::Texture(_, copy) = &prepared {
             if already_made {
-                // Ensure `bindless::uploads` sees `used_recently() == true` and
-                // checks `staging.maybe_changed()` on this frame if console memory
-                // at this placed texture's address was overwritten with a new asset.
-                copy.stamp();
-                SHOW_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            } else if copy.title_written()
+                if stamp_rebound_on() {
+                    // Ensure `bindless::uploads` sees `used_recently() == true` and
+                    // checks `staging.maybe_changed()` on this frame if console memory
+                    // at this placed texture's address was overwritten with a new asset.
+                    copy.stamp();
+                    SHOW_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else if stamp_new_tex_on()
+                && copy.title_written()
                 && !copy.host_written.load(std::sync::atomic::Ordering::Relaxed)
                 && !copy.uploaded.load(std::sync::atomic::Ordering::Relaxed)
             {
-                // Always stamp brand-new / un-uploaded title-written textures
+                // Stamp brand-new / un-uploaded title-written textures
                 // (even when `show_after` is off) so `bindless::uploads` uploads
                 // them before the submission runs instead of exposing recycled
                 // placement-heap bytes.

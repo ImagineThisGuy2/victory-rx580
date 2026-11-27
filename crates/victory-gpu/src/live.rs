@@ -111,6 +111,12 @@ static EI_FLAT_SORT: AtomicU32 = AtomicU32::new(0);
 pub(crate) const DEFAULT_EVICT_FLOOR: u64 = 8;
 /// Minimum frames since last use before budget eviction may give up a host texture.
 static EVICT_FLOOR: AtomicU64 = AtomicU64::new(DEFAULT_EVICT_FLOOR);
+/// Stamp `already_made` placed texture rebinds so `bindless::uploads` uploads them
+/// on the same frame (`stamp_rebound`: 0 off default, 1 on).
+static STAMP_REBOUND: AtomicBool = AtomicBool::new(false);
+/// Stamp brand-new un-uploaded textures unconditionally even when `show_after` is off
+/// (`stamp_new_tex`: 0 off default, 1 on).
+static STAMP_NEW_TEX: AtomicBool = AtomicBool::new(false);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -301,6 +307,12 @@ pub(crate) fn init() {
             .and_then(|v| parse_evict_floor(&v))
             .unwrap_or(DEFAULT_EVICT_FLOOR);
         EVICT_FLOOR.store(evict_floor, Relaxed);
+        let stamp_rebound = std::env::var("VICTORY_STAMP_REBOUND")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        STAMP_REBOUND.store(stamp_rebound, Relaxed);
+        let stamp_new_tex = std::env::var("VICTORY_STAMP_NEW_TEX")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        STAMP_NEW_TEX.store(stamp_new_tex, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -602,6 +614,16 @@ pub(crate) fn ei_flat_sort() -> u32 {
 pub(crate) fn evict_floor() -> u64 {
     init();
     EVICT_FLOOR.load(Relaxed)
+}
+
+pub(crate) fn stamp_rebound() -> bool {
+    init();
+    STAMP_REBOUND.load(Relaxed)
+}
+
+pub(crate) fn stamp_new_tex() -> bool {
+    init();
+    STAMP_NEW_TEX.load(Relaxed)
 }
 
 pub(crate) fn async_mesh() -> bool {
@@ -1190,6 +1212,26 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid evict_floor ignored (0..=10000)");
                 }
             }
+            "stamp_rebound" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = STAMP_REBOUND.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: stamp_rebound={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid stamp_rebound ignored");
+                }
+            }
+            "stamp_new_tex" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = STAMP_NEW_TEX.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: stamp_new_tex={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid stamp_new_tex ignored");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -1645,5 +1687,10 @@ mod tests {
         assert_eq!(evict_floor(), 0);
         apply_text("evict_floor=8\n");
         assert_eq!(evict_floor(), 8);
+        assert!(!stamp_rebound() && !stamp_new_tex());
+        apply_text("stamp_rebound=1\nstamp_new_tex=1\n");
+        assert!(stamp_rebound() && stamp_new_tex());
+        apply_text("stamp_rebound=0\nstamp_new_tex=0\n");
+        assert!(!stamp_rebound() && !stamp_new_tex());
     }
 }
