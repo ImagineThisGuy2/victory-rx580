@@ -848,7 +848,9 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     Some(unsafe { data.add(offset as usize) })
 }
 
-/// Buffer to buffer: both are host memory, copied at submission.
+/// Buffer to buffer: both are host memory, copied at submission (or on the GPU
+/// when `gpu_buf_copy=1` and both ranges are non-overlapping shadowed buffers
+/// outside shader-visible descriptor heaps, avoiding `late_wait` `read_cp` settles).
 extern "system" fn copy_buffer_region(
     this: This,
     dst: This,
@@ -865,7 +867,27 @@ extern "system" fn copy_buffer_region(
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         flush_mesh(this);
-        list.defer_copy(to, from, len as usize);
+        let did_gpu = if crate::host::gpu_buf_copy_on()
+            && len > 0
+            && !crate::descriptor::in_shader_heap(to as usize, len as usize)
+            && !crate::descriptor::in_shader_heap(from as usize, len as usize)
+        {
+            let (da, sa) = (to as u64, from as u64);
+            let overlaps = da < sa.saturating_add(len) && sa < da.saturating_add(len);
+            if !overlaps
+                && let Some(src_shadow) = crate::shadow::find(sa, len)
+                && let Some(dst_shadow) = crate::shadow::find(da, len)
+            {
+                list.gpu_copy_buffer(&dst_shadow, da, &src_shadow, sa, len)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !did_gpu {
+            list.defer_copy(to, from, len as usize);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::recorded_op(crate::copystat::RecordOp::Copy, started);
     }

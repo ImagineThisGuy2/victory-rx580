@@ -186,7 +186,10 @@ pub(crate) fn sync_heaps() {
     let t0 = std::time::Instant::now();
     // Read-held throughout: a heap is not dropped while its slots are made.
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let t_take = std::time::Instant::now();
     let mut work: Vec<(&host::HostHeap, Vec<(usize, usize)>, u64, u64, u32)> = Vec::new();
+    let mut total_pages = 0u64;
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -204,8 +207,17 @@ pub(crate) fn sync_heaps() {
             }
         }
         if !pages.is_empty() {
+            total_pages += pages.len() as u64;
             work.push((host, pages, start, step, heap.desc.count));
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::copystat::sync_sub_us(
+            crate::copystat::SyncSub::TakePages,
+            t_take.elapsed().as_micros() as u64,
+        );
+        crate::copystat::sync_sub_counts(work.is_empty(), total_pages, 0);
     }
     if mirror_fast_mode() & 1 != 0 && work.len() >= 2 {
         // `VICTORY_MIRROR_FAST=heaps|all` (ka1 59b827e0): mirror changed heaps

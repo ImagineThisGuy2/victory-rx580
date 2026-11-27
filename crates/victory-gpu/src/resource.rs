@@ -1926,16 +1926,47 @@ fn evictable(t: &HostTexture) -> bool {
 /// that the title has not used for [`IDLE_MS`], and past [`BUDGET_HIGH`] of
 /// the card's budget the least recently used ones until [`BUDGET_LOW`].
 #[cfg(windows)]
+static EVICT_THROTTLE_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn take_evict_throttle_stats() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        EVICT_THROTTLE_STATS[0].swap(0, Relaxed),
+        EVICT_THROTTLE_STATS[1].swap(0, Relaxed),
+    ]
+}
+
+#[cfg(windows)]
+fn evict_throttle_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::evict_throttle()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_EVICT_THROTTLE").is_some_and(|v| v == "1"))
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn evict_unused() {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    static LAST_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     let frame = crate::queue::presented();
     if LAST.swap(frame, Relaxed) == frame {
         return;
     }
     let reclaim = crate::placement::pool_reclaim_on();
     let mut high_vram = false;
+    let mut vram_pct = 0.0f64;
     let over = crate::host::video_memory().map_or(0, |[(used, budget), _]| {
+        if budget > 0.0 {
+            vram_pct = used / budget;
+        }
         if reclaim && budget > 0.0 && used >= 0.85 * budget {
             high_vram = true;
             crate::placement::sweep(0);
@@ -1945,6 +1976,15 @@ pub(crate) fn evict_unused() {
         let used = used - crate::placement::free_bytes() as f64 / 1e6;
         if used > BUDGET_HIGH * budget { ((used - BUDGET_LOW * budget) * 1e6) as u64 } else { 0 }
     });
+    if evict_throttle_on() && over == 0 && !high_vram && vram_pct < 0.82 {
+        let prev = LAST_RAN.load(Relaxed);
+        if prev != u64::MAX && frame.saturating_sub(prev) < 16 {
+            EVICT_THROTTLE_STATS[0].fetch_add(1, Relaxed);
+            return;
+        }
+    }
+    LAST_RAN.store(frame, Relaxed);
+    EVICT_THROTTLE_STATS[1].fetch_add(1, Relaxed);
     evict(frame, now_ms(), over);
     if high_vram {
         crate::placement::sweep(0);

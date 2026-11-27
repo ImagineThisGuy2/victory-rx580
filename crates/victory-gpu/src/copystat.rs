@@ -294,6 +294,156 @@ pub(crate) fn take_submit_steps() -> [(&'static str, u64, u64); SUBMIT_STEPS] {
     })
 }
 
+/// Task H: sub-breakdown of `RecordOp::State` (`state_ops:` 5 s log line).
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub(crate) enum StateSub {
+    Topology = 0,
+    Viewports = 1,
+    Scissors = 2,
+    BlendFactor = 3,
+    StencilRef = 4,
+    Heaps = 5,
+    FlushMesh = 6,
+}
+const STATE_SUBS: usize = 7;
+const STATE_SUB_NAMES: [&str; STATE_SUBS] = [
+    "topology",
+    "viewports",
+    "scissors",
+    "blend",
+    "stencil",
+    "heaps",
+    "flush_mesh",
+];
+static STATE_SUB_CALLS: [AtomicU64; STATE_SUBS] = [const { AtomicU64::new(0) }; STATE_SUBS];
+static STATE_SUB_NS: [AtomicU64; STATE_SUBS] = [const { AtomicU64::new(0) }; STATE_SUBS];
+static STATE_SUB_MAX_NS: [AtomicU64; STATE_SUBS] = [const { AtomicU64::new(0) }; STATE_SUBS];
+
+#[inline]
+pub(crate) fn state_sub_ns(sub: StateSub, ns: u64) {
+    let idx = sub as usize;
+    STATE_SUB_CALLS[idx].fetch_add(1, Relaxed);
+    STATE_SUB_NS[idx].fetch_add(ns, Relaxed);
+    STATE_SUB_MAX_NS[idx].fetch_max(ns, Relaxed);
+}
+
+pub(crate) fn take_state_subs() -> Vec<(&'static str, u64, u64, u64)> {
+    let mut out = Vec::with_capacity(STATE_SUBS);
+    for i in 0..STATE_SUBS {
+        let calls = STATE_SUB_CALLS[i].swap(0, Relaxed);
+        let ns = STATE_SUB_NS[i].swap(0, Relaxed);
+        let max_ns = STATE_SUB_MAX_NS[i].swap(0, Relaxed);
+        if calls > 0 {
+            out.push((STATE_SUB_NAMES[i], calls, ns, max_ns));
+        }
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out
+}
+
+/// Task H: sub-breakdown of `RecordOp::DrawIndexed` (`di_ops:` 5 s log line).
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub(crate) enum DiSub {
+    FlushMesh = 0,
+    Prepare = 1,
+    D3dDraw = 2,
+}
+const DI_SUBS: usize = 3;
+const DI_SUB_NAMES: [&str; DI_SUBS] = ["flush_mesh", "prepare", "d3d_draw"];
+static DI_SUB_CALLS: [AtomicU64; DI_SUBS] = [const { AtomicU64::new(0) }; DI_SUBS];
+static DI_SUB_NS: [AtomicU64; DI_SUBS] = [const { AtomicU64::new(0) }; DI_SUBS];
+static DI_SUB_MAX_NS: [AtomicU64; DI_SUBS] = [const { AtomicU64::new(0) }; DI_SUBS];
+
+#[inline]
+pub(crate) fn di_sub_ns(sub: DiSub, ns: u64) {
+    let idx = sub as usize;
+    DI_SUB_CALLS[idx].fetch_add(1, Relaxed);
+    DI_SUB_NS[idx].fetch_add(ns, Relaxed);
+    DI_SUB_MAX_NS[idx].fetch_max(ns, Relaxed);
+}
+
+pub(crate) fn take_di_subs() -> [(&'static str, u64, u64, u64); DI_SUBS] {
+    std::array::from_fn(|i| {
+        (
+            DI_SUB_NAMES[i],
+            DI_SUB_CALLS[i].swap(0, Relaxed),
+            DI_SUB_NS[i].swap(0, Relaxed),
+            DI_SUB_MAX_NS[i].swap(0, Relaxed),
+        )
+    })
+}
+
+/// Task H: top spikes (>2 ms) inside `State` / `DrawIndexed` calls per 5 s.
+#[derive(Clone)]
+pub(crate) struct RecSpike {
+    pub(crate) label: &'static str,
+    pub(crate) total_us: u64,
+    pub(crate) flush_us: u64,
+    pub(crate) batch_len: usize,
+}
+
+static REC_SPIKES: Mutex<Vec<RecSpike>> = Mutex::new(Vec::new());
+
+pub(crate) fn note_rec_spike(label: &'static str, total_us: u64, flush_us: u64, batch_len: usize) {
+    if total_us < 2_000 {
+        return;
+    }
+    let mut g = REC_SPIKES.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() < 8 {
+        g.push(RecSpike { label, total_us, flush_us, batch_len });
+    } else if let Some((min_i, min_s)) = g.iter().enumerate().min_by_key(|(_, s)| s.total_us)
+        && total_us > min_s.total_us
+    {
+        g[min_i] = RecSpike { label, total_us, flush_us, batch_len };
+    }
+}
+
+pub(crate) fn take_rec_spikes() -> Vec<RecSpike> {
+    let mut v = std::mem::take(&mut *REC_SPIKES.lock().unwrap_or_else(|e| e.into_inner()));
+    v.sort_by(|a, b| b.total_us.cmp(&a.total_us));
+    v
+}
+
+/// Task H: sub-breakdown of `sync_heaps` (`sync_ops:` 5 s log line).
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub(crate) enum SyncSub {
+    TakePages = 0,
+    Avx2Scan = 1,
+    MirrorStale = 2,
+}
+const SYNC_SUBS: usize = 3;
+const SYNC_SUB_NAMES: [&str; SYNC_SUBS] = ["take_pages", "avx2_scan", "mirror_stale"];
+static SYNC_SUB_US: [AtomicU64; SYNC_SUBS] = [const { AtomicU64::new(0) }; SYNC_SUBS];
+static SYNC_SUB_AUX: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3]; // [empty_rounds, dirty_pages, stale_slots]
+
+#[inline]
+pub(crate) fn sync_sub_us(sub: SyncSub, us: u64) {
+    SYNC_SUB_US[sub as usize].fetch_add(us, Relaxed);
+}
+
+#[inline]
+pub(crate) fn sync_sub_counts(empty_round: bool, dirty_pages: u64, stale_slots: u64) {
+    if empty_round {
+        SYNC_SUB_AUX[0].fetch_add(1, Relaxed);
+    }
+    if dirty_pages > 0 {
+        SYNC_SUB_AUX[1].fetch_add(dirty_pages, Relaxed);
+    }
+    if stale_slots > 0 {
+        SYNC_SUB_AUX[2].fetch_add(stale_slots, Relaxed);
+    }
+}
+
+pub(crate) fn take_sync_subs() -> ([(&'static str, u64); SYNC_SUBS], [u64; 3]) {
+    (
+        std::array::from_fn(|i| (SYNC_SUB_NAMES[i], SYNC_SUB_US[i].swap(0, Relaxed))),
+        std::array::from_fn(|i| SYNC_SUB_AUX[i].swap(0, Relaxed)),
+    )
+}
+
 /// Sub-step timing breakdown for indirect/draw recording (`indirect_ops:` line).
 #[repr(usize)]
 #[derive(Clone, Copy)]

@@ -1417,6 +1417,8 @@ impl HostHeap {
             .last_skip_tables
             .swap(skip_tables, std::sync::atomic::Ordering::Relaxed);
         let now_stamp = if skip_tables { frame_stamp() } else { 0 };
+        #[cfg(feature = "diagnostics")]
+        let t_scan = std::time::Instant::now();
         let stale: Vec<u32> = {
             let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
             let need_bytes = (self.count as usize) * 32;
@@ -1540,6 +1542,16 @@ impl HostHeap {
                 s
             }
         };
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::sync_sub_us(
+                crate::copystat::SyncSub::Avx2Scan,
+                t_scan.elapsed().as_micros() as u64,
+            );
+            crate::copystat::sync_sub_counts(false, 0, stale.len() as u64);
+        }
+        #[cfg(feature = "diagnostics")]
+        let t_mirror = std::time::Instant::now();
         let short_mode = super::mirror_fast_mode() & 2 != 0 && !self.sampler;
         if stale.len() >= 64 {
             if short_mode {
@@ -1560,6 +1572,11 @@ impl HostHeap {
                 self.mirror(i, start + u64::from(i) * 32, false);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::sync_sub_us(
+            crate::copystat::SyncSub::MirrorStale,
+            t_mirror.elapsed().as_micros() as u64,
+        );
     }
 
     /// Lock-free check (`fast_record=1`): returns the packed view `key` if host

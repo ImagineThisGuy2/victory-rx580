@@ -1414,6 +1414,11 @@ fn root_view(list: &HostList, address: u64, srv: bool, uav: bool) -> Option<u64>
         }
         return Some(gpu);
     }
+    if crate::host::gpu_root_cbv_on()
+        && let Some(dst_gpu) = list.gpu_cbv_copy(&shadow, address, len)
+    {
+        return Some(dst_gpu);
+    }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize);
     Some(gpu)
@@ -1446,8 +1451,26 @@ impl State {
         if self.fixed.topology && self.topology == topology {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        #[cfg(feature = "diagnostics")]
+        let t_fl = std::time::Instant::now();
         self.flush_mesh_batch(list);
+        #[cfg(feature = "diagnostics")]
+        let flush_ns = if batch_len > 0 { t_fl.elapsed().as_nanos() as u64 } else { 0 };
         self.set_topology_raw(list, topology);
+        #[cfg(feature = "diagnostics")]
+        {
+            let total_ns = t_all.elapsed().as_nanos() as u64;
+            if flush_ns > 0 {
+                crate::copystat::state_sub_ns(crate::copystat::StateSub::FlushMesh, flush_ns);
+            }
+            crate::copystat::state_sub_ns(
+                crate::copystat::StateSub::Topology,
+                total_ns.saturating_sub(flush_ns),
+            );
+            crate::copystat::note_rec_spike("topology", total_ns / 1000, flush_ns / 1000, batch_len);
+        }
     }
 
     fn set_topology_raw(&mut self, list: &HostList, topology: u32) {
@@ -1484,48 +1507,136 @@ impl State {
         if self.fixed.viewports.as_deref() == Some(viewports) {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        #[cfg(feature = "diagnostics")]
+        let mut flush_ns = 0u64;
         if !batch_state() {
+            #[cfg(feature = "diagnostics")]
+            let t_fl = std::time::Instant::now();
             self.flush_mesh_batch(list);
+            #[cfg(feature = "diagnostics")]
+            if batch_len > 0 {
+                flush_ns = t_fl.elapsed().as_nanos() as u64;
+            }
         }
         self.fixed.viewports = Some(viewports.to_vec());
         // SAFETY: an open list.
         unsafe { list.list.RSSetViewports(viewports) };
+        #[cfg(feature = "diagnostics")]
+        {
+            let total_ns = t_all.elapsed().as_nanos() as u64;
+            if flush_ns > 0 {
+                crate::copystat::state_sub_ns(crate::copystat::StateSub::FlushMesh, flush_ns);
+            }
+            crate::copystat::state_sub_ns(
+                crate::copystat::StateSub::Viewports,
+                total_ns.saturating_sub(flush_ns),
+            );
+            crate::copystat::note_rec_spike("viewports", total_ns / 1000, flush_ns / 1000, batch_len);
+        }
     }
 
     pub(crate) fn scissors(&mut self, list: &HostList, rects: &[RECT]) {
         if self.fixed.scissors.as_deref() == Some(rects) {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        #[cfg(feature = "diagnostics")]
+        let mut flush_ns = 0u64;
         if !batch_state() {
+            #[cfg(feature = "diagnostics")]
+            let t_fl = std::time::Instant::now();
             self.flush_mesh_batch(list);
+            #[cfg(feature = "diagnostics")]
+            if batch_len > 0 {
+                flush_ns = t_fl.elapsed().as_nanos() as u64;
+            }
         }
         self.fixed.scissors = Some(rects.to_vec());
         // SAFETY: an open list.
         unsafe { list.list.RSSetScissorRects(rects) };
+        #[cfg(feature = "diagnostics")]
+        {
+            let total_ns = t_all.elapsed().as_nanos() as u64;
+            if flush_ns > 0 {
+                crate::copystat::state_sub_ns(crate::copystat::StateSub::FlushMesh, flush_ns);
+            }
+            crate::copystat::state_sub_ns(
+                crate::copystat::StateSub::Scissors,
+                total_ns.saturating_sub(flush_ns),
+            );
+            crate::copystat::note_rec_spike("scissors", total_ns / 1000, flush_ns / 1000, batch_len);
+        }
     }
 
     pub(crate) fn blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         if self.fixed.blend_factor == Some(factor.copied()) {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        #[cfg(feature = "diagnostics")]
+        let mut flush_ns = 0u64;
         if !batch_state() {
+            #[cfg(feature = "diagnostics")]
+            let t_fl = std::time::Instant::now();
             self.flush_mesh_batch(list);
+            #[cfg(feature = "diagnostics")]
+            if batch_len > 0 {
+                flush_ns = t_fl.elapsed().as_nanos() as u64;
+            }
         }
         self.fixed.blend_factor = Some(factor.copied());
         // SAFETY: an open list.
         unsafe { list.list.OMSetBlendFactor(factor) };
+        #[cfg(feature = "diagnostics")]
+        {
+            let total_ns = t_all.elapsed().as_nanos() as u64;
+            if flush_ns > 0 {
+                crate::copystat::state_sub_ns(crate::copystat::StateSub::FlushMesh, flush_ns);
+            }
+            crate::copystat::state_sub_ns(
+                crate::copystat::StateSub::BlendFactor,
+                total_ns.saturating_sub(flush_ns),
+            );
+            crate::copystat::note_rec_spike("blend", total_ns / 1000, flush_ns / 1000, batch_len);
+        }
     }
 
     pub(crate) fn stencil_ref(&mut self, list: &HostList, reference: u32) {
         if self.fixed.stencil_ref == Some(reference) {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        #[cfg(feature = "diagnostics")]
+        let mut flush_ns = 0u64;
         if !batch_state() {
+            #[cfg(feature = "diagnostics")]
+            let t_fl = std::time::Instant::now();
             self.flush_mesh_batch(list);
+            #[cfg(feature = "diagnostics")]
+            if batch_len > 0 {
+                flush_ns = t_fl.elapsed().as_nanos() as u64;
+            }
         }
         self.fixed.stencil_ref = Some(reference);
         // SAFETY: an open list.
         unsafe { list.list.OMSetStencilRef(reference) };
+        #[cfg(feature = "diagnostics")]
+        {
+            let total_ns = t_all.elapsed().as_nanos() as u64;
+            if flush_ns > 0 {
+                crate::copystat::state_sub_ns(crate::copystat::StateSub::FlushMesh, flush_ns);
+            }
+            crate::copystat::state_sub_ns(
+                crate::copystat::StateSub::StencilRef,
+                total_ns.saturating_sub(flush_ns),
+            );
+            crate::copystat::note_rec_spike("stencil", total_ns / 1000, flush_ns / 1000, batch_len);
+        }
     }
 
     /// The title list goes on in a fresh host list (a segment after a wait,
@@ -1627,12 +1738,20 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        #[cfg(feature = "diagnostics")]
+        let t_all = std::time::Instant::now();
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let total_ns = t_all.elapsed().as_nanos() as u64;
+            crate::copystat::state_sub_ns(crate::copystat::StateSub::Heaps, total_ns);
+            crate::copystat::note_rec_spike("heaps", total_ns / 1000, 0, 0);
         }
     }
 
@@ -6009,7 +6128,17 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        #[cfg(feature = "diagnostics")]
+        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        #[cfg(feature = "diagnostics")]
+        let t_fl = std::time::Instant::now();
         self.flush_mesh_batch(list);
+        #[cfg(feature = "diagnostics")]
+        let flush_ns = if batch_len > 0 { t_fl.elapsed().as_nanos() as u64 } else { 0 };
+        #[cfg(feature = "diagnostics")]
+        if flush_ns > 0 {
+            crate::copystat::di_sub_ns(crate::copystat::DiSub::FlushMesh, flush_ns);
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         let rects = self.topology == RECTANGLES && !self.completes_rectangles();
@@ -6017,8 +6146,17 @@ impl State {
             once!("indexed rectangles not drawn");
             not_run("indexed rectangles");
         }
+        #[cfg(feature = "diagnostics")]
+        let t_prep = std::time::Instant::now();
         let ran = !rects && self.prepare(list, true);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::di_sub_ns(
+            crate::copystat::DiSub::Prepare,
+            t_prep.elapsed().as_nanos() as u64,
+        );
         if ran {
+            #[cfg(feature = "diagnostics")]
+            let t_d3d = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
@@ -6026,6 +6164,11 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::di_sub_ns(
+                crate::copystat::DiSub::D3dDraw,
+                t_d3d.elapsed().as_nanos() as u64,
+            );
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -6033,6 +6176,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(list, self.pipeline, "indexed");
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::note_rec_spike(
+            "draw_indexed",
+            t_all.elapsed().as_micros() as u64,
+            flush_ns / 1000,
+            batch_len,
+        );
     }
 }
 

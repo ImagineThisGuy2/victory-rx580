@@ -138,6 +138,18 @@ static LATE_FAST: AtomicBool = AtomicBool::new(false);
 /// Task G: per-thread CPU staging descriptor cache (`CopyDescriptorsSimple`) for buffer
 /// views + `readable_seen` reuse on `mirror_for_draw` (`list_views`: 0 off default, 1 on).
 static LIST_VIEWS: AtomicBool = AtomicBool::new(false);
+/// Task H: skip `sync_heaps_for_submission` on submissions with zero `Step::Heap`
+/// lists (`sync_needed`: 0 off default, 1 on).
+static SYNC_NEEDED: AtomicBool = AtomicBool::new(false);
+/// Task H: copy unaligned root CBVs on GPU via per-list `DEFAULT` scratch instead
+/// of CPU `Step::Fill` (`gpu_root_cbv`: 0 off default, 1 on).
+static GPU_ROOT_CBV: AtomicBool = AtomicBool::new(false);
+/// Task H: execute non-overlapping shadowed `CopyBufferRegion` on GPU instead of
+/// CPU `Step::Copy` (`gpu_buf_copy`: 0 off default, 1 on).
+static GPU_BUF_COPY: AtomicBool = AtomicBool::new(false);
+/// Task H: throttle `evict_unused()` to every 16 frames while VRAM < 82% of budget
+/// (`evict_throttle`: 0 off default, 1 on).
+static EVICT_THROTTLE: AtomicBool = AtomicBool::new(false);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -360,6 +372,18 @@ pub(crate) fn init() {
         let list_views = std::env::var("VICTORY_LIST_VIEWS")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         LIST_VIEWS.store(list_views, Relaxed);
+        let sync_needed = std::env::var("VICTORY_SYNC_NEEDED")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        SYNC_NEEDED.store(sync_needed, Relaxed);
+        let gpu_root_cbv = std::env::var("VICTORY_GPU_ROOT_CBV")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        GPU_ROOT_CBV.store(gpu_root_cbv, Relaxed);
+        let gpu_buf_copy = std::env::var("VICTORY_GPU_BUF_COPY")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        GPU_BUF_COPY.store(gpu_buf_copy, Relaxed);
+        let evict_throttle = std::env::var("VICTORY_EVICT_THROTTLE")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        EVICT_THROTTLE.store(evict_throttle, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -711,6 +735,26 @@ pub(crate) fn late_fast() -> bool {
 pub(crate) fn list_views() -> bool {
     init();
     LIST_VIEWS.load(Relaxed)
+}
+
+pub(crate) fn sync_needed() -> bool {
+    init();
+    SYNC_NEEDED.load(Relaxed)
+}
+
+pub(crate) fn gpu_root_cbv() -> bool {
+    init();
+    GPU_ROOT_CBV.load(Relaxed)
+}
+
+pub(crate) fn gpu_buf_copy() -> bool {
+    init();
+    GPU_BUF_COPY.load(Relaxed)
+}
+
+pub(crate) fn evict_throttle() -> bool {
+    init();
+    EVICT_THROTTLE.load(Relaxed)
 }
 
 pub(crate) fn async_mesh() -> bool {
@@ -1399,6 +1443,46 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid list_views ignored");
                 }
             }
+            "sync_needed" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = SYNC_NEEDED.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: sync_needed={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid sync_needed ignored");
+                }
+            }
+            "gpu_root_cbv" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = GPU_ROOT_CBV.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: gpu_root_cbv={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid gpu_root_cbv ignored");
+                }
+            }
+            "gpu_buf_copy" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = GPU_BUF_COPY.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: gpu_buf_copy={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid gpu_buf_copy ignored");
+                }
+            }
+            "evict_throttle" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = EVICT_THROTTLE.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: evict_throttle={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid evict_throttle ignored");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -1888,5 +1972,14 @@ mod tests {
         assert!(table_ring() && late_fast() && list_views());
         apply_text("table_ring=0\nlate_fast=0\nlist_views=0\n");
         assert!(!table_ring() && !late_fast() && !list_views());
+    }
+
+    #[test]
+    fn taskh_switches_default_off_and_toggle_live() {
+        assert!(!sync_needed() && !gpu_root_cbv() && !gpu_buf_copy() && !evict_throttle());
+        apply_text("sync_needed=1\ngpu_root_cbv=1\ngpu_buf_copy=1\nevict_throttle=1\n");
+        assert!(sync_needed() && gpu_root_cbv() && gpu_buf_copy() && evict_throttle());
+        apply_text("sync_needed=0\ngpu_root_cbv=0\ngpu_buf_copy=0\nevict_throttle=0\n");
+        assert!(!sync_needed() && !gpu_root_cbv() && !gpu_buf_copy() && !evict_throttle());
     }
 }

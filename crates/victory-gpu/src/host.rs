@@ -293,22 +293,71 @@ pub(crate) fn late_fast() -> bool {
 static LATE_FAST_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+pub(crate) fn sync_needed_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::sync_needed()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_NEEDED").is_some_and(|v| v == "1"))
+    }
+}
+
+pub(crate) fn gpu_root_cbv_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::gpu_root_cbv()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_ROOT_CBV").is_some_and(|v| v == "1"))
+    }
+}
+
+pub(crate) fn gpu_buf_copy_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::gpu_buf_copy()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_BUF_COPY").is_some_and(|v| v == "1"))
+    }
+}
+
+/// `[0]` skipped (no `Step::Heap`), `[1]` ran (with `Step::Heap`).
+static SYNC_NEEDED_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// `[0]` GPU unaligned root CBV copies, `[1]` total bytes.
+static GPU_ROOT_CBV_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// `[0]` GPU `CopyBufferRegion` copies, `[1]` total bytes.
+static GPU_BUF_COPY_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 const LATE_MAX_LISTS: usize = 256;
 
 const LATE_WHY_SYNC: usize = 0;
 const LATE_WHY_VALUE: usize = 1;
 const LATE_WHY_STALE: usize = 2;
-const LATE_WHY_READ: usize = 3;
+const LATE_WHY_READ_CP: usize = 3;
 const LATE_WHY_RUN: usize = 4;
 const LATE_WHY_MOST: usize = 5;
 const LATE_WHY_FENCE: usize = 6;
 const LATE_WHY_SNAP: usize = 7;
 const LATE_WHY_TABLE: usize = 8;
 const LATE_WHY_DONE: usize = 9;
-const LATE_WHY_N: usize = 10;
+const LATE_WHY_READ_FL: usize = 10;
+const LATE_WHY_READ_TX: usize = 11;
+const LATE_WHY_N: usize = 12;
 
 const LATE_WHY_NAMES: [&str; LATE_WHY_N] = [
-    "sync", "val", "stale", "read", "run", "most", "fence", "snap", "table", "done",
+    "sync", "val", "stale", "read_cp", "run", "most", "fence", "snap", "table", "done",
+    "read_fl", "read_tx",
 ];
 
 /// `[0]` flights sent, `[1]` settles, `[2]` flights settled,
@@ -511,22 +560,22 @@ fn late_blocked(
                 Step::Run(_) => return Some((LATE_WHY_RUN, 0, 0)),
                 &Step::Copy(dst, src, len) => {
                     if touches(&written, src, src.saturating_add(len)) {
-                        return Some((LATE_WHY_READ, src, len));
+                        return Some((LATE_WHY_READ_CP, src, len));
                     }
                     if touches(&written, dst, dst.saturating_add(len)) {
-                        return Some((LATE_WHY_READ, dst, len));
+                        return Some((LATE_WHY_READ_CP, dst, len));
                     }
                 }
                 &Step::Fill(_, src, len) => {
                     if touches(&written, src, src.saturating_add(len)) {
-                        return Some((LATE_WHY_READ, src, len));
+                        return Some((LATE_WHY_READ_FL, src, len));
                     }
                 }
                 Step::Texture(staging, _) => {
                     if staging.maybe_changed() {
                         let (addr, len) = staging.memory_range();
                         if touches(&written, addr, addr.saturating_add(len)) {
-                            return Some((LATE_WHY_READ, addr, len));
+                            return Some((LATE_WHY_READ_TX, addr, len));
                         }
                     }
                 }
@@ -571,12 +620,12 @@ fn late_blocked(
             if !copy.host_written.load(Ordering::Relaxed) && staging.maybe_changed() {
                 let (addr, len) = staging.memory_range();
                 if touches(&written, addr, addr.saturating_add(len)) {
-                    return Some((LATE_WHY_READ, addr, len));
+                    return Some((LATE_WHY_READ_TX, addr, len));
                 }
             }
         }
         if crate::bindless::any_dirty_texture_in(heaps, &written) {
-            return Some((LATE_WHY_READ, 0, 0));
+            return Some((LATE_WHY_READ_TX, 0, 0));
         }
     }
     if !written_shadows.is_empty() && (!heaps.is_empty() || has_memory_step) {
@@ -1672,6 +1721,8 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    /// Default-heap GPU scratch memory for `gpu_root_cbv=1` aligned copies.
+    gpu_scratch: Mutex<GpuScratch>,
     /// Shader-writable memory for what mesh programs run as compute write
     /// (see [`HostList::mesh_scratch`]), reused after a reset.
     mesh_scratch: Mutex<MeshScratch>,
@@ -1905,6 +1956,20 @@ struct ScratchChunk {
     mapped: usize,
     gpu: u64,
     capacity: u64,
+}
+
+#[derive(Default)]
+struct GpuScratch {
+    chunks: Vec<GpuScratchChunk>,
+    current: usize,
+    used: u64,
+}
+
+struct GpuScratchChunk {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    capacity: u64,
+    state: D3D12_RESOURCE_STATES,
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -2366,6 +2431,7 @@ impl Host {
                 resets: std::sync::atomic::AtomicU64::new(0),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
+                gpu_scratch: Mutex::default(),
                 mesh_scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -2951,17 +3017,6 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
 
-        #[cfg(feature = "diagnostics")]
-        let sync_t0 = Instant::now();
-        #[cfg(feature = "diagnostics")]
-        let syncing = crate::watch::Timed(sync_t0, crate::copystat::C::SyncHeapsUs);
-        crate::descriptor::sync_heaps_for_submission();
-        #[cfg(feature = "diagnostics")]
-        {
-            drop(syncing);
-            crate::copystat::submit_step(crate::copystat::SubmitStep::SyncHeaps, sync_t0);
-        }
-
         let seg_refs: Vec<&HostList> = segments.iter().map(|s| &**s).collect();
         let heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = seg_refs
             .iter()
@@ -2989,6 +3044,22 @@ impl Host {
                     .collect::<Vec<_>>()
             })
             .collect();
+
+        if sync_needed_on() && heaps.is_empty() {
+            SYNC_NEEDED_STATS[0].fetch_add(1, Ordering::Relaxed);
+        } else {
+            SYNC_NEEDED_STATS[1].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            let sync_t0 = Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let syncing = crate::watch::Timed(sync_t0, crate::copystat::C::SyncHeapsUs);
+            crate::descriptor::sync_heaps_for_submission();
+            #[cfg(feature = "diagnostics")]
+            {
+                drop(syncing);
+                crate::copystat::submit_step(crate::copystat::SubmitStep::SyncHeaps, sync_t0);
+            }
+        }
 
         // Settle prior flights ONLY if this submission has a real CPU-visible hazard.
         if late_flying() {
@@ -4223,6 +4294,18 @@ impl HostList {
             }
             bytes
         };
+        {
+            let mut gs = self.gpu_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            (gs.current, gs.used) = (0, 0);
+            if force_renew {
+                gs.chunks.clear();
+            } else {
+                // Buffers decay to COMMON after `ExecuteCommandLists`.
+                for c in &mut gs.chunks {
+                    c.state = D3D12_RESOURCE_STATE_COMMON;
+                }
+            }
+        }
         self.mesh_scratch
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4785,6 +4868,164 @@ impl HostList {
         let result = (chunk.gpu + at, (chunk.mapped + at as usize) as *mut u8);
         s.used += len;
         Some(result)
+    }
+
+    /// Task H (`gpu_root_cbv=1`): copies an unaligned root CBV (`len` bytes at
+    /// `address` in `shadow`) on the GPU into a 256-byte-aligned `DEFAULT`
+    /// scratch slice on this list, avoiding CPU `Step::Fill` and `late_wait`
+    /// `read_fl` settles.
+    pub(crate) fn gpu_cbv_copy(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+    ) -> Option<u64> {
+        let host = host()?;
+        let aligned = len.max(1).checked_next_multiple_of(256)?;
+        let mut gs = self.gpu_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let (buf, off, dst_gpu, prev_state, chunk_idx) = if aligned > SCRATCH_CHUNK {
+            let buffer = host.default_buffer_with(
+                aligned,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )?;
+            name(&buffer, || format!("list gpu_cbv {aligned:#x}"));
+            // SAFETY: live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            self.deferred().uploads.push(buffer.clone());
+            (buffer, 0u64, gpu, D3D12_RESOURCE_STATE_COMMON, None)
+        } else {
+            while let Some(chunk) = gs.chunks.get(gs.current) {
+                if aligned <= chunk.capacity - gs.used {
+                    break;
+                }
+                (gs.current, gs.used) = (gs.current + 1, 0);
+            }
+            if gs.current == gs.chunks.len() {
+                let next = gs
+                    .chunks
+                    .last()
+                    .map_or(FIRST_SCRATCH_CHUNK, |c| 2 * c.capacity);
+                let capacity = aligned
+                    .next_multiple_of(FIRST_SCRATCH_CHUNK)
+                    .max(next)
+                    .min(SCRATCH_CHUNK);
+                let buffer = host.default_buffer_with(
+                    capacity,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )?;
+                name(&buffer, || format!("list gpu_cbv {capacity:#x}"));
+                // SAFETY: live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                gs.chunks.push(GpuScratchChunk {
+                    buffer,
+                    gpu,
+                    capacity,
+                    state: D3D12_RESOURCE_STATE_COMMON,
+                });
+                gs.used = 0;
+            }
+            let idx = gs.current;
+            let at = gs.used;
+            gs.used += aligned;
+            let chunk = &gs.chunks[idx];
+            (chunk.buffer.clone(), at, chunk.gpu + at, chunk.state, Some(idx))
+        };
+        if let Some(idx) = chunk_idx {
+            gs.chunks[idx].state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        }
+        drop(gs);
+
+        shadow.refresh(self, address, len);
+        self.keep(&shadow.buffer);
+        let src_off = shadow.offset(address);
+        // SAFETY: open command list; live source shadow and destination scratch.
+        unsafe {
+            let mut pre: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(2);
+            if self.uav_written.load(Ordering::Relaxed) {
+                pre.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                });
+            }
+            if prev_state != D3D12_RESOURCE_STATE_COMMON
+                && prev_state != D3D12_RESOURCE_STATE_COPY_DEST
+            {
+                pre.push(transition(&buf, prev_state, D3D12_RESOURCE_STATE_COPY_DEST));
+            }
+            if !pre.is_empty() {
+                self.list.ResourceBarrier(&pre);
+            }
+            self.list.CopyBufferRegion(&buf, off, &shadow.buffer, src_off, len);
+            self.list.ResourceBarrier(&[transition(
+                &buf,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+            )]);
+        }
+        GPU_ROOT_CBV_STATS[0].fetch_add(1, Ordering::Relaxed);
+        GPU_ROOT_CBV_STATS[1].fetch_add(len, Ordering::Relaxed);
+        Some(dst_gpu)
+    }
+
+    /// Task H (`gpu_buf_copy=1`): copies `len` bytes from `src_shadow` into
+    /// `dst_shadow` on the GPU instead of CPU `Step::Copy`, avoiding
+    /// `late_wait` `read_cp` settles when a shader wrote `src_shadow`.
+    pub(crate) fn gpu_copy_buffer(
+        &self,
+        dst_shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        dst_addr: u64,
+        src_shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        src_addr: u64,
+        len: u64,
+    ) -> bool {
+        let dst_off = dst_shadow.offset(dst_addr);
+        let src_off = src_shadow.offset(src_addr);
+        if dst_off.saturating_add(len) > dst_shadow.buffer_width()
+            || src_off.saturating_add(len) > src_shadow.buffer_width()
+        {
+            return false;
+        }
+        src_shadow.refresh(self, src_addr, len);
+        dst_shadow.gpu_writes(self, dst_addr, len, false);
+        self.keep(&src_shadow.buffer);
+        self.keep(&dst_shadow.buffer);
+        // SAFETY: open command list; validated non-overlapping offsets inside
+        // live shadow buffers.
+        unsafe {
+            if self.uav_written.load(Ordering::Relaxed) {
+                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                }]);
+            }
+            self.list.CopyBufferRegion(
+                &dst_shadow.buffer,
+                dst_off,
+                &src_shadow.buffer,
+                src_off,
+                len,
+            );
+            self.list.ResourceBarrier(&[transition(
+                &dst_shadow.buffer,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        GPU_BUF_COPY_STATS[0].fetch_add(1, Ordering::Relaxed);
+        GPU_BUF_COPY_STATS[1].fetch_add(len, Ordering::Relaxed);
+        true
     }
 
     /// A region of at least `len` bytes (256-byte aligned) of the list's
@@ -6599,6 +6840,69 @@ impl Meter {
                         hist.join(" | ")
                     );
                 }
+                let state_subs = crate::copystat::take_state_subs();
+                if !state_subs.is_empty() {
+                    let parts: Vec<String> = state_subs
+                        .iter()
+                        .map(|&(name, calls, ns, max_ns)| {
+                            let avg_us = if calls > 0 { ns as f64 / 1e3 / calls as f64 } else { 0.0 };
+                            format!(
+                                "{name} {:.0}x {:.1}ms (avg {avg_us:.1}us max {:.0}us)",
+                                calls as f64 / copy_frames,
+                                ns as f64 / 1e6 / copy_frames,
+                                max_ns as f64 / 1e3,
+                            )
+                        })
+                        .collect();
+                    tracing::info!("state_ops: {}", parts.join(" | "));
+                }
+                let di_subs = crate::copystat::take_di_subs();
+                if di_subs.iter().any(|&(_, c, _, _)| c > 0) {
+                    let parts: Vec<String> = di_subs
+                        .iter()
+                        .filter(|&&(_, c, _, _)| c > 0)
+                        .map(|&(name, calls, ns, max_ns)| {
+                            let avg_us = if calls > 0 { ns as f64 / 1e3 / calls as f64 } else { 0.0 };
+                            format!(
+                                "{name} {:.0}x {:.1}ms (avg {avg_us:.1}us max {:.0}us)",
+                                calls as f64 / copy_frames,
+                                ns as f64 / 1e6 / copy_frames,
+                                max_ns as f64 / 1e3,
+                            )
+                        })
+                        .collect();
+                    tracing::info!("di_ops: {}", parts.join(" | "));
+                }
+                let spikes = crate::copystat::take_rec_spikes();
+                if !spikes.is_empty() {
+                    let parts: Vec<String> = spikes
+                        .iter()
+                        .take(5)
+                        .map(|s| {
+                            format!(
+                                "{} {:.1}ms (flush={:.1}ms batch={})",
+                                s.label,
+                                s.total_us as f64 / 1000.0,
+                                s.flush_us as f64 / 1000.0,
+                                s.batch_len,
+                            )
+                        })
+                        .collect();
+                    tracing::info!("rec_spikes (>2ms, top 5): {}", parts.join(" | "));
+                }
+                let (sync_subs, sync_aux) = crate::copystat::take_sync_subs();
+                if sync_subs.iter().any(|&(_, us)| us > 0) || sync_aux[0] > 0 {
+                    tracing::info!(
+                        "sync_ops: take_pages {:.1}ms | avx2_scan {:.1}ms | mirror_stale {:.1}ms | \
+                         empty_rounds {:.1}/f | dirty_pages {:.0}/f | stale_slots {:.0}/f",
+                        sync_subs[0].1 as f64 / 1000.0 / copy_frames,
+                        sync_subs[1].1 as f64 / 1000.0 / copy_frames,
+                        sync_subs[2].1 as f64 / 1000.0 / copy_frames,
+                        sync_aux[0] as f64 / copy_frames,
+                        sync_aux[1] as f64 / copy_frames,
+                        sync_aux[2] as f64 / copy_frames,
+                    );
+                }
                 // Feed concise CPU prep & recording breakdown rows to the in-game overlay.
                 {
                     let ms_of = |idx: usize| sub_steps[idx].2 as f64 / 1000.0 / copy_frames;
@@ -6739,6 +7043,43 @@ impl Meter {
                             tf_lf[1] as f64 / f,
                             tf_lf[2] as f64 / f,
                             tf_lf[3] as f64 / 1e3 / f,
+                        );
+                    }
+                    let sn_on = crate::live::sync_needed();
+                    let gr_on = crate::live::gpu_root_cbv();
+                    let gb_on = crate::live::gpu_buf_copy();
+                    let et_on = crate::live::evict_throttle();
+                    let sn_s = [
+                        SYNC_NEEDED_STATS[0].swap(0, Ordering::Relaxed),
+                        SYNC_NEEDED_STATS[1].swap(0, Ordering::Relaxed),
+                    ];
+                    let gr_s = [
+                        GPU_ROOT_CBV_STATS[0].swap(0, Ordering::Relaxed),
+                        GPU_ROOT_CBV_STATS[1].swap(0, Ordering::Relaxed),
+                    ];
+                    let gb_s = [
+                        GPU_BUF_COPY_STATS[0].swap(0, Ordering::Relaxed),
+                        GPU_BUF_COPY_STATS[1].swap(0, Ordering::Relaxed),
+                    ];
+                    let et_s = crate::resource::take_evict_throttle_stats();
+                    if sn_on || gr_on || gb_on || et_on || sn_s[0] > 0 || gr_s[0] > 0 || gb_s[0] > 0 || et_s[0] > 0 {
+                        tracing::info!(
+                            "taskh_cpu: sync_needed={} (skip={:.1}/f ran={:.1}/f) \
+                             gpu_root_cbv={} (cp={:.0}/f {:.1}KB/f) \
+                             gpu_buf_copy={} (cp={:.0}/f {:.1}KB/f) \
+                             evict_throttle={} (skip={:.1}/f ran={:.1}/f)",
+                            u8::from(sn_on),
+                            sn_s[0] as f64 / f,
+                            sn_s[1] as f64 / f,
+                            u8::from(gr_on),
+                            gr_s[0] as f64 / f,
+                            gr_s[1] as f64 / 1e3 / f,
+                            u8::from(gb_on),
+                            gb_s[0] as f64 / f,
+                            gb_s[1] as f64 / 1e3 / f,
+                            u8::from(et_on),
+                            et_s[0] as f64 / f,
+                            et_s[1] as f64 / f,
                         );
                     }
                     let lw_on = crate::live::late_wait();
@@ -8263,6 +8604,42 @@ mod present_plane_tests {
         let ind = ops.iter().find(|o| o.name == "Indirect").expect("Indirect op recorded");
         assert_eq!(ind.calls, 1);
         assert_eq!(ind.hist.iter().sum::<u64>(), 1);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn taskh_state_di_sync_subtimers_and_spikes() {
+        let _ = crate::copystat::take_state_subs();
+        crate::copystat::state_sub_ns(crate::copystat::StateSub::Viewports, 5_000);
+        crate::copystat::state_sub_ns(crate::copystat::StateSub::FlushMesh, 250_000);
+        let st = crate::copystat::take_state_subs();
+        assert_eq!(st[0].0, "flush_mesh");
+        assert_eq!(st[0].2, 250_000);
+        assert_eq!(st[1].0, "viewports");
+
+        let _ = crate::copystat::take_di_subs();
+        crate::copystat::di_sub_ns(crate::copystat::DiSub::FlushMesh, 900_000);
+        crate::copystat::di_sub_ns(crate::copystat::DiSub::Prepare, 20_000);
+        let di = crate::copystat::take_di_subs();
+        assert_eq!(di[0].0, "flush_mesh");
+        assert_eq!(di[0].2, 900_000);
+        assert_eq!(di[1].2, 20_000);
+
+        let _ = crate::copystat::take_rec_spikes();
+        crate::copystat::note_rec_spike("viewports", 500, 0, 0); // <2ms ignored
+        crate::copystat::note_rec_spike("topology", 12_500, 12_400, 32);
+        let spikes = crate::copystat::take_rec_spikes();
+        assert_eq!(spikes.len(), 1);
+        assert_eq!(spikes[0].label, "topology");
+        assert_eq!(spikes[0].batch_len, 32);
+
+        let _ = crate::copystat::take_sync_subs();
+        crate::copystat::sync_sub_us(crate::copystat::SyncSub::TakePages, 333);
+        crate::copystat::sync_sub_counts(true, 0, 0);
+        crate::copystat::sync_sub_counts(false, 12, 400);
+        let (sy, aux) = crate::copystat::take_sync_subs();
+        assert_eq!(sy[0], ("take_pages", 333));
+        assert_eq!(aux, [1, 12, 400]);
     }
 }
 

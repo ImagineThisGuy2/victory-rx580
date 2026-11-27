@@ -712,6 +712,7 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
                 s.rewrite(heap, now_gen, now_table, crate::host::late_flying());
             } else if s.generation != now_gen {
                 s.generation = now_gen;
+                TABLE_RING_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         } else if s.generation != now_gen {
             s.rewrite(heap, now_gen, now_table, false);
@@ -739,7 +740,22 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     let table = with_heap(key, |heap| {
         let mut shared = shared();
         let host = std::ptr::from_ref(heap) as usize;
-        if let Some((_, s)) = shared.iter().find(|(k, s)| *k == key && s.host == host) {
+        if let Some((_, s)) = shared.iter_mut().find(|(k, s)| *k == key && s.host == host) {
+            // If `table_ring=1` was toggled live after `Shared::new()`, lazily
+            // promote to a fixed-VA VRAM page table so newly recorded lists use
+            // ring-buffered GPU copies within 1 frame (no restart needed).
+            if table_ring_on() && s.vram.is_none() {
+                let bytes = (LEVEL1 + (CAPACITY + 1) * BLOCK * 2) as u64 * 4;
+                if let Some(h) = crate::host::host()
+                    && crate::host::admit_local_vram(bytes, true)
+                    && let Some(vram) = h.default_uav_buffer(bytes)
+                {
+                    // SAFETY: a live buffer.
+                    s.gpu = unsafe { vram.GetGPUVirtualAddress() };
+                    s.vram = Some(vram);
+                    s.pending_copy = Some(usize::MAX);
+                }
+            }
             list.keep(s.vram.as_ref().unwrap_or(&s.table));
             return Some(s.gpu);
         }
