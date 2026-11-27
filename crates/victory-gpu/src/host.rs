@@ -5524,6 +5524,18 @@ impl Meter {
                 let [of_sent, of_done, of_prewarms, of_prewarm_us] =
                     [0, 1, 2, 3].map(|i| ONE_FLIGHT_STATS[i].swap(0, Ordering::Relaxed));
                 let copy_frames = std::mem::take(&mut self.copy_stats_frames).max(1) as f64;
+                let [fl_runs, fl_recs, fl_fb] = crate::draw::take_ei_flat_run_log();
+                let fl_making = crate::pipeline::host::flat_making();
+                if crate::live::ei_flat() > 0 || fl_runs > 0 || fl_making > 0 {
+                    tracing::info!(
+                        "ei_flat (mode={}): {:.0} recs/f -> {:.0} flat EIs/f ({:.2} recs/EI), {:.0} fallback recs/f ({fl_making} making)",
+                        crate::live::ei_flat(),
+                        fl_recs as f64 / copy_frames,
+                        fl_runs as f64 / copy_frames,
+                        if fl_runs > 0 { fl_recs as f64 / fl_runs as f64 } else { 0.0 },
+                        fl_fb as f64 / copy_frames,
+                    );
+                }
                 let ef = crate::draw::take_ei_flat_log();
                 if ef.runs > 0 {
                     let rf = ef.runs as f64;

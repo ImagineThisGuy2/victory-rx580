@@ -615,6 +615,10 @@ fn flat_worker_loop(id: u32) {
             let fb = job.mesh_shader.mesh_fallback()?;
             let flat_cs = fb.flat_compute.as_ref()?;
             let flat_vs = fb.flat_vertex.as_ref()?;
+            let norm_cs = &job.mesh_shader.translated()?.host;
+            if flat_cs.user_data != norm_cs.user_data {
+                return None;
+            }
 
             let ps_stage_info: Option<(&victory_shader::emit::HostShader, &[u8])> =
                 match &job.ps_shader {
@@ -625,7 +629,8 @@ fn flat_worker_loop(id: u32) {
                             Some((norm, norm.dxil.as_slice()))
                         } else {
                             let flat = &ps.flat_pixel()?.host;
-                            if flat.root_cbvs != norm.root_cbvs
+                            if flat.user_data != norm.user_data
+                                || flat.root_cbvs != norm.root_cbvs
                                 || flat.root_srvs != norm.root_srvs
                                 || flat.root_uavs != norm.root_uavs
                                 || flat.static_samplers != norm.static_samplers

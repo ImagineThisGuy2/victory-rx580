@@ -477,15 +477,23 @@ void main(uint tid : SV_GroupIndex) {
         if (cs_ud_dwords > 0u) {
             uint cs_meta_base = (total_records * 4u + tid * cs_ud_dwords) * 4u;
             uint cs_dst_base = 256u + 512u + tid * 128u;
-            for (uint k = 0u; k < cs_ud_dwords; k += 4u) {
+            uint k = 0u;
+            for (; k + 4u <= cs_ud_dwords; k += 4u) {
                 commands.Store4(cs_dst_base + k * 4u, meta.Load4(cs_meta_base + k * 4u));
+            }
+            for (; k < cs_ud_dwords; k += 1u) {
+                commands.Store(cs_dst_base + k * 4u, meta.Load(cs_meta_base + k * 4u));
             }
         }
         if (gfx_ud_dwords > 0u) {
             uint gfx_meta_base = (total_records * (4u + cs_ud_dwords) + tid * gfx_ud_dwords) * 4u;
             uint gfx_dst_base = 256u + 8704u + tid * 128u;
-            for (uint j = 0u; j < gfx_ud_dwords; j += 4u) {
+            uint j = 0u;
+            for (; j + 4u <= gfx_ud_dwords; j += 4u) {
                 commands.Store4(gfx_dst_base + j * 4u, meta.Load4(gfx_meta_base + j * 4u));
+            }
+            for (; j < gfx_ud_dwords; j += 1u) {
+                commands.Store(gfx_dst_base + j * 4u, meta.Load(gfx_meta_base + j * 4u));
             }
         }
     }

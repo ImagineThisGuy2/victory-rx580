@@ -855,6 +855,40 @@ fn ei_merge_mode() -> u32 {
     }
 }
 
+fn ei_flat_mode() -> u32 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::ei_flat()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            std::env::var("VICTORY_EI_FLAT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+        })
+    }
+}
+
+/// Per-present `ei_flat=1` runtime counters for the overlay box: `[flat_runs, flat_recs, fb_recs]`.
+static EI_FLAT_RUN_BOX: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// Per-5s `ei_flat=1` runtime counters for `run.log`: `[flat_runs, flat_recs, fb_recs]`.
+static EI_FLAT_RUN_LOG: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+pub(crate) fn take_ei_flat_run_box() -> (u64, u64, u64) {
+    (
+        EI_FLAT_RUN_BOX[0].swap(0, Ordering::Relaxed),
+        EI_FLAT_RUN_BOX[1].swap(0, Ordering::Relaxed),
+        EI_FLAT_RUN_BOX[2].swap(0, Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn take_ei_flat_run_log() -> [u64; 3] {
+    [0, 1, 2].map(|i| EI_FLAT_RUN_LOG[i].swap(0, Ordering::Relaxed))
+}
+
 struct MergeRun {
     pipeline: usize,
     heaps: [usize; 2],
@@ -874,6 +908,7 @@ struct MergeRun {
     commands: Option<crate::host::ScratchRegion>,
     meta_ptr: usize,
     use_ms_vs: bool,
+    use_flat: bool,
 }
 
 fn buf_span_fits_u32(buf: &ID3D12Resource, gpu_va: u64, span: u64) -> bool {
@@ -1665,6 +1700,48 @@ impl State {
         true
     }
 
+    /// Prepares `list` for drawing a flattened mesh run (`ei_flat=1`) under
+    /// `flat.root` + `flat.graphics` (`flat_vertex` + `flat_pixel`).
+    fn prepare_flat_draw(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        flat: &crate::pipeline::host::FlatPipeline,
+    ) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        let ps_stages = flat.stages.get(1..).unwrap_or(&[]);
+        if !self.bind_as_with(
+            list,
+            &flat.root,
+            &p.name,
+            flat.marks,
+            flat.mesh_marks,
+            &flat.graphics,
+            ps_stages,
+            false,
+            false,
+        ) {
+            return false;
+        }
+        const RENDER_TARGET: u32 = 0x4;
+        const DEPTH_WRITE: u32 = 0x10;
+        for &t in &self.targets {
+            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+        }
+        if self.depth != 0 {
+            crate::list::ensure_state(list, self.depth as This, DEPTH_WRITE);
+        }
+        if list.take_rebind() {
+            // SAFETY: open list and live `flat.graphics`.
+            unsafe { list.list.SetPipelineState(&flat.graphics) };
+            (self.host_pipeline, self.host_roots[1]) = (flat.graphics.as_raw() as usize, 0);
+        }
+        true
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -1689,6 +1766,32 @@ impl State {
         args_compute: bool,
         compute: bool,
     ) -> bool {
+        self.bind_as_with(
+            list,
+            &p.root,
+            &p.name,
+            p.marks,
+            p.mesh_marks,
+            pso,
+            stages,
+            args_compute,
+            compute,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_as_with(
+        &mut self,
+        list: &HostList,
+        root_sig: &ID3D12RootSignature,
+        pipe_name: &str,
+        p_marks: Option<(u32, u32)>,
+        p_mesh_marks: Option<(u32, u32)>,
+        pso: &ID3D12PipelineState,
+        stages: &[crate::pipeline::host::Stage],
+        args_compute: bool,
+        compute: bool,
+    ) -> bool {
         // What its shaders write is withheld only if the program uses title
         // memory and a list using it misses (`crate::memory::withholding`).
         let _writer = list.writer_uses_memory(stages.iter().any(|s| s.memory.is_some()));
@@ -1704,14 +1807,14 @@ impl State {
         let memory_heap = self.heaps[0] == 0
             && stages.iter().any(|s| s.memory.is_some() || has_root_views(&s.translated().host));
         self.bind_heaps(list, memory_heap);
-        let root = p.root.as_raw() as usize;
+        let root = root_sig.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
-                    l.SetComputeRootSignature(&p.root);
+                    l.SetComputeRootSignature(root_sig);
                 } else {
-                    l.SetGraphicsRootSignature(&p.root);
+                    l.SetGraphicsRootSignature(root_sig);
                 }
             }
             self.host_roots[usize::from(compute)] = root;
@@ -1723,19 +1826,19 @@ impl State {
             unsafe { l.SetPipelineState(pso) };
             self.host_pipeline = pso.as_raw() as usize;
             if !indirect_keep_readable_on() || !list.holds_pipeline(self.host_pipeline) {
-                list.used_pipeline(&p.name);
+                list.used_pipeline(pipe_name);
                 // The title may release the pipeline before it submits the list.
                 list.keep(pso);
-                list.keep(&p.root);
+                list.keep(root_sig);
             }
         }
         #[cfg(feature = "diagnostics")]
-        crate::capture::binding(&p.name);
+        crate::capture::binding(pipe_name);
         // The bound view heap's mark table and the bitmap shaders mark
         // their writes through views in (`crate::shadow::copy_back_marks`).
         // (rx580) A mesh program run as compute marks in the moved spaces
         // (`victory_shader::emit::MESH_COMPUTE_SPACES`): its own pair.
-        let marks = if compute && !args_compute { p.mesh_marks } else { p.marks };
+        let marks = if compute && !args_compute { p_mesh_marks } else { p_marks };
         if let Some((table_param, bitmap_param)) = marks {
             let heap = match self.heaps[0] {
                 0 => crate::memory::heap(),
@@ -1787,7 +1890,7 @@ impl State {
                 // SAFETY: an open list, a live root signature and pipeline.
                 unsafe {
                     if compute {
-                        l.SetComputeRootSignature(&p.root);
+                        l.SetComputeRootSignature(root_sig);
                     }
                     l.SetPipelineState(pso);
                 }
@@ -1848,7 +1951,7 @@ impl State {
                             match offset {
                                 Some(offset) => offset,
                                 None => {
-                                    note_missing_root_view(&p.name, u.slot, root, "offset");
+                                    note_missing_root_view(pipe_name, u.slot, root, "offset");
                                     if root_view_lenient() {
                                         0
                                     } else {
@@ -1860,7 +1963,7 @@ impl State {
                         }
                         None if is_root_view(u) => {
                             let uav = u.dword == victory_shader::emit::ROOT_UAV_VIEW;
-                            match self.root_view(list, args_compute, u.slot, uav, &p.name) {
+                            match self.root_view(list, args_compute, u.slot, uav, pipe_name) {
                                 Some((slot, _)) => slot,
                                 None => return false,
                             }
@@ -1949,7 +2052,7 @@ impl State {
                     not_run("title memory without a view heap or page table");
                     return false;
                 };
-                crate::memory::note_use(&p.name);
+                crate::memory::note_use(pipe_name);
                 // What shaders write through a root UAV goes back by its
                 // bytes, as through root views ([`root_view`]).
                 for (address, shadow) in &roots {
@@ -2603,7 +2706,8 @@ impl State {
             return None;
         }
         let merge = ei_merge_mode();
-        if merge > 0 {
+        let flat = ei_flat_mode();
+        if merge > 0 || flat > 0 {
             // Expanded items stay on the unbatched path; merged runs share one
             // indexed region + `BaseVertexLocation` per run.
             if f.expanded
@@ -3128,6 +3232,9 @@ impl State {
             return;
         };
         let mode = ei_merge_mode().max(1);
+        let want_flat = ei_flat_mode() > 0
+            && crate::mesh_indirect::convert_flat().is_some()
+            && crate::mesh_indirect::flat_signatures().is_some();
         let per_item_state = batch_state();
         let total_calls = batch.len() as u64;
         let direct_calls = batch.iter().filter(|it| it.direct_groups.is_some()).count() as u64;
@@ -3168,6 +3275,8 @@ impl State {
                 continue;
             };
             let Some(f) = &p.fallback else { continue };
+            // Trigger lazy background compilation of the flattened PSO pair on first use.
+            let flat_ready = want_flat && !f.expanded && f.flat_pipeline().is_some();
             let can_append = if let Some(last) = runs.last() {
                 let prev = last.items.last().unwrap();
                 let same_pipe = item.pipeline == last.pipeline
@@ -3179,8 +3288,7 @@ impl State {
                 if same_pipe && fits_rec && fits_dir {
                     let same_gfx = item.graphics == prev.graphics;
                     let roots_ok = same_gfx
-                        || (mode >= 2
-                            && can_merge_ud_pipeline(p, f)
+                        || ((flat_ready || (mode >= 2 && can_merge_ud_pipeline(p, f)))
                             && same_non_ud_roots(p, &prev.graphics, &item.graphics));
                     if roots_ok {
                         try_add_bufs(
@@ -3234,6 +3342,7 @@ impl State {
                     commands: None,
                     meta_ptr: 0,
                     use_ms_vs: false,
+                    use_flat: false,
                 });
             }
         }
@@ -3247,10 +3356,35 @@ impl State {
         EI_MERGE_LOG[2].fetch_add(pipe_runs, Ordering::Relaxed);
         EI_MERGE_LOG[3].fetch_add(direct_calls, Ordering::Relaxed);
 
-        let want_ms_vs = ms_vs_on();
+        let want_ms_vs = !want_flat && ms_vs_on();
         let mut vs_calls = 0u64;
         let mut fb_calls = 0u64;
+        let mut flat_runs = 0u64;
+        let mut flat_recs = 0u64;
+        let mut flat_fb_recs = 0u64;
         for run in &mut runs {
+            if want_flat
+                && let Some(p) = crate::pipeline::host_pipeline(run.pipeline as This)
+                && let Some(f) = &p.fallback
+                && !f.expanded
+                && f.flat_ready()
+            {
+                run.use_flat = true;
+                run.cs_ud_dwords = p.stages.first().and_then(|s| s.user_data).map_or(0, |(_, d)| d);
+                run.gfx_ud_dwords = p.stages.get(1).and_then(|s| s.user_data).map_or(0, |(_, d)| d);
+                run.draws_off = crate::mesh_indirect::FLAT_DRAW_OFF;
+                run.commands_len = crate::mesh_indirect::flat_commands_len(
+                    run.total_records,
+                    run.cs_ud_dwords,
+                    run.gfx_ud_dwords,
+                );
+                flat_runs += 1;
+                flat_recs += u64::from(run.total_records);
+                continue;
+            }
+            if want_flat {
+                flat_fb_recs += u64::from(run.total_records);
+            }
             if !run.all_same_roots
                 && let Some(p) = crate::pipeline::host_pipeline(run.pipeline as This)
             {
@@ -3280,6 +3414,14 @@ impl State {
             run.draws_off = (run.total_records * cs_stride).next_multiple_of(256);
             run.commands_len = u64::from(run.draws_off + run.total_records * gfx_stride);
         }
+        if want_flat {
+            EI_FLAT_RUN_BOX[0].fetch_add(flat_runs, Ordering::Relaxed);
+            EI_FLAT_RUN_BOX[1].fetch_add(flat_recs, Ordering::Relaxed);
+            EI_FLAT_RUN_BOX[2].fetch_add(flat_fb_recs, Ordering::Relaxed);
+            EI_FLAT_RUN_LOG[0].fetch_add(flat_runs, Ordering::Relaxed);
+            EI_FLAT_RUN_LOG[1].fetch_add(flat_recs, Ordering::Relaxed);
+            EI_FLAT_RUN_LOG[2].fetch_add(flat_fb_recs, Ordering::Relaxed);
+        }
         if want_ms_vs {
             MS_VS_BOX[0].fetch_add(vs_calls, Ordering::Relaxed);
             MS_VS_BOX[1].fetch_add(fb_calls, Ordering::Relaxed);
@@ -3287,7 +3429,7 @@ impl State {
             MS_VS_LOG[1].fetch_add(fb_calls, Ordering::Relaxed);
         }
 
-        if async_mesh_on() {
+        if !want_flat && async_mesh_on() {
             self.flush_merged_runs_with_async(list, convert_m, runs);
             return;
         }
@@ -4118,9 +4260,17 @@ impl State {
         // SAFETY: an open list and live buffers kept on `list`.
         unsafe { l.ResourceBarrier(&init_barriers) };
 
-        // Phase 1: one `ConvertMerge` dispatch per MergeRun.
+        // Phase 1: one `ConvertMerge` or `ConvertFlat` dispatch per MergeRun.
+        let has_flat = runs.iter().any(|r| r.use_flat);
+        let cmd_read_state = if has_flat {
+            argument
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        } else {
+            argument
+        };
         let budget = list.budget();
-        let mut first_bind = true;
+        let mut last_convert_kind = 0u8;
         for run in runs.iter_mut() {
             let Some(p) = crate::pipeline::host_pipeline(run.pipeline as This) else {
                 continue;
@@ -4195,45 +4345,75 @@ impl State {
                     c.buffer.GetGPUVirtualAddress() + c.offset,
                 )
             };
-            let plan = if run.use_ms_vs {
-                crate::mesh_indirect::plan_merge_ms_vs(
+            let buf_gpus: Vec<u64> = run.buf_slots.iter().map(|&(_, g)| g).collect();
+            if run.use_flat {
+                let Some(convert_f) = crate::mesh_indirect::convert_flat() else {
+                    run.meta_ptr = 0;
+                    continue;
+                };
+                let plan = crate::mesh_indirect::plan_flat(
                     run.total_records,
                     &f.layout,
                     &run.regions,
-                    base,
-                    run.draws_off,
-                )
-            } else {
-                crate::mesh_indirect::plan_merge(
-                    run.total_records,
-                    &f.layout,
-                    &run.regions,
-                    base,
-                    run.draws_off,
                     run.cs_ud_dwords,
                     run.gfx_ud_dwords,
-                )
-            };
-            let buf_gpus: Vec<u64> = run.buf_slots.iter().map(|&(_, g)| g).collect();
-            crate::mesh_indirect::record_merge(
-                l,
-                convert_m,
-                &plan,
-                meta_gpu,
-                commands_gpu,
-                budget,
-                &buf_gpus,
-                first_bind,
-            );
-            first_bind = false;
+                );
+                crate::mesh_indirect::record_flat(
+                    l,
+                    convert_f,
+                    &plan,
+                    meta_gpu,
+                    commands_gpu,
+                    budget,
+                    &buf_gpus,
+                    last_convert_kind != 2,
+                );
+                last_convert_kind = 2;
+            } else {
+                let plan = if run.use_ms_vs {
+                    crate::mesh_indirect::plan_merge_ms_vs(
+                        run.total_records,
+                        &f.layout,
+                        &run.regions,
+                        base,
+                        run.draws_off,
+                    )
+                } else {
+                    crate::mesh_indirect::plan_merge(
+                        run.total_records,
+                        &f.layout,
+                        &run.regions,
+                        base,
+                        run.draws_off,
+                        run.cs_ud_dwords,
+                        run.gfx_ud_dwords,
+                    )
+                };
+                crate::mesh_indirect::record_merge(
+                    l,
+                    convert_m,
+                    &plan,
+                    meta_gpu,
+                    commands_gpu,
+                    budget,
+                    &buf_gpus,
+                    last_convert_kind != 1,
+                );
+                last_convert_kind = 1;
+            }
         }
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
 
-        // Barrier A: unique command buffers UAV -> INDIRECT_ARGUMENT.
+        // Barrier A: unique command buffers UAV -> INDIRECT_ARGUMENT (+ SRV for `t3` when flat).
         let cmd_to_arg: Vec<_> = cmd_idx
             .iter()
-            .filter_map(|&i| runs[i].commands.as_ref().map(|c| transition(&c.buffer, uav, argument)))
+            .filter_map(|&i| {
+                runs[i]
+                    .commands
+                    .as_ref()
+                    .map(|c| transition(&c.buffer, uav, cmd_read_state))
+            })
             .collect();
         // SAFETY: an open list and live buffers.
         unsafe { l.ResourceBarrier(&cmd_to_arg) };
@@ -4254,9 +4434,149 @@ impl State {
                 continue;
             };
             let Some(f) = &p.fallback else { continue };
-            let Some(signatures) = &f.signatures else { continue };
             let Some(c) = &run.commands else { continue };
 
+            if run.use_flat {
+                let (Some(flat), Some(flat_sigs), Some(d)) = (
+                    f.flat_pipeline(),
+                    crate::mesh_indirect::flat_signatures(),
+                    &run.data,
+                ) else {
+                    continue;
+                };
+                self.pipeline = run.pipeline;
+                self.heaps = run.heaps;
+                std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                #[cfg(feature = "diagnostics")]
+                let t_p2b = std::time::Instant::now();
+                let bound = self.bind_as_with(
+                    list,
+                    &flat.root,
+                    &p.name,
+                    flat.marks,
+                    flat.mesh_marks,
+                    &flat.compute,
+                    &flat.stages[..1],
+                    false,
+                    true,
+                );
+                std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+
+                let mut rebound = false;
+                if bound && run.cs_ud_dwords > 0 {
+                    let cs_base_words = (run.total_records * 4) as usize;
+                    let mut rec_at = 0usize;
+                    let mut prev_resolved: Option<Option<Vec<u32>>> = None;
+                    for i in 0..run.items.len() {
+                        let same_prev =
+                            i > 0 && (run.all_same_roots || run.items[i].graphics == run.items[i - 1].graphics);
+                        let resolved = if same_prev {
+                            prev_resolved.clone().flatten()
+                        } else {
+                            std::mem::swap(&mut self.graphics, &mut run.items[i].graphics);
+                            let (r, did_rebind) = self.resolve_stage_user_data(
+                                list,
+                                &flat.root,
+                                p,
+                                &flat.compute,
+                                &p.stages[0],
+                                run.cs_ud_dwords,
+                                true,
+                            );
+                            rebound |= did_rebind;
+                            std::mem::swap(&mut self.graphics, &mut run.items[i].graphics);
+                            prev_resolved = Some(r.clone());
+                            r
+                        };
+                        for _ in 0..run.items[i].records {
+                            // SAFETY: mapped upload buffer `run.meta_ptr` sized for `meta_dwords`.
+                            unsafe {
+                                let dst = (run.meta_ptr as *mut u32)
+                                    .add(cs_base_words + rec_at * run.cs_ud_dwords as usize);
+                                match &resolved {
+                                    Some(vals) => {
+                                        std::ptr::copy_nonoverlapping(
+                                            vals.as_ptr(),
+                                            dst,
+                                            run.cs_ud_dwords as usize,
+                                        );
+                                    }
+                                    None => {
+                                        std::ptr::write_bytes(dst, 0, run.cs_ud_dwords as usize);
+                                        let hdr_flags = (run.meta_ptr as *mut u32).add(rec_at * 4);
+                                        *hdr_flags |= 32u32;
+                                    }
+                                }
+                            }
+                            rec_at += 1;
+                        }
+                    }
+                }
+                if bound && rebound {
+                    std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                    let _ = self.bind_as_with(
+                        list,
+                        &flat.root,
+                        &p.name,
+                        flat.marks,
+                        flat.mesh_marks,
+                        &flat.compute,
+                        &flat.stages[..1],
+                        false,
+                        true,
+                    );
+                    std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Bind, t_p2b);
+
+                if bound {
+                    #[cfg(feature = "diagnostics")]
+                    let t_p2e = std::time::Instant::now();
+                    std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| {
+                        self.op_text(
+                            format!("flat mesh {} as compute", run.total_records),
+                            false,
+                        )
+                    });
+                    std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                    // SAFETY: live scratch buffers, `commands` in `INDIRECT_ARGUMENT | SRV`,
+                    // `data` in `UAV`, flat compute PSO + root sig bound.
+                    unsafe {
+                        let base = d.buffer.GetGPUVirtualAddress() + d.offset;
+                        let table_gpu = c.buffer.GetGPUVirtualAddress()
+                            + c.offset
+                            + u64::from(crate::mesh_indirect::FLAT_TABLE_OFF);
+                        for (param, at) in flat
+                            .outputs
+                            .into_iter()
+                            .zip([0, run.regions.indices, run.regions.prims])
+                        {
+                            l.SetComputeRootUnorderedAccessView(param, base + at);
+                        }
+                        l.SetComputeRootShaderResourceView(flat.table, table_gpu);
+                        l.ExecuteIndirect(
+                            &flat_sigs.dispatch,
+                            1,
+                            &c.buffer,
+                            c.offset + u64::from(crate::mesh_indirect::FLAT_DISPATCH_OFF),
+                            None,
+                            0,
+                        );
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::indirect_step(
+                        crate::copystat::IndirectStep::BatchP2Exec,
+                        t_p2e,
+                    );
+                    ran[idx] = true;
+                }
+                continue;
+            }
+
+            let Some(signatures) = &f.signatures else { continue };
             self.pipeline = run.pipeline;
             self.heaps = run.heaps;
             std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
@@ -4277,8 +4597,9 @@ impl State {
                 let mut rec_at = 0usize;
                 for item in &mut run.items {
                     std::mem::swap(&mut self.graphics, &mut item.graphics);
-                    let resolved = self.resolve_stage_user_data(
+                    let (resolved, _) = self.resolve_stage_user_data(
                         list,
+                        &p.root,
                         p,
                         &f.compute,
                         &p.stages[0],
@@ -4373,7 +4694,6 @@ impl State {
                 continue;
             };
             let Some(f) = &p.fallback else { continue };
-            let Some(signatures) = &f.signatures else { continue };
             let (Some(d), Some(c)) = (&run.data, &run.commands) else {
                 continue;
             };
@@ -4381,6 +4701,123 @@ impl State {
                 run.state.apply(l, applied.as_ref());
                 applied = Some(run.state.clone());
             }
+
+            if run.use_flat {
+                let (Some(flat), Some(flat_sigs)) =
+                    (f.flat_pipeline(), crate::mesh_indirect::flat_signatures())
+                else {
+                    continue;
+                };
+                self.pipeline = run.pipeline;
+                self.heaps = run.heaps;
+                std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                #[cfg(feature = "diagnostics")]
+                let t_p3p = std::time::Instant::now();
+                let prepared = self.prepare_flat_draw(list, p, flat);
+                std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+
+                if prepared && run.gfx_ud_dwords > 0 && p.stages.len() > 1 {
+                    let gfx_base_words = (run.total_records * (4 + run.cs_ud_dwords)) as usize;
+                    let mut rec_at = 0usize;
+                    let mut prev_resolved: Option<Option<Vec<u32>>> = None;
+                    for i in 0..run.items.len() {
+                        let same_prev =
+                            i > 0 && (run.all_same_roots || run.items[i].graphics == run.items[i - 1].graphics);
+                        let resolved = if same_prev {
+                            prev_resolved.clone().flatten()
+                        } else {
+                            std::mem::swap(&mut self.graphics, &mut run.items[i].graphics);
+                            let (r, _) = self.resolve_stage_user_data(
+                                list,
+                                &flat.root,
+                                p,
+                                &flat.graphics,
+                                &p.stages[1],
+                                run.gfx_ud_dwords,
+                                false,
+                            );
+                            std::mem::swap(&mut self.graphics, &mut run.items[i].graphics);
+                            prev_resolved = Some(r.clone());
+                            r
+                        };
+                        for _ in 0..run.items[i].records {
+                            // SAFETY: mapped upload buffer `run.meta_ptr` sized for `meta_dwords`.
+                            unsafe {
+                                let dst = (run.meta_ptr as *mut u32)
+                                    .add(gfx_base_words + rec_at * run.gfx_ud_dwords as usize);
+                                match &resolved {
+                                    Some(vals) => {
+                                        std::ptr::copy_nonoverlapping(
+                                            vals.as_ptr(),
+                                            dst,
+                                            run.gfx_ud_dwords as usize,
+                                        );
+                                    }
+                                    None => {
+                                        std::ptr::write_bytes(dst, 0, run.gfx_ud_dwords as usize);
+                                        let hdr_flags = (run.meta_ptr as *mut u32).add(rec_at * 4);
+                                        *hdr_flags |= 32u32;
+                                    }
+                                }
+                            }
+                            rec_at += 1;
+                        }
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Prep, t_p3p);
+
+                if prepared {
+                    #[cfg(feature = "diagnostics")]
+                    let t_p3e = std::time::Instant::now();
+                    // SAFETY: live scratch buffers, `flat.graphics` + `flat.root` bound.
+                    unsafe {
+                        let base = d.buffer.GetGPUVirtualAddress() + d.offset;
+                        let table_gpu = c.buffer.GetGPUVirtualAddress()
+                            + c.offset
+                            + u64::from(crate::mesh_indirect::FLAT_TABLE_OFF);
+                        for (param, at) in flat
+                            .inputs
+                            .into_iter()
+                            .zip([0, run.regions.indices, run.regions.prims])
+                        {
+                            l.SetGraphicsRootShaderResourceView(param, base + at);
+                        }
+                        l.SetGraphicsRootShaderResourceView(flat.table, table_gpu);
+                        if !set_topo {
+                            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                            set_topo = true;
+                        }
+                        l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                            BufferLocation: base + run.regions.indices,
+                            SizeInBytes: run.index_bytes,
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                        }));
+                        std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                        #[cfg(feature = "diagnostics")]
+                        list.note_op(|| {
+                            self.op_text(format!("flat mesh {} drawn", run.total_records), false)
+                        });
+                        std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                        l.ExecuteIndirect(
+                            &flat_sigs.draw_indexed,
+                            1,
+                            &c.buffer,
+                            c.offset + u64::from(crate::mesh_indirect::FLAT_DRAW_OFF),
+                            None,
+                            0,
+                        );
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::indirect_step(
+                        crate::copystat::IndirectStep::BatchP3Exec,
+                        t_p3e,
+                    );
+                }
+                continue;
+            }
+
+            let Some(signatures) = &f.signatures else { continue };
             self.pipeline = run.pipeline;
             self.heaps = run.heaps;
             std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
@@ -4402,8 +4839,9 @@ impl State {
                 let mut rec_at = 0usize;
                 for item in &mut run.items {
                     std::mem::swap(&mut self.graphics, &mut item.graphics);
-                    let resolved = self.resolve_stage_user_data(
+                    let (resolved, _) = self.resolve_stage_user_data(
                         list,
+                        &p.root,
                         p,
                         &p.pso,
                         &p.stages[1],
@@ -4503,7 +4941,7 @@ impl State {
             self.set_topology_raw(list, self.topology);
         }
 
-        // Barrier C: restore unique data (READ->UAV) and command (ARGUMENT->UAV) buffers.
+        // Barrier C: restore unique data (READ->UAV) and command (cmd_read_state->UAV) buffers.
         let mut restore: Vec<D3D12_RESOURCE_BARRIER> =
             Vec::with_capacity(data_idx.len() + cmd_idx.len());
         for &i in &data_idx {
@@ -4513,7 +4951,7 @@ impl State {
         }
         for &i in &cmd_idx {
             if let Some(c) = &runs[i].commands {
-                restore.push(transition(&c.buffer, argument, uav));
+                restore.push(transition(&c.buffer, cmd_read_state, uav));
             }
         }
         // SAFETY: an open list and live buffers.
@@ -4522,25 +4960,29 @@ impl State {
 
     /// Resolves `stage`'s `tables()` + `user_data` dwords for `self.graphics`
     /// without rebinding the PSO/root signature (unless a depth-twin copy ran).
+    /// Returns `(values, rebound)`.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_stage_user_data(
         &mut self,
         list: &HostList,
+        root_sig: &ID3D12RootSignature,
         p: &HostPipeline,
         pso: &ID3D12PipelineState,
         stage: &crate::pipeline::host::Stage,
         dwords: u32,
         compute: bool,
-    ) -> Option<Vec<u32>> {
+    ) -> (Option<Vec<u32>>, bool) {
         let _writer = list.writer_uses_memory(stage.memory.is_some());
         let t = stage.translated();
         self.table_failed = false;
         let made = self.tables(list, &t.used, false);
-        if list.take_rebind() {
-            let root = p.root.as_raw() as usize;
+        let rebound = list.take_rebind();
+        if rebound {
+            let root = root_sig.as_raw() as usize;
             // SAFETY: an open list, live root signature and PSO.
             unsafe {
                 if compute {
-                    list.list.SetComputeRootSignature(&p.root);
+                    list.list.SetComputeRootSignature(root_sig);
                 }
                 list.list.SetPipelineState(pso);
             }
@@ -4548,7 +4990,7 @@ impl State {
             self.host_roots[1] = if compute { root } else { 0 };
         }
         if self.table_failed {
-            return None;
+            return (None, rebound);
         }
         let mut values = vec![0u32; dwords as usize];
         let mut roots = Vec::new();
@@ -4584,7 +5026,7 @@ impl State {
                             if root_view_lenient() {
                                 0
                             } else {
-                                return None;
+                                return (None, rebound);
                             }
                         }
                     }
@@ -4593,7 +5035,7 @@ impl State {
                     let uav = u.dword == victory_shader::emit::ROOT_UAV_VIEW;
                     match self.root_view(list, false, u.slot, uav, &p.name) {
                         Some((slot, _)) => slot,
-                        None => return None,
+                        None => return (None, rebound),
                     }
                 }
                 None => self.user_value(false, u.slot, u.root, u.dword),
@@ -4609,7 +5051,7 @@ impl State {
                 }
             }
         }
-        Some(values)
+        (Some(values), rebound)
     }
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
@@ -4617,7 +5059,7 @@ impl State {
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        if ei_merge_mode() > 0
+        if (ei_merge_mode() > 0 || ei_flat_mode() > 0)
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
         {
             if !mesh_allowed(p) {

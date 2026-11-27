@@ -428,11 +428,23 @@ fn lines() -> Vec<Vec<(String, u32)>> {
     {
         let mode = crate::live::ei_flat();
         let (runs, recs, d_cs, d_gfx, gfx_sub) = crate::draw::take_ei_flat_box();
-        if runs > 0 {
+        let (f_runs, f_recs, fb_recs) = crate::draw::take_ei_flat_run_box();
+        let making = crate::pipeline::host::flat_making();
+        if mode > 0 || f_runs > 0 || making > 0 {
+            let mut row = vec![
+                (format!("ei_flat({mode}): "), CYAN),
+                (format!("{f_recs}->{f_runs}r "), GREEN),
+                (format!("({fb_recs}fb)"), WHITE),
+            ];
+            if making > 0 {
+                row.push((format!(" m{making}"), YELLOW));
+            }
+            out.push(row);
+        } else if runs > 0 {
             let r = runs as f64;
             out.push(vec![
                 (format!("ei_flat({mode}): "), CYAN),
-                (format!("{runs}r/{recs}rec "), if mode > 0 { GREEN } else { WHITE }),
+                (format!("{runs}r/{recs}rec "), WHITE),
                 (
                     format!("cs{:.1} gfx{:.1} gsub{gfx_sub}", d_cs as f64 / r, d_gfx as f64 / r),
                     GRAY,

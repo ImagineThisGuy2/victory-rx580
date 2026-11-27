@@ -1820,4 +1820,314 @@ fn flat_compute_vertex_and_pixel_validate_with_dxil() {
         v.validate(&mut flat_vs).expect("flat_vertex DXIL valid");
         v.validate(&mut l_ps_flat.dxil).expect("flat_pixel DXIL valid");
     }
+
+    // End-to-end GPU verification on the host D3D12 device:
+    // 3 records (g=1 cs_ud=3.0 gfx_ud=10.0; g=0 skipped; g=1 cs_ud=7.0 gfx_ud=20.0)
+    // executed in ONE Dispatch(2,1,1) + ONE DrawIndexed(18,1,0,0,0) under a
+    // rootless-UD flat root signature (u0..u2 + t0..t3 in MESH_OUT_SPACE).
+    let Ok(host) = Host::new(false).or_else(|_| Host::new(true)) else {
+        eprintln!("skipping flat GPU render check without Agility SDK");
+        return;
+    };
+    let (uav, srv) = (D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER_TYPE_SRV);
+    let (all, vtx) = (D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_VERTEX);
+    let params: Vec<D3D12_ROOT_PARAMETER1> = [
+        (0u32, uav, all),
+        (1, uav, all),
+        (2, uav, all),
+        (0, srv, vtx),
+        (1, srv, vtx),
+        (2, srv, vtx),
+        (super::MESH_FLAT_TABLE, srv, all),
+    ]
+    .into_iter()
+    .map(|(reg, kind, vis)| D3D12_ROOT_PARAMETER1 {
+        ParameterType: kind,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: reg,
+                RegisterSpace: MESH_OUT_SPACE,
+                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            },
+        },
+        ShaderVisibility: vis,
+    })
+    .collect();
+    let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                ..Default::default()
+            },
+        },
+    };
+    let root: ID3D12RootSignature = unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        let mut errs: Option<ID3DBlob> = None;
+        D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, Some(&mut errs))
+            .expect("serialize flat root");
+        let blob = blob.unwrap();
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        host.device.CreateRootSignature(0, bytes).expect("flat root")
+    };
+    let flat_cs_pso = host
+        .compute_pipeline_with(&root, &l_flat.dxil)
+        .expect("flat_compute PSO");
+
+    const SIZE: u32 = 32;
+    let rt_format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let mut rt_formats = [DXGI_FORMAT_UNKNOWN; 8];
+    rt_formats[0] = rt_format;
+    let target_blend = D3D12_RENDER_TARGET_BLEND_DESC {
+        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        ..Default::default()
+    };
+    let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: flat_vs.as_ptr().cast(),
+            BytecodeLength: flat_vs.len(),
+        },
+        PS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: l_ps_flat.dxil.as_ptr().cast(),
+            BytecodeLength: l_ps_flat.dxil.len(),
+        },
+        BlendState: D3D12_BLEND_DESC {
+            RenderTarget: [target_blend; 8],
+            ..Default::default()
+        },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 1,
+        RTVFormats: rt_formats,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let flat_gfx_pso: ID3D12PipelineState = unsafe {
+        host.device
+            .CreateGraphicsPipelineState(&gfx_desc)
+            .expect("flat_vertex + flat_pixel PSO")
+    };
+
+    // Build per-run flat table (`t3`):
+    // rec 0: g=1 (end=1, start=0, cs_ud[0]=3.0, gfx_ud[0]=10.0)
+    // rec 1: g=0 (end=1, start=1, cs_ud[0]=99.0, gfx_ud[0]=99.0) — skipped!
+    // rec 2: g=1 (end=2, start=1, cs_ud[0]=7.0, gfx_ud[0]=20.0)
+    let table_dwords = ((super::MESH_FLAT_GFX_UD_OFF + 3 * super::MESH_FLAT_UD_STRIDE) / 4) as usize;
+    let mut table = vec![0u32; table_dwords];
+    for r in 0..64 {
+        table[r] = u32::MAX;
+    }
+    table[0] = 1;
+    table[1] = 1;
+    table[2] = 2;
+    table[64] = 0;
+    table[65] = 1;
+    table[66] = 1;
+    let cs_base = (super::MESH_FLAT_CS_UD_OFF / 4) as usize;
+    let gfx_base = (super::MESH_FLAT_GFX_UD_OFF / 4) as usize;
+    table[cs_base] = 3.0f32.to_bits();
+    table[cs_base + 32] = 99.0f32.to_bits();
+    table[cs_base + 64] = 7.0f32.to_bits();
+    table[gfx_base] = 10.0f32.to_bits();
+    table[gfx_base + 32] = 99.0f32.to_bits();
+    table[gfx_base + 64] = 20.0f32.to_bits();
+
+    let gpu = Gpu::new(&host).expect("Gpu");
+    let tbl_buf = gpu
+        .buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            (table_dwords * 4) as u64,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )
+        .expect("tbl");
+    let vb = gpu
+        .buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )
+        .expect("vb");
+    let ib = gpu
+        .buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )
+        .expect("ib");
+    let vb_rb = gpu
+        .buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )
+        .expect("vb_rb");
+    let ib_rb = gpu
+        .buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )
+        .expect("ib_rb");
+    let rt_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: SIZE as u64,
+        Height: SIZE,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: rt_format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let rt = gpu
+        .resource(D3D12_HEAP_TYPE_DEFAULT, &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None)
+        .expect("rt");
+    let rt_rb = gpu
+        .buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            (SIZE * SIZE * 16) as u64,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )
+        .expect("rt_rb");
+
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        tbl_buf.Map(0, None, Some(&mut p)).unwrap();
+        std::ptr::copy_nonoverlapping(table.as_ptr(), p.cast::<u32>(), table.len());
+        tbl_buf.Unmap(0, None);
+
+        let rtv_heap: ID3D12DescriptorHeap = host
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        host.device.CreateRenderTargetView(&rt, None, rtv);
+
+        let (_alloc, list) = gpu.list().unwrap();
+        list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+
+        let vb_va = vb.GetGPUVirtualAddress();
+        let ib_va = ib.GetGPUVirtualAddress();
+        let tbl_va = tbl_buf.GetGPUVirtualAddress();
+        list.SetComputeRootSignature(&root);
+        list.SetPipelineState(&flat_cs_pso);
+        list.SetComputeRootUnorderedAccessView(0, vb_va);
+        list.SetComputeRootUnorderedAccessView(1, ib_va);
+        list.SetComputeRootUnorderedAccessView(2, ib_va);
+        list.SetComputeRootShaderResourceView(6, tbl_va);
+        list.Dispatch(2, 1, 1);
+
+        let read_s =
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        list.ResourceBarrier(&[
+            transition(&vb, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read_s),
+            transition(&ib, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read_s),
+        ]);
+
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&flat_gfx_pso);
+        list.SetGraphicsRootShaderResourceView(3, vb_va);
+        list.SetGraphicsRootShaderResourceView(4, ib_va);
+        list.SetGraphicsRootShaderResourceView(5, ib_va);
+        list.SetGraphicsRootShaderResourceView(6, tbl_va);
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: SIZE as f32,
+            Height: SIZE as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: SIZE as i32,
+            bottom: SIZE as i32,
+        }]);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        );
+        list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: ib_va,
+            SizeInBytes: 2 * 3 * 12,
+            Format: DXGI_FORMAT_R32_UINT,
+        }));
+        list.DrawIndexedInstanced(2 * 3 * 3, 1, 0, 0, 0);
+
+        list.ResourceBarrier(&[
+            transition(&vb, read_s, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(&ib, read_s, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        ]);
+        list.CopyBufferRegion(&vb_rb, 0, &vb, 0, 256);
+        list.CopyBufferRegion(&ib_rb, 0, &ib, 0, 256);
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&rt_rb),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: rt_format,
+                        Width: SIZE,
+                        Height: SIZE,
+                        Depth: 1,
+                        RowPitch: SIZE * 16,
+                    },
+                },
+            },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&rt),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        gpu.run(&list).expect("run flat compute+draw");
+    }
+
+    // Check `u0` vertices: 8 dwords/vertex (`pos0` [0..4], `texcoord0` [4..8]).
+    // Group 0 (record 0) writes `cs_ud[0] = 3.0` to `pos0.z` (dword 2).
+    // Group 1 (record 2, skipping zero-group record 1) writes `cs_ud[2] = 7.0` to `pos0.z` (vertex 3 -> dword 24+2=26).
+    let vtx_words = Gpu::read(&vb_rb, 64).expect("vb readback");
+    assert_eq!(f32::from_bits(vtx_words[2]), 3.0, "rec0 cs_ud from t3");
+    assert_eq!(f32::from_bits(vtx_words[26]), 7.0, "rec2 cs_ud from t3 (skipping rec1)");
+    // Check `u1` indices: global vertex indices [0,1,2] for group 0, [3,4,5] for group 1.
+    let idx_words = Gpu::read(&ib_rb, 18).expect("ib readback");
+    assert_eq!(&idx_words[0..3], &[0, 1, 2], "group 0 global indices");
+    assert_eq!(&idx_words[9..12], &[3, 4, 5], "group 1 global indices");
+    // Check rendered pixels: group 1 (rec 2) draws after group 0, so covered pixels get
+    // `flat_pixel` reading `gfx_ud[2][0] = 20.0` via `VICTORY_REC = 2`!
+    let px = Gpu::read(&rt_rb, (SIZE * SIZE * 4) as usize).expect("rt readback");
+    let rec2_px = px
+        .chunks_exact(4)
+        .filter(|c| (f32::from_bits(c[0]) - 20.0).abs() < 1e-4)
+        .count();
+    assert!(
+        rec2_px >= 64,
+        "expected >= 64 pixels shaded with gfx_ud[2]=20.0 via VICTORY_REC=2, got {rec2_px}"
+    );
 }
