@@ -428,13 +428,13 @@ fn spare_limit() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(16)
-            .min(64)
+            .min(512)
     })
 }
 
 /// A host list a queue has run or [`restart`] detached: if we are its sole
-/// owner, reset (with a fresh allocator) and keep in [`SPARE`] up to
-/// [`spare_limit`], otherwise drop it to free its D3D12 allocators.
+/// owner, reset and keep in [`SPARE`] up to [`spare_limit`], otherwise drop it
+/// to free its D3D12 allocators.
 #[cfg(windows)]
 pub(crate) fn recycle(list: std::sync::Arc<crate::host::HostList>) {
     let limit = spare_limit();
@@ -444,7 +444,7 @@ pub(crate) fn recycle(list: std::sync::Arc<crate::host::HostList>) {
                 RECYCLE_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
-            list.reset_renew();
+            list.reset();
             let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < limit {
                 spare.push(list);
