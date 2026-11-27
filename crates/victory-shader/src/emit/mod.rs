@@ -235,9 +235,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use shader::{
-    HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, MESH_COMPUTE_SPACES, MESH_OUT_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
-    VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
+    HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, MESH_COMPUTE_SPACES, MESH_FLAT_CS_UD_OFF,
+    MESH_FLAT_END_OFF, MESH_FLAT_GFX_UD_OFF, MESH_FLAT_MAX_RECORDS, MESH_FLAT_MAX_UD_DWORDS,
+    MESH_FLAT_REC_SEMANTIC, MESH_FLAT_START_OFF, MESH_FLAT_TABLE, MESH_FLAT_UD_STRIDE,
+    MESH_OUT_SPACE, NULL_BUFFER_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE,
+    VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
 };
 
 /// The loop limit without an override: 2^20.
@@ -486,6 +489,13 @@ pub struct MeshFallback {
     pub direct_vs: Option<HostShader>,
     /// Index-only compute shader (`u1` only, `ms_vs`) paired with `direct_vs`.
     pub index_compute: Option<HostShader>,
+    /// Flattened compute shader (`ei_flat=1`): one dispatch for a run of up to 64
+    /// records reading `end/start/cs_ud` from `t3` (`MESH_FLAT_TABLE`) and writing
+    /// global vertex/index outputs directly.
+    pub flat_compute: Option<HostShader>,
+    /// Flattened fallback vertex shader (`ei_flat=1`): copies `outputs` from `t0`
+    /// and passes per-record `nointerpolation uint VICTORY_REC` looked up in `t3`.
+    pub flat_vertex: Option<HostShader>,
     /// The program has per-primitive outputs: the vertex shader passes them
     /// on as constant outputs, drawn three unshared vertices per primitive.
     pub expanded: bool,
@@ -598,7 +608,7 @@ pub fn emit_mesh_as_compute(
         ..options
     };
     let (compute, outputs, prims) =
-        emit_parts_mode(c, native, p, st, io, res, options, lower::MeshMode::Compute)?;
+        emit_parts_mode(c, native, p, st, io, res, options, lower::MeshMode::Compute, false)?;
     let (direct_vs, index_compute) = if ms.lds_bytes == 0
         && prims.is_empty()
         && ms.topology == 2
@@ -607,7 +617,7 @@ pub fn emit_mesh_as_compute(
         && (1..=256).contains(&ms.max_primitives)
     {
         match (
-            emit_parts_mode(c, native, p, st, io, res, options, lower::MeshMode::DirectVs),
+            emit_parts_mode(c, native, p, st, io, res, options, lower::MeshMode::DirectVs, false),
             emit_parts_mode(
                 c,
                 native,
@@ -617,6 +627,7 @@ pub fn emit_mesh_as_compute(
                 res,
                 options,
                 lower::MeshMode::IndexCompute,
+                false,
             ),
         ) {
             (Ok((mut vs, _, _)), Ok((idx_cs, _, _)))
@@ -644,14 +655,99 @@ pub fn emit_mesh_as_compute(
         vertex_dwords: 4 * outputs.len() as u32,
         primitive_dwords: 4 * prims.len() as u32,
     };
+    let (flat_compute, flat_vertex) = if prims.is_empty()
+        && compute.user_data_dwords() <= MESH_FLAT_MAX_UD_DWORDS
+    {
+        match (
+            emit_parts_mode(
+                c,
+                native,
+                p,
+                st,
+                io,
+                res,
+                options,
+                lower::MeshMode::FlatCompute,
+                true,
+            ),
+            flat_fallback_vertex_shader(&outputs, &layout),
+        ) {
+            (Ok((fc, _, _)), Some(fv))
+                if fc.user_data == compute.user_data
+                    && fc.root_cbvs == compute.root_cbvs
+                    && fc.root_srvs == compute.root_srvs
+                    && fc.root_uavs == compute.root_uavs
+                    && fc.static_samplers == compute.static_samplers =>
+            {
+                (Some(fc), Some(fv))
+            }
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     Ok(MeshFallback {
         compute,
         vertex: fallback_vertex_shader(&outputs, &prims, &layout),
         direct_vs,
         index_compute,
+        flat_compute,
+        flat_vertex,
         expanded: !prims.is_empty(),
         layout,
     })
+}
+
+/// The flattened fallback vertex shader of a [`MeshFallback`] (`ei_flat=1`).
+fn flat_fallback_vertex_shader(
+    outputs: &[container::SigElement],
+    layout: &MeshLayout,
+) -> Option<HostShader> {
+    let dxil = mesh_vs::flat_vertex_shader(outputs, layout.vertex_dwords, layout.max_vertices)?;
+    Some(HostShader {
+        stage: HwStage::Vs,
+        dxil,
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        memory: false,
+        memory_writes: false,
+        view_addresses: false,
+        heap: false,
+        heap_writes: false,
+        view_marks: false,
+    })
+}
+
+/// Translates a pixel shader container for `ei_flat=1`: `user_data` is loaded
+/// from `t3` (`MESH_FLAT_TABLE`) at `MESH_FLAT_GFX_UD_OFF + r * 128` using
+/// `nointerpolation uint VICTORY_REC` passed by `flat_vertex`, and every heap
+/// descriptor handle is marked non-uniform (`NonUniformResourceIndex`).
+pub fn translate_flat_pixel_with(
+    container: &[u8],
+    options: Options,
+) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Ps)
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a pixel program",
+        })?;
+    let (p, st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &native)?;
+    let st = st?;
+    emit_parts_mode(&c, &native, &p, &st, &io, &res, options, lower::MeshMode::Native, true)
+        .map(|e| e.0)
 }
 
 /// The vertex shader of a [`MeshFallback`].
@@ -759,7 +855,7 @@ fn emit_parts(
     } else {
         lower::MeshMode::Native
     };
-    emit_parts_mode(c, native, p, st, io, res, options, mode)
+    emit_parts_mode(c, native, p, st, io, res, options, mode, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -772,6 +868,7 @@ fn emit_parts_mode(
     res: &resource::Resources,
     options: Options,
     mode: lower::MeshMode,
+    flat_ud: bool,
 ) -> Result<(HostShader, Vec<container::SigElement>, Vec<container::SigElement>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
@@ -841,14 +938,14 @@ fn emit_parts_mode(
         view_marks: options.view_marks,
         mesh_as_compute: options.mesh_as_compute,
     };
-    let l = match lower::lower_mesh_mode(&parts(st, res), mode) {
+    let l = match lower::lower_with_mode(&parts(st, res), mode, flat_ud) {
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
         // program kills them as the console does (`structure::killing`).
         Err(_) if !st.discards.is_empty() => {
             let st = structure::killing(p)?;
             let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-            lower::lower_mesh_mode(&parts(&st, &res), mode)?
+            lower::lower_with_mode(&parts(&st, &res), mode, flat_ud)?
         }
         l => l?,
     };

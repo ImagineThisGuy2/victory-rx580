@@ -11,7 +11,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, flags};
+use super::shader::{
+    MESH_FLAT_CS_UD_OFF, MESH_FLAT_GFX_UD_OFF, MESH_FLAT_MAX_UD_DWORDS, MESH_FLAT_REC_SEMANTIC,
+    MESH_FLAT_START_OFF, MESH_FLAT_TABLE, Shader, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    VIEW_STRIDES, flags,
+};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Elsewhere, Export, Input, Interp, Io, Target};
@@ -92,6 +96,11 @@ pub(crate) enum MeshMode {
     Compute,
     DirectVs,
     IndexCompute,
+    /// Flattened mesh-as-compute (`ei_flat=1`): one dispatch for a run of up to
+    /// 64 records, reading `end/start/cs_ud` from `t3` (`MESH_FLAT_TABLE`),
+    /// deriving local group id = `g - start[r]` for shader inputs while keeping
+    /// global group id `g` for `u0..u2` output addressing and global indices.
+    FlatCompute,
 }
 
 enum Stop {
@@ -106,13 +115,21 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     } else {
         MeshMode::Native
     };
-    lower_mesh_mode(parts, mode)
+    lower_with_mode(parts, mode, false)
 }
 
 pub(crate) fn lower_mesh_mode(parts: &Parts, mode: MeshMode) -> Result<Lowered, ShaderError> {
+    lower_with_mode(parts, mode, mode == MeshMode::FlatCompute)
+}
+
+pub(crate) fn lower_with_mode(
+    parts: &Parts,
+    mode: MeshMode,
+    flat_ud: bool,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad, mode).run() {
+        match Lower::new(parts, &bad, mode, flat_ud).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -272,8 +289,14 @@ struct Lower<'a> {
     halves: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
-    /// Mesh lowering target (`Native`, `Compute`, `DirectVs`, `IndexCompute`).
+    /// Mesh lowering target (`Native`, `Compute`, `DirectVs`, `IndexCompute`, `FlatCompute`).
     mesh_mode: MeshMode,
+    /// Load `user_data` from `t3` (`MESH_FLAT_TABLE`) instead of `b0` root constants.
+    flat_ud: bool,
+    /// Cached per-run record id (`0..63`) in the entry block (`FlatCompute` or flat PS).
+    flat_rec_id: Option<V>,
+    /// `FlatCompute`: cached local group id `global_g - start[r]` in the entry block.
+    flat_local_gid: Option<V>,
     /// `DirectVs`: cached `SV_VertexID` and derived `group_id` in the entry block.
     vs_vid: Option<V>,
     vs_gid: Option<V>,
@@ -552,7 +575,12 @@ fn smem_dwords(name: &str) -> Option<u32> {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, mesh_mode: MeshMode) -> Self {
+    fn new(
+        x: &'a Parts<'a>,
+        bad: &'a HashMap<Value, Why>,
+        mesh_mode: MeshMode,
+        flat_ud: bool,
+    ) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -632,8 +660,10 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
-            s.mesh_as_compute =
-                matches!(mesh_mode, MeshMode::Compute | MeshMode::IndexCompute);
+            s.mesh_as_compute = matches!(
+                mesh_mode,
+                MeshMode::Compute | MeshMode::IndexCompute | MeshMode::FlatCompute
+            );
             s.mesh_as_vs = mesh_mode == MeshMode::DirectVs;
             if s.mesh_as_vs {
                 s.inputs = vec![SigElement {
@@ -684,6 +714,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        s.flat_pixel = flat_ud && s.pixel;
         Lower {
             s,
             x,
@@ -732,6 +763,9 @@ impl<'a> Lower<'a> {
             halves,
             flat: None,
             mesh_mode,
+            flat_ud,
+            flat_rec_id: None,
+            flat_local_gid: None,
             vs_vid: None,
             vs_gid: None,
             no_barrier,
@@ -1467,6 +1501,33 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if self.flat_ud
+            && self
+                .user_reads
+                .keys()
+                .copied()
+                .max()
+                .is_some_and(|i| i >= MESH_FLAT_MAX_UD_DWORDS)
+        {
+            return Err(Stop::Fail(ShaderError::Unsupported {
+                offset: 0,
+                what: "flat user data exceeds 32 dwords",
+            }));
+        }
+        if self.flat_ud
+            && self.s.pixel
+            && self
+                .s
+                .inputs
+                .iter()
+                .filter_map(|e| e.row)
+                .any(|r| r >= 32)
+        {
+            return Err(Stop::Fail(ShaderError::Unsupported {
+                offset: 0,
+                what: "flat pixel input signature full",
+            }));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -1738,10 +1799,15 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
-            Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
+            Input::GroupId(c) => {
+                if self.mesh_mode == MeshMode::FlatCompute && c == 0 {
+                    return Val::I32(self.mesh_local_group_id());
+                }
+                return self.compute_id("groupId.i32", 94, c);
+            }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let g = self.mesh_group_id();
+                let g = self.mesh_local_group_id();
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
             }
@@ -1976,10 +2042,26 @@ impl<'a> Lower<'a> {
     }
 
     /// User-data dword `u.index`, which the host fills as `u` says, loaded
-    /// in the entry block.
+    /// in the entry block. Under `flat_ud`, loads from `t3` (`MESH_FLAT_TABLE`)
+    /// at `(rec_id << 7) + (stage_base + u.index * 4)` instead of `b0`.
     fn user_at(&mut self, u: UserData) -> V {
         let index = u.index;
         self.user_reads.insert(index, u);
+        if self.flat_ud {
+            let rec_id = self.flat_record_id();
+            let entry = self.s.entry;
+            let h = self.s.mesh_in_handle(MESH_FLAT_TABLE as u8);
+            let base = if self.s.pixel {
+                MESH_FLAT_GFX_UD_OFF
+            } else {
+                MESH_FLAT_CS_UD_OFF
+            };
+            let shift7 = self.s.m.i32(7);
+            let rec_off = self.s.m.bin(entry, Bin::Shl, rec_id, shift7);
+            let elem_off = self.s.m.i32(base.wrapping_add(index.wrapping_mul(4)));
+            let byte_off = self.s.m.bin(entry, Bin::Add, rec_off, elem_off);
+            return self.s.raw_load_i32(entry, h, byte_off);
+        }
         self.s.user_data = self.s.user_data.max(index + 1);
         let h = match self.user_data {
             Some(h) => h,
@@ -2000,6 +2082,81 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// `FlatCompute`: resolves `(rec_id, local_group_id)` from `groupId.x` via
+    /// `t3`'s `end[0..64]` and `start[0..64]` tables once in the entry block.
+    fn flat_compute_ids(&mut self) -> (V, V) {
+        if let (Some(r), Some(lg)) = (self.flat_rec_id, self.flat_local_gid) {
+            return (r, lg);
+        }
+        let g = self.mesh_group_id();
+        let entry = self.s.entry;
+        let rec_id = self.s.flat_record_of_group(entry, g);
+        let h = self.s.mesh_in_handle(MESH_FLAT_TABLE as u8);
+        let two = self.s.m.i32(2);
+        let r_off = self.s.m.bin(entry, Bin::Shl, rec_id, two);
+        let start_base = self.s.m.i32(MESH_FLAT_START_OFF);
+        let start_addr = self.s.m.bin(entry, Bin::Add, start_base, r_off);
+        let start_g = self.s.raw_load_i32(entry, h, start_addr);
+        let local_g = self.s.m.bin(entry, Bin::Sub, g, start_g);
+        self.flat_rec_id = Some(rec_id);
+        self.flat_local_gid = Some(local_g);
+        (rec_id, local_g)
+    }
+
+    /// Per-run record id (`0..63`) in the entry block: from `t3` binary search
+    /// in `FlatCompute`, or from `nointerpolation uint VICTORY_REC` input in a
+    /// flattened pixel shader.
+    fn flat_record_id(&mut self) -> V {
+        if let Some(r) = self.flat_rec_id {
+            return r;
+        }
+        if self.mesh_mode == MeshMode::FlatCompute {
+            return self.flat_compute_ids().0;
+        }
+        let free = self
+            .s
+            .inputs
+            .iter()
+            .filter_map(|e| e.row)
+            .map(|r| r + 1)
+            .max()
+            .unwrap_or(0);
+        let id = self.s.inputs.len();
+        self.s.inputs.push(SigElement {
+            name: MESH_FLAT_REC_SEMANTIC.into(),
+            index: 0,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(free),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        let entry = self.s.entry;
+        let i32t = self.s.t.i32;
+        let args = [
+            self.s.m.i32(id as u32),
+            self.s.m.i32(0),
+            self.s.m.i8(0),
+            self.s.m.undef(i32t),
+        ];
+        let v = self
+            .s
+            .op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
+        self.flat_rec_id = Some(v);
+        v
+    }
+
+    /// Logical per-record group id (`local_g` under `FlatCompute`, else `mesh_group_id`).
+    fn mesh_local_group_id(&mut self) -> V {
+        if self.mesh_mode == MeshMode::FlatCompute {
+            return self.flat_compute_ids().1;
+        }
+        self.mesh_group_id()
     }
 
     /// In a program that uses title memory, the address of the root SRV or

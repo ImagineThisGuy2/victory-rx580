@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V, pred};
+use super::bitcode::{Attr, Bin, Cast, Md, Module, Ty, V, pred};
 use super::container::{self, Binding, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -32,6 +32,27 @@ pub const MEMORY_SPACE: u32 = 2;
 /// outputs) in this space, and where the vertex shader that draws it reads
 /// them back (`t0`-`t2`). (rx580: space 3, since [`MEMORY_SPACE`] took 2.)
 pub const MESH_OUT_SPACE: u32 = 3;
+/// Root SRV register `t3` in [`MESH_OUT_SPACE`] holding the per-run flat
+/// dispatch/draw table (`ei_flat=1`): `end[0..64]`, `start[0..64]`,
+/// `cs_ud[0..64][0..32]`, `gfx_ud[0..64][0..32]`.
+pub const MESH_FLAT_TABLE: u32 = 3;
+/// Max records per flattened mesh-fallback run (`ei_flat=1`).
+pub const MESH_FLAT_MAX_RECORDS: u32 = 64;
+/// Max user-data dwords per stage per record in the flat table.
+pub const MESH_FLAT_MAX_UD_DWORDS: u32 = 32;
+/// Byte offset of `end[0..64]` (exclusive group prefix sums, padded with `u32::MAX`).
+pub const MESH_FLAT_END_OFF: u32 = 0;
+/// Byte offset of `start[0..64]` (starting global group index per record).
+pub const MESH_FLAT_START_OFF: u32 = MESH_FLAT_MAX_RECORDS * 4;
+/// Byte offset of `cs_ud[0..64][0..32]` (`512 + r * 128 + idx * 4`).
+pub const MESH_FLAT_CS_UD_OFF: u32 = MESH_FLAT_START_OFF + MESH_FLAT_MAX_RECORDS * 4;
+/// Byte stride of one record's user-data slot in `cs_ud` / `gfx_ud` (128 bytes = 32 dwords).
+pub const MESH_FLAT_UD_STRIDE: u32 = MESH_FLAT_MAX_UD_DWORDS * 4;
+/// Byte offset of `gfx_ud[0..64][0..32]` (`8704 + r * 128 + idx * 4`).
+pub const MESH_FLAT_GFX_UD_OFF: u32 =
+    MESH_FLAT_CS_UD_OFF + MESH_FLAT_MAX_RECORDS * MESH_FLAT_UD_STRIDE;
+/// Unique semantic linking `flat_vertex` -> `flat_pixel` (`nointerpolation uint`).
+pub const MESH_FLAT_REC_SEMANTIC: &str = "VICTORY_REC";
 /// How far a mesh program run as compute moves its user data, immediate
 /// samplers, root views and title-memory tables (spaces 8, 9 and 10). The
 /// fallback's root signature gives them to every stage (compute sees only
@@ -118,12 +139,15 @@ pub(crate) struct Shader {
     /// The mesh program is emitted directly as a vertex shader (`ms_vs`)
     /// mapping `SV_VertexID` to `(group, lane)` in [`MESH_COMPUTE_SPACES`].
     pub mesh_as_vs: bool,
+    /// Pixel shader lowered for `ei_flat=1`: `user_data` comes from `t3` indexed
+    /// by per-triangle `VICTORY_REC` (which may differ across lanes in one wave),
+    /// so every heap handle is marked non-uniform (`NonUniformResourceIndex`).
+    pub flat_pixel: bool,
     /// Handles of the [`MESH_OUT_SPACE`] UAVs, by register.
     mesh_out: [Option<V>; 3],
-    /// Handles of `t0`-`t2` in [`MESH_OUT_SPACE`], by register: what a mesh
-    /// program run as compute wrote to `u0`-`u2`, read by the vertex shader
-    /// that draws it.
-    mesh_in: [Option<V>; 3],
+    /// Handles of `t0`-`t3` in [`MESH_OUT_SPACE`], by register: what a mesh
+    /// program run as compute wrote to `u0`-`u2`, plus `t3` (`MESH_FLAT_TABLE`).
+    mesh_in: [Option<V>; 4],
     /// A geometry shader taking triangles and emitting triangle strips of
     /// at most this many vertices (`rect`).
     pub gs: Option<u32>,
@@ -213,8 +237,9 @@ impl Shader {
             mesh: None,
             mesh_as_compute: false,
             mesh_as_vs: false,
+            flat_pixel: false,
             mesh_out: [None; 3],
-            mesh_in: [None; 3],
+            mesh_in: [None; 4],
             gs: None,
             user_data: 0,
             samplers: 0,
@@ -442,6 +467,47 @@ impl Shader {
         h
     }
 
+    /// Loads one 32-bit integer dword at byte offset `off` from raw buffer `h`.
+    pub fn raw_load_i32(&mut self, block: usize, h: V, off: V) -> V {
+        let (u, mask, al) = (self.m.undef(self.t.i32), self.m.i8(1), self.m.i32(4));
+        let r = self.op(
+            block,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.t.res_ret,
+            139,
+            &[h, off, u, mask, al],
+        );
+        let f = self.m.extract(block, r, 0);
+        self.m.cast(block, Cast::Bitcast, f, self.t.i32)
+    }
+
+    /// Unrolled 6-step binary search in `end[0..64]` at offset 0 of `t3`
+    /// (`MESH_OUT_SPACE`) for the first record `r` with `g < end[r]`.
+    /// Assumes `end[r]` is monotonic and padded with `u32::MAX` for `r >= R`.
+    pub fn flat_record_of_group(&mut self, block: usize, g: V) -> V {
+        let h = self.mesh_in_handle(MESH_FLAT_TABLE as u8);
+        let two = self.m.i32(2);
+        let mut idx = self.m.i32(0);
+        for step in [32u32, 16, 8, 4, 2, 1] {
+            let probe = if step == 1 {
+                idx
+            } else {
+                let off_el = self.m.i32(step - 1);
+                self.m.bin(block, Bin::Add, idx, off_el)
+            };
+            let byte_off = self.m.bin(block, Bin::Shl, probe, two);
+            let end_val = self.raw_load_i32(block, h, byte_off);
+            let le = self.m.cmp(block, pred::IULE, end_val, g);
+            let step_v = self.m.i32(step);
+            let next = self.m.bin(block, Bin::Add, idx, step_v);
+            idx = self.m.select(block, le, next, idx);
+        }
+        let last = self.m.i32(MESH_FLAT_MAX_RECORDS - 1);
+        let over = self.m.cmp(block, pred::IUGT, idx, last);
+        self.m.select(block, over, last, idx)
+    }
+
     /// The handle of the title-memory page table (`t0` in [`MEMORY_SPACE`],
     /// a raw buffer), made in the entry block.
     pub fn memory_handle(&mut self) -> V {
@@ -617,6 +683,7 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
+        let nonuniform = nonuniform || self.flat_pixel;
         self.nonuniform_handles += u32::from(nonuniform);
         // An index past the host's heap faults the device (a console shader
         // reads whatever memory follows its heap): the last slot instead.
@@ -793,7 +860,7 @@ impl Shader {
                     .chain(self.memory.map(|_| (MEMORY_SPACE + shift, 0)))
                     .chain(self.view_addresses.map(|_| (MEMORY_SPACE + shift, 1)))
                     .chain(self.view_marks.map(|_| (MEMORY_SPACE + shift, VIEW_MARKS)))
-                    .chain((0..3u32).filter(|&r| self.mesh_in[r as usize].is_some()).map(|r| (MESH_OUT_SPACE, r)))
+                    .chain((0..4u32).filter(|&r| self.mesh_in[r as usize].is_some()).map(|r| (MESH_OUT_SPACE, r)))
                     .collect();
                 for (n, (space, slot)) in all.into_iter().enumerate() {
                     let ops = vec![

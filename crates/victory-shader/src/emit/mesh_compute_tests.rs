@@ -1663,3 +1663,161 @@ fn direct_vs_and_index_compute_validate_and_match_fallback_render() {
         "expected shaded triangle pixels with TEXCOORD0.y == 7.0 from user_data, got {shaded}"
     );
 }
+
+/// Reference CPU mirror of `Shader::flat_record_of_group`'s unrolled 6-step
+/// binary search over `end[0..64]`, padded with `u32::MAX` for `r >= R`.
+fn flat_lookup_ref(end: &[u32; 64], g: u32) -> u32 {
+    let mut idx = 0u32;
+    for step in [32u32, 16, 8, 4, 2, 1] {
+        let probe = (idx + step - 1) as usize;
+        if end[probe] <= g {
+            idx += step;
+        }
+    }
+    idx.min(63)
+}
+
+#[test]
+fn flat_prefix_lookup_and_table_layout() {
+    assert_eq!(super::MESH_FLAT_TABLE, 3);
+    assert_eq!(super::MESH_FLAT_MAX_RECORDS, 64);
+    assert_eq!(super::MESH_FLAT_MAX_UD_DWORDS, 32);
+    assert_eq!(super::MESH_FLAT_END_OFF, 0);
+    assert_eq!(super::MESH_FLAT_START_OFF, 256);
+    assert_eq!(super::MESH_FLAT_CS_UD_OFF, 512);
+    assert_eq!(super::MESH_FLAT_UD_STRIDE, 128);
+    assert_eq!(super::MESH_FLAT_GFX_UD_OFF, 8704);
+
+    let cases: &[&[u32]] = &[
+        &[1],
+        &[5],
+        &[0, 3],
+        &[2, 0, 0, 4, 0, 1],
+        &[0, 0, 0, 1, 0],
+        &[1; 64],
+        &[
+            0, 2, 0, 1, 3, 0, 0, 2, 1, 0, 4, 0, 1, 1, 0, 2, 0, 3, 1, 0, 2, 0, 1, 5, 0, 1, 2, 0, 1,
+            0, 3, 1, 0, 2, 1, 0, 1, 0, 2, 3, 0, 1, 0, 2, 1, 0, 3, 0, 1, 2, 0, 1, 4, 0, 2, 1, 0, 1,
+            0, 2, 1, 0, 3, 2,
+        ],
+    ];
+    for groups in cases {
+        let mut end = [u32::MAX; 64];
+        let mut start = [0u32; 64];
+        let mut used = 0u32;
+        for (r, &g) in groups.iter().enumerate() {
+            start[r] = used;
+            used += g;
+            end[r] = used;
+        }
+        let mut expected_g = 0u32;
+        for (r, &count) in groups.iter().enumerate() {
+            for local in 0..count {
+                let got_r = flat_lookup_ref(&end, expected_g);
+                assert_eq!(
+                    got_r, r as u32,
+                    "groups={groups:?} global_g={expected_g} expected r={r} got {got_r}"
+                );
+                assert_eq!(expected_g - start[got_r as usize], local);
+                expected_g += 1;
+            }
+        }
+    }
+}
+
+/// Lowers `FlatCompute` + `flat_vertex_shader` + a synthetic flattened pixel
+/// shader (reading `user_data` via `VICTORY_REC` + `t3`), and validates all
+/// three DXIL containers with official `dxil.dll`.
+#[test]
+fn flat_compute_vertex_and_pixel_validate_with_dxil() {
+    let native_ms = program_with_user_data();
+    let p = ir::build(&native_ms.code, native_ms.wave64, native_ms.vgprs).expect("ir::build ms");
+    let st = structure::structure(&p).expect("structure ms");
+    let res =
+        resource::track(&p, &native_ms.layout, native_ms.stage, Some(&st)).expect("resource ms");
+    let io = io::raise(&p, &native_ms).expect("io ms");
+    let parts = lower::Parts {
+        native: &native_ms,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: outputs(),
+        prims: Vec::new(),
+        mesh_stride: 3,
+        view_marks: false,
+        mesh_as_compute: true,
+    };
+    let l_norm = lower::lower_with_mode(&parts, lower::MeshMode::Compute, false).expect("normal");
+    let mut l_flat =
+        lower::lower_with_mode(&parts, lower::MeshMode::FlatCompute, true).expect("flat compute");
+    assert_eq!(l_flat.user_data, l_norm.user_data, "user_data metadata preserved");
+    assert_eq!(program_kind(&l_flat.dxil), 5, "flat_compute must be cs_6_6");
+
+    let mut flat_vs = mesh_vs::flat_vertex_shader(&outputs(), 8, 3).expect("flat_vertex_shader");
+    assert_eq!(program_kind(&flat_vs), 1, "flat_vertex must be vs_6_6");
+
+    // Synthetic PS reading root constant s0 (user_data[0] in PS) and exporting SV_Target0 = (s0, 1, 0, 1).
+    let mut ps_w = Vec::new();
+    ps_w.push(vop1(0x001, 0, 0)); // v_mov_b32 v0, s0 (root constant dword 0)
+    ps_w.push(vop1(0x001, 1, ONE_F));
+    ps_w.push(vop1(0x001, 2, ZERO));
+    ps_w.push(vop1(0x001, 3, ONE_F));
+    ps_w.extend(exp(0, [Some(0), Some(1), Some(2), Some(3)], true)); // exp mrt0
+    ps_w.push(S_ENDPGM);
+    let native_ps = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![crate::native::RootParam {
+            slot: 0,
+            user_data: 0,
+            sgprs: 1,
+            base_register: 0,
+            table_offset_dwords: 0,
+            root: crate::native::RootType::Constants,
+        }],
+        used: Vec::new(),
+        io: StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+        code: ps_w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ps_p = ir::build(&native_ps.code, native_ps.wave64, native_ps.vgprs).expect("ir::build ps");
+    let ps_st = structure::structure(&ps_p).expect("structure ps");
+    let ps_res = resource::track(&ps_p, &native_ps.layout, native_ps.stage, Some(&ps_st))
+        .expect("resource ps");
+    let ps_io = io::raise(&ps_p, &native_ps).expect("io ps");
+    let ps_parts = lower::Parts {
+        native: &native_ps,
+        p: &ps_p,
+        st: &ps_st,
+        io: &ps_io,
+        res: &ps_res,
+        inputs: vec![element("SV_Position", 3, 4, 0)],
+        outputs: vec![element("SV_Target", 16, 0, 0)],
+        prims: Vec::new(),
+        mesh_stride: 0,
+        view_marks: false,
+        mesh_as_compute: false,
+    };
+    let l_ps_norm = lower::lower_with_mode(&ps_parts, lower::MeshMode::Native, false)
+        .expect("normal ps");
+    let mut l_ps_flat = lower::lower_with_mode(&ps_parts, lower::MeshMode::Native, true)
+        .expect("flat ps");
+    assert!(!l_ps_flat.user_data.is_empty(), "flat PS actually reads user_data");
+    assert_eq!(l_ps_flat.user_data, l_ps_norm.user_data, "flat PS keeps user_data list");
+    assert_eq!(program_kind(&l_ps_flat.dxil), 0, "flat_ps must be ps_6_6");
+
+    if let Some(dll) = validator::Validator::default_path()
+        && let Ok(mut v) = validator::Validator::load(Some(&dll))
+    {
+        v.validate(&mut l_flat.dxil).expect("flat_compute DXIL valid");
+        v.validate(&mut flat_vs).expect("flat_vertex DXIL valid");
+        v.validate(&mut l_ps_flat.dxil).expect("flat_pixel DXIL valid");
+    }
+}
