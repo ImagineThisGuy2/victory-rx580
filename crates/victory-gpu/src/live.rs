@@ -87,6 +87,10 @@ static VRAM_SHADOW_MB: AtomicU64 = AtomicU64::new(0);
 static POOL_RECLAIM: AtomicBool = AtomicBool::new(false);
 /// Reserve MiB kept free below local VRAM budget (`0` = disabled; `1` = 1024 MiB).
 static VRAM_GATE_MB: AtomicU64 = AtomicU64::new(0);
+/// Skip `Viewed::set_seen` on draw-table buffer slots (already refreshed by `readable`).
+static SKIP_DRAW_VIEWED: AtomicBool = AtomicBool::new(false);
+/// Enable per-call `mirror_diag` / `prepare_diag` QPC timers (default true; 0 cuts QPC overhead).
+static DIAG_TIMERS: AtomicBool = AtomicBool::new(true);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -239,6 +243,12 @@ pub(crate) fn init() {
             .and_then(|v| parse_mb_switch(&v, 1024))
             .unwrap_or(0);
         VRAM_GATE_MB.store(vram_gate_mb, Relaxed);
+        let skip_draw_viewed = std::env::var("VICTORY_SKIP_DRAW_VIEWED")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        SKIP_DRAW_VIEWED.store(skip_draw_viewed, Relaxed);
+        let diag_timers = std::env::var("VICTORY_DIAG_TIMERS")
+            .map_or(true, |v| parse_bool(&v).unwrap_or(true));
+        DIAG_TIMERS.store(diag_timers, Relaxed);
         let path = default_path();
         tracing::info!(path = %path.display(), "live tuning file watching");
         let _ = POLL.set(Mutex::new(PollState {
@@ -504,6 +514,16 @@ pub(crate) fn pool_reclaim() -> bool {
 pub(crate) fn vram_gate_mb() -> u64 {
     init();
     VRAM_GATE_MB.load(Relaxed)
+}
+
+pub(crate) fn skip_draw_viewed() -> bool {
+    init();
+    SKIP_DRAW_VIEWED.load(Relaxed)
+}
+
+pub(crate) fn diag_timers() -> bool {
+    init();
+    DIAG_TIMERS.load(Relaxed)
 }
 
 /// Consumes a pending live screenshot request and returns `(name, fallback_dir)`.
@@ -988,6 +1008,26 @@ fn apply_text(text: &str) -> bool {
                     }
                 } else {
                     tracing::warn!(value = val, "live: invalid vram_gate ignored (0|1|<MB>)");
+                }
+            }
+            "skip_draw_viewed" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = SKIP_DRAW_VIEWED.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: skip_draw_viewed={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid skip_draw_viewed ignored");
+                }
+            }
+            "diag_timers" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = DIAG_TIMERS.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: diag_timers={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid diag_timers ignored");
                 }
             }
             "shot" => {

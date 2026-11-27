@@ -1604,7 +1604,9 @@ impl HostHeap {
             return Some((view, Prepared::None, key));
         }
         #[cfg(feature = "diagnostics")]
-        let t_va = for_draw.then(std::time::Instant::now);
+        let timed = for_draw && crate::live::diag_timers();
+        #[cfg(feature = "diagnostics")]
+        let t_va = timed.then(std::time::Instant::now);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         #[cfg(feature = "diagnostics")]
         if let Some(t) = t_va {
@@ -1655,7 +1657,7 @@ impl HostHeap {
         // `viewed.set_seen`, and the caller's `readable` (no double `exact()`
         // arena alloc/free, no double slot lock).
         #[cfg(feature = "diagnostics")]
-        let t_prep = for_draw.then(std::time::Instant::now);
+        let t_prep = timed.then(std::time::Instant::now);
         let prepared = if !later {
             prepare(&view, for_draw)
         } else {
@@ -1712,7 +1714,7 @@ impl HostHeap {
         }
         self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "diagnostics")]
-        let t_make = for_draw.then(std::time::Instant::now);
+        let t_make = timed.then(std::time::Instant::now);
         let (kept, mark) = if later || hold_neutral {
             (None, None)
         } else {
@@ -1736,12 +1738,19 @@ impl HostHeap {
         }
         let kept_ok = kept.is_some();
         #[cfg(feature = "diagnostics")]
-        let t_viewed = for_draw.then(std::time::Instant::now);
+        let t_viewed = timed.then(std::time::Instant::now);
         if !self.sampler {
-            // Register `hold_neutral` as made in `viewed` so `bindless::uploads`
-            // uploads it on the next submission, then `flush_shown` flips it.
-            let seen = seen_from_prepared(&view, &prepared, kept_ok || hold_neutral);
-            self.viewed.set_seen(index, seen);
+            #[cfg(feature = "diagnostics")]
+            let skip_viewed =
+                for_draw && matches!(prepared, Prepared::Buffer(..)) && crate::live::skip_draw_viewed();
+            #[cfg(not(feature = "diagnostics"))]
+            let skip_viewed = false;
+            if !skip_viewed {
+                // Register `hold_neutral` as made in `viewed` so `bindless::uploads`
+                // uploads it on the next submission, then `flush_shown` flips it.
+                let seen = seen_from_prepared(&view, &prepared, kept_ok || hold_neutral);
+                self.viewed.set_seen(index, seen);
+            }
         }
         #[cfg(feature = "diagnostics")]
         if let Some(t) = t_viewed {
@@ -1750,7 +1759,7 @@ impl HostHeap {
         let kept_res = kept.flatten();
         let has_kept = kept_res.is_some();
         #[cfg(feature = "diagnostics")]
-        let t_keep = for_draw.then(std::time::Instant::now);
+        let t_keep = timed.then(std::time::Instant::now);
         self.keep(index, kept_res);
         #[cfg(feature = "diagnostics")]
         if let Some(t) = t_keep {
@@ -2895,7 +2904,7 @@ struct PrepBufCache {
     map: std::collections::HashMap<(u64, u64, u64), CachedBuf>,
 }
 
-const PREP_BUF_CACHE_MAX: usize = 1024;
+const PREP_BUF_CACHE_MAX: usize = 8192;
 
 thread_local! {
     static PREP_BUF_CACHE: std::cell::RefCell<PrepBufCache> = std::cell::RefCell::new(PrepBufCache {
@@ -2967,7 +2976,7 @@ fn prepare(view: &View, for_draw: bool) -> Prepared {
     #[cfg(test)]
     tests::while_preparing();
     #[cfg(feature = "diagnostics")]
-    let t0 = for_draw.then(std::time::Instant::now);
+    let t0 = (for_draw && crate::live::diag_timers()).then(std::time::Instant::now);
     match view {
         &View::Constant(address, size) => {
             let res = if let Some((shadow, own)) =
