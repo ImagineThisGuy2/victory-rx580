@@ -5536,6 +5536,27 @@ impl Meter {
                         fl_fb as f64 / copy_frames,
                     );
                 }
+                let fs = crate::draw::take_ei_flat_sort_log();
+                if crate::live::ei_flat_sort() > 0 || fs.runs_before > 0 {
+                    tracing::info!(
+                        "ei_flat_sort (mode={}): runs {:.0} -> {:.0}/f ({:.2} recs/flat_EI), recs64 {:.0}/f | \
+                         kept: blend {:.0}, depth {:.0} (le {:.0}, ro_eq {:.0}), stencil {:.0}, uav {:.0}, query {:.0}, rt {:.0}, notflat {:.0}",
+                        crate::live::ei_flat_sort(),
+                        fs.runs_before as f64 / copy_frames,
+                        fs.runs_after as f64 / copy_frames,
+                        if fs.flat_runs > 0 { fs.flat_recs as f64 / fs.flat_runs as f64 } else { 0.0 },
+                        fs.recs64_breaks as f64 / copy_frames,
+                        fs.kept_blend as f64 / copy_frames,
+                        fs.kept_depth as f64 / copy_frames,
+                        fs.kept_depth_le as f64 / copy_frames,
+                        fs.kept_depth_ro_eq as f64 / copy_frames,
+                        fs.kept_stencil as f64 / copy_frames,
+                        fs.kept_uav as f64 / copy_frames,
+                        fs.kept_query as f64 / copy_frames,
+                        fs.kept_rt as f64 / copy_frames,
+                        fs.kept_notflat as f64 / copy_frames,
+                    );
+                }
                 let ef = crate::draw::take_ei_flat_log();
                 if ef.runs > 0 {
                     let rf = ef.runs as f64;

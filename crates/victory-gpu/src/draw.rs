@@ -104,6 +104,9 @@ pub(crate) struct State {
     /// Active clamped indirect argument window (`VICTORY_INDIRECT_WINDOW=1` /
     /// live `indirect_window=1`, default off).
     window: Option<IndirectWindow>,
+    /// Incremented on every `BeginQuery`/`EndQuery` so `ei_flat_sort` never
+    /// reorders draws across a query boundary.
+    query_epoch: u64,
 }
 
 /// A window of consecutive indirect draw records clamped in one pass.
@@ -179,6 +182,8 @@ struct BatchedMesh {
     /// made with, set again before its draw so state changes need not end
     /// the batch.
     state: ItemState,
+    /// Query epoch when this draw was recorded (`ei_flat_sort` query fence).
+    query_epoch: u64,
 }
 
 /// Viewports, scissors, blend factor and stencil reference of a batched call.
@@ -872,6 +877,207 @@ fn ei_flat_mode() -> u32 {
     }
 }
 
+fn ei_flat_sort_mode() -> u32 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::ei_flat_sort()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            std::env::var("VICTORY_EI_FLAT_SORT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+        })
+    }
+}
+
+/// Per-present overlay counters for `ei_flat_sort`: `[runs_before, runs_after]`.
+static EI_FLAT_SORT_BOX: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Per-5s log counters for `ei_flat_sort`.
+static EI_FLAT_SORT_LOG: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct EiFlatSortLog {
+    pub(crate) runs_before: u64,
+    pub(crate) runs_after: u64,
+    pub(crate) flat_runs: u64,
+    pub(crate) flat_recs: u64,
+    pub(crate) kept_blend: u64,
+    pub(crate) kept_depth: u64,
+    pub(crate) kept_depth_le: u64,
+    pub(crate) kept_depth_ro_eq: u64,
+    pub(crate) kept_stencil: u64,
+    pub(crate) kept_uav: u64,
+    pub(crate) kept_query: u64,
+    pub(crate) kept_rt: u64,
+    pub(crate) kept_notflat: u64,
+    pub(crate) recs64_breaks: u64,
+}
+
+pub(crate) fn take_ei_flat_sort_box() -> (u64, u64) {
+    (
+        EI_FLAT_SORT_BOX[0].swap(0, Ordering::Relaxed),
+        EI_FLAT_SORT_BOX[1].swap(0, Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn take_ei_flat_sort_log() -> EiFlatSortLog {
+    let take = |i: usize| EI_FLAT_SORT_LOG[i].swap(0, Ordering::Relaxed);
+    EiFlatSortLog {
+        runs_before: take(0),
+        runs_after: take(1),
+        flat_runs: take(2),
+        flat_recs: take(3),
+        kept_blend: take(4),
+        kept_depth: take(5),
+        kept_depth_le: take(6),
+        kept_depth_ro_eq: take(7),
+        kept_stencil: take(8),
+        kept_uav: take(9),
+        kept_query: take(10),
+        kept_rt: take(11),
+        kept_notflat: take(12),
+        recs64_breaks: take(13),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SortItemMeta {
+    pipeline: usize,
+    heaps: [usize; 2],
+    flat_ready: bool,
+    sort_block: u8,
+    rt_sig: (u32, i32),
+    query_epoch: u64,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct SortReorderCounts {
+    kept_blend: u64,
+    kept_depth: u64,
+    kept_depth_le: u64,
+    kept_depth_ro_eq: u64,
+    kept_stencil: u64,
+    kept_uav: u64,
+    kept_query: u64,
+    kept_rt: u64,
+    kept_notflat: u64,
+}
+
+/// Computes a provably order-preserving index permutation for `items` under
+/// `ei_flat_sort`: contiguous runs of order-independent, flat-ready items
+/// sharing the same query epoch and RT signature are stably bucketed by
+/// `(pipeline, heaps, state)` in first-seen order, while any order-dependent
+/// or non-flat item stays in place as a full ordering fence.
+fn reorder_batch_indices<T>(
+    items: &[T],
+    meta_of: impl Fn(&T) -> SortItemMeta,
+    state_eq: impl Fn(&T, &T) -> bool,
+    mode: u32,
+    per_item_state: bool,
+) -> (Vec<usize>, SortReorderCounts) {
+    use crate::pipeline::host::{
+        SORT_BLOCK_BLEND, SORT_BLOCK_DEPTH, SORT_BLOCK_DEPTH_EQ_RO, SORT_BLOCK_DEPTH_LE,
+        SORT_BLOCK_STENCIL, SORT_BLOCK_UAV,
+    };
+    let active_mask = if mode >= 2 {
+        SORT_BLOCK_BLEND | SORT_BLOCK_DEPTH | SORT_BLOCK_STENCIL | SORT_BLOCK_UAV
+    } else {
+        SORT_BLOCK_BLEND
+            | SORT_BLOCK_DEPTH
+            | SORT_BLOCK_STENCIL
+            | SORT_BLOCK_UAV
+            | SORT_BLOCK_DEPTH_LE
+            | SORT_BLOCK_DEPTH_EQ_RO
+    };
+    let metas: Vec<SortItemMeta> = items.iter().map(&meta_of).collect();
+    let mut out = Vec::with_capacity(items.len());
+    let mut seg: Vec<usize> = Vec::new();
+    let mut seg_query = 0u64;
+    let mut seg_rt = (0u32, 0i32);
+    let mut counts = SortReorderCounts::default();
+
+    let flush_seg = |seg: &mut Vec<usize>, out: &mut Vec<usize>| {
+        if seg.len() <= 1 {
+            out.append(seg);
+            return;
+        }
+        let mut buckets: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut by_key: std::collections::HashMap<(usize, [usize; 2]), Vec<usize>> =
+            std::collections::HashMap::new();
+        for &idx in seg.iter() {
+            let m = metas[idx];
+            let key = (m.pipeline, m.heaps);
+            let slot = by_key.entry(key).or_default();
+            let found = if per_item_state {
+                slot.iter()
+                    .copied()
+                    .find(|&b| state_eq(&items[buckets[b].0], &items[idx]))
+            } else {
+                slot.first().copied()
+            };
+            if let Some(b) = found {
+                buckets[b].1.push(idx);
+            } else {
+                let b = buckets.len();
+                buckets.push((idx, vec![idx]));
+                slot.push(b);
+            }
+        }
+        for (_, mut idxs) in buckets {
+            out.append(&mut idxs);
+        }
+        seg.clear();
+    };
+
+    for (i, &m) in metas.iter().enumerate() {
+        if !m.flat_ready {
+            flush_seg(&mut seg, &mut out);
+            out.push(i);
+            counts.kept_notflat += 1;
+            continue;
+        }
+        let blocked = m.sort_block & active_mask;
+        if blocked != 0 {
+            flush_seg(&mut seg, &mut out);
+            out.push(i);
+            if blocked & SORT_BLOCK_BLEND != 0 {
+                counts.kept_blend += 1;
+            } else if blocked & SORT_BLOCK_UAV != 0 {
+                counts.kept_uav += 1;
+            } else if blocked & SORT_BLOCK_STENCIL != 0 {
+                counts.kept_stencil += 1;
+            } else if blocked & SORT_BLOCK_DEPTH != 0 {
+                counts.kept_depth += 1;
+            } else if blocked & SORT_BLOCK_DEPTH_LE != 0 {
+                counts.kept_depth_le += 1;
+            } else if blocked & SORT_BLOCK_DEPTH_EQ_RO != 0 {
+                counts.kept_depth_ro_eq += 1;
+            }
+            continue;
+        }
+        if !seg.is_empty() {
+            if m.query_epoch != seg_query {
+                flush_seg(&mut seg, &mut out);
+                counts.kept_query += 1;
+            } else if m.rt_sig != seg_rt {
+                flush_seg(&mut seg, &mut out);
+                counts.kept_rt += 1;
+            }
+        }
+        if seg.is_empty() {
+            seg_query = m.query_epoch;
+            seg_rt = m.rt_sig;
+        }
+        seg.push(i);
+    }
+    flush_seg(&mut seg, &mut out);
+    (out, counts)
+}
+
 /// Per-present `ei_flat=1` runtime counters for the overlay box: `[flat_runs, flat_recs, fb_recs]`.
 static EI_FLAT_RUN_BOX: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 /// Per-5s `ei_flat=1` runtime counters for `run.log`: `[flat_runs, flat_recs, fb_recs]`.
@@ -1226,6 +1432,12 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+    }
+
+    /// Marks a `BeginQuery`/`EndQuery` boundary on this list so `ei_flat_sort`
+    /// never reorders mesh-fallback draws across it.
+    pub(crate) fn note_query(&mut self) {
+        self.query_epoch = self.query_epoch.wrapping_add(1);
     }
 
     /// Fixed-function state, straight onto the host list (and kept for the
@@ -2734,6 +2946,8 @@ impl State {
             };
             let cap = if async_mesh_on() {
                 batch_max.max(64) as usize
+            } else if ei_flat_sort_mode() > 0 {
+                batch_max.max(512) as usize
             } else {
                 batch_max.max(256) as usize
             };
@@ -2763,6 +2977,7 @@ impl State {
                 data: None,
                 commands: None,
                 state: ItemState::of(&self.fixed),
+                query_epoch: self.query_epoch,
             });
             return Some(true);
         }
@@ -2865,6 +3080,7 @@ impl State {
             data: Some(data),
             commands: Some(commands),
             state: ItemState::of(&self.fixed),
+            query_epoch: self.query_epoch,
         });
         Some(true)
     }
@@ -2894,6 +3110,8 @@ impl State {
         };
         let cap = if async_mesh_on() {
             batch_max.max(64) as usize
+        } else if ei_flat_sort_mode() > 0 {
+            batch_max.max(512) as usize
         } else {
             batch_max.max(256) as usize
         };
@@ -2919,6 +3137,7 @@ impl State {
             data: None,
             commands: None,
             state: ItemState::of(&self.fixed),
+            query_epoch: self.query_epoch,
         });
         Some(true)
     }
@@ -3221,7 +3440,7 @@ impl State {
         unsafe { l.ResourceBarrier(&restore) };
     }
 
-    fn flush_mesh_batch_merged(&mut self, list: &HostList, batch: Vec<BatchedMesh>) {
+    fn flush_mesh_batch_merged(&mut self, list: &HostList, mut batch: Vec<BatchedMesh>) {
         use crate::mesh_indirect::{
             COMPUTE_STRIDE, DRAW_INDEXED_STRIDE, MAX_MERGE_BUFS, MAX_MERGE_RECORDS,
         };
@@ -3235,21 +3454,10 @@ impl State {
         let want_flat = ei_flat_mode() > 0
             && crate::mesh_indirect::convert_flat().is_some()
             && crate::mesh_indirect::flat_signatures().is_some();
+        let sort_mode = if want_flat { ei_flat_sort_mode() } else { 0 };
         let per_item_state = batch_state();
         let total_calls = batch.len() as u64;
         let direct_calls = batch.iter().filter(|it| it.direct_groups.is_some()).count() as u64;
-
-        // Count consecutive same-(pipeline, heaps, state) runs for diagnostics.
-        let mut pipe_runs = 0u64;
-        for (i, it) in batch.iter().enumerate() {
-            if i == 0
-                || it.pipeline != batch[i - 1].pipeline
-                || it.heaps != batch[i - 1].heaps
-                || (per_item_state && it.state != batch[i - 1].state)
-            {
-                pipe_runs += 1;
-            }
-        }
 
         let try_add_bufs = |slots: &[(usize, u64)],
                             ab: Option<&ID3D12Resource>,
@@ -3269,7 +3477,120 @@ impl State {
             Some(out)
         };
 
+        let mut sort_runs_before = 0u64;
+        let mut sort_counts = SortReorderCounts::default();
+        if sort_mode > 0 {
+            // Count how many runs the unsorted batch would have produced, using
+            // the exact same merge criteria as the run builder below.
+            let mut last_idx: Option<usize> = None;
+            let mut last_recs = 0u32;
+            let mut last_dir = 0u32;
+            let mut last_slots: Vec<(usize, u64)> = Vec::new();
+            for (idx, item) in batch.iter().enumerate() {
+                let Some(p) = crate::pipeline::host_pipeline(item.pipeline as This) else {
+                    continue;
+                };
+                let Some(f) = &p.fallback else { continue };
+                let flat_ready = !f.expanded && f.flat_pipeline().is_some();
+                let merged = if let Some(prev_idx) = last_idx {
+                    let prev = &batch[prev_idx];
+                    let same_pipe = item.pipeline == prev.pipeline
+                        && item.heaps == prev.heaps
+                        && (!per_item_state || item.state == prev.state);
+                    let fits_rec = (last_recs + item.records) as usize <= MAX_MERGE_RECORDS;
+                    let fits_dir =
+                        last_dir + item.direct_groups.unwrap_or(0) <= item.regions.capacity;
+                    if same_pipe && fits_rec && fits_dir {
+                        let same_gfx = item.graphics == prev.graphics;
+                        let roots_ok = same_gfx
+                            || ((flat_ready || (mode >= 2 && can_merge_ud_pipeline(p, f)))
+                                && same_non_ud_roots(p, &prev.graphics, &item.graphics));
+                        if roots_ok {
+                            try_add_bufs(
+                                &last_slots,
+                                item.args_buf.as_ref(),
+                                item.count_buf.as_ref(),
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(new_slots) = merged {
+                    last_recs += item.records;
+                    last_dir += item.direct_groups.unwrap_or(0);
+                    last_slots = new_slots;
+                    last_idx = Some(idx);
+                } else {
+                    sort_runs_before += 1;
+                    last_recs = item.records;
+                    last_dir = item.direct_groups.unwrap_or(0);
+                    last_slots = try_add_bufs(
+                        &[],
+                        item.args_buf.as_ref(),
+                        item.count_buf.as_ref(),
+                    )
+                    .unwrap_or_default();
+                    last_idx = Some(idx);
+                }
+            }
+
+            let (order, counts) = reorder_batch_indices(
+                &batch,
+                |it| {
+                    let Some(p) = crate::pipeline::host_pipeline(it.pipeline as This) else {
+                        return SortItemMeta {
+                            pipeline: it.pipeline,
+                            heaps: it.heaps,
+                            flat_ready: false,
+                            sort_block: 0,
+                            rt_sig: (0, 0),
+                            query_epoch: it.query_epoch,
+                        };
+                    };
+                    let flat_ready = p
+                        .fallback
+                        .as_ref()
+                        .is_some_and(|f| !f.expanded && f.flat_pipeline().is_some());
+                    SortItemMeta {
+                        pipeline: it.pipeline,
+                        heaps: it.heaps,
+                        flat_ready,
+                        sort_block: p.sort_block,
+                        rt_sig: p.rt_sig,
+                        query_epoch: it.query_epoch,
+                    }
+                },
+                |a, b| a.state == b.state,
+                sort_mode,
+                per_item_state,
+            );
+            sort_counts = counts;
+            let mut slots: Vec<Option<BatchedMesh>> = batch.into_iter().map(Some).collect();
+            batch = order
+                .into_iter()
+                .map(|i| slots[i].take().expect("valid batch permutation"))
+                .collect();
+        }
+
+        // Count consecutive same-(pipeline, heaps, state) runs for diagnostics.
+        let mut pipe_runs = 0u64;
+        for (i, it) in batch.iter().enumerate() {
+            if i == 0
+                || it.pipeline != batch[i - 1].pipeline
+                || it.heaps != batch[i - 1].heaps
+                || (per_item_state && it.state != batch[i - 1].state)
+            {
+                pipe_runs += 1;
+            }
+        }
+
         let mut runs: Vec<MergeRun> = Vec::new();
+        let mut recs64_breaks = 0u64;
         for item in batch {
             let Some(p) = crate::pipeline::host_pipeline(item.pipeline as This) else {
                 continue;
@@ -3285,18 +3606,25 @@ impl State {
                 let fits_rec = (last.total_records + item.records) as usize <= MAX_MERGE_RECORDS;
                 let fits_dir =
                     last.direct_groups_sum + item.direct_groups.unwrap_or(0) <= item.regions.capacity;
-                if same_pipe && fits_rec && fits_dir {
+                if same_pipe && fits_dir {
                     let same_gfx = item.graphics == prev.graphics;
                     let roots_ok = same_gfx
                         || ((flat_ready || (mode >= 2 && can_merge_ud_pipeline(p, f)))
                             && same_non_ud_roots(p, &prev.graphics, &item.graphics));
                     if roots_ok {
-                        try_add_bufs(
+                        let added = try_add_bufs(
                             &last.buf_slots,
                             item.args_buf.as_ref(),
                             item.count_buf.as_ref(),
-                        )
-                        .map(|slots| (same_gfx, slots))
+                        );
+                        if fits_rec {
+                            added.map(|slots| (same_gfx, slots))
+                        } else {
+                            if added.is_some() {
+                                recs64_breaks += 1;
+                            }
+                            None
+                        }
                     } else {
                         None
                     }
@@ -3421,6 +3749,24 @@ impl State {
             EI_FLAT_RUN_LOG[0].fetch_add(flat_runs, Ordering::Relaxed);
             EI_FLAT_RUN_LOG[1].fetch_add(flat_recs, Ordering::Relaxed);
             EI_FLAT_RUN_LOG[2].fetch_add(flat_fb_recs, Ordering::Relaxed);
+        }
+        if sort_mode > 0 {
+            EI_FLAT_SORT_BOX[0].fetch_add(sort_runs_before, Ordering::Relaxed);
+            EI_FLAT_SORT_BOX[1].fetch_add(merged_eis, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[0].fetch_add(sort_runs_before, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[1].fetch_add(merged_eis, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[2].fetch_add(flat_runs, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[3].fetch_add(flat_recs, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[4].fetch_add(sort_counts.kept_blend, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[5].fetch_add(sort_counts.kept_depth, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[6].fetch_add(sort_counts.kept_depth_le, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[7].fetch_add(sort_counts.kept_depth_ro_eq, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[8].fetch_add(sort_counts.kept_stencil, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[9].fetch_add(sort_counts.kept_uav, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[10].fetch_add(sort_counts.kept_query, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[11].fetch_add(sort_counts.kept_rt, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[12].fetch_add(sort_counts.kept_notflat, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[13].fetch_add(recs64_breaks, Ordering::Relaxed);
         }
         if want_ms_vs {
             MS_VS_BOX[0].fetch_add(vs_calls, Ordering::Relaxed);
@@ -7524,5 +7870,104 @@ mod ei_flat_census_tests {
         assert_eq!(c.batch_pipe_runs, 3);
         assert_eq!(c.batch_unique_pipes, 2);
         assert_eq!((c.cs_ud_max_dw, c.gfx_ud_max_dw), (4, 4));
+    }
+}
+
+#[cfg(test)]
+mod ei_flat_sort_tests {
+    use super::*;
+    use crate::pipeline::host::{
+        SORT_BLOCK_BLEND, SORT_BLOCK_DEPTH_EQ_RO, SORT_BLOCK_DEPTH_LE, SORT_BLOCK_UAV,
+    };
+
+    #[derive(Clone, Copy)]
+    struct TestItem {
+        meta: SortItemMeta,
+        state: u32,
+    }
+
+    fn item(pipe: usize, block: u8, q: u64, rt: (u32, i32), flat: bool, st: u32) -> TestItem {
+        TestItem {
+            meta: SortItemMeta {
+                pipeline: pipe,
+                heaps: [1, 2],
+                flat_ready: flat,
+                sort_block: block,
+                rt_sig: rt,
+                query_epoch: q,
+            },
+            state: st,
+        }
+    }
+
+    #[test]
+    fn reorder_merges_interleaved_and_respects_fences() {
+        let rt0 = (3, 40);
+        let rt1 = (1, 40);
+
+        // 1. Pure interleaved opaque [A0, B1, A2, B3] -> [A0, A2, B1, B3].
+        let items = [
+            item(10, 0, 0, rt0, true, 0),
+            item(20, 0, 0, rt0, true, 0),
+            item(10, 0, 0, rt0, true, 0),
+            item(20, 0, 0, rt0, true, 0),
+        ];
+        let (ord, c) = reorder_batch_indices(&items, |x| x.meta, |a, b| a.state == b.state, 1, true);
+        assert_eq!(ord, vec![0, 2, 1, 3]);
+        assert_eq!(c, SortReorderCounts::default());
+
+        // 2. Blend and UAV stay in place as full ordering fences.
+        let items = [
+            item(10, 0, 0, rt0, true, 0),
+            item(20, 0, 0, rt0, true, 0),
+            item(10, 0, 0, rt0, true, 0),
+            item(30, SORT_BLOCK_BLEND, 0, rt0, true, 0),
+            item(20, 0, 0, rt0, true, 0),
+            item(10, SORT_BLOCK_UAV, 0, rt0, true, 0),
+            item(20, 0, 0, rt0, true, 0),
+        ];
+        let (ord, c) = reorder_batch_indices(&items, |x| x.meta, |a, b| a.state == b.state, 1, true);
+        assert_eq!(ord, vec![0, 2, 1, 3, 4, 5, 6]);
+        assert_eq!((c.kept_blend, c.kept_uav), (1, 1));
+
+        // 3. Query epoch and RT signature act as segment fences; notflat stays in place.
+        let items = [
+            item(10, 0, 0, rt0, false, 0),
+            item(10, 0, 0, rt0, true, 0),
+            item(20, 0, 0, rt0, true, 0),
+            item(10, 0, 1, rt0, true, 0),
+            item(20, 0, 1, rt1, true, 0),
+            item(10, 0, 1, rt1, true, 0),
+            item(20, 0, 1, rt1, true, 0),
+        ];
+        let (ord, c) = reorder_batch_indices(&items, |x| x.meta, |a, b| a.state == b.state, 1, true);
+        assert_eq!(ord, vec![0, 1, 2, 3, 4, 6, 5]);
+        assert_eq!((c.kept_notflat, c.kept_query, c.kept_rt), (1, 1, 1));
+
+        // 4. Mode 1 fences LE and RO_EQ; Mode 2 reorders and merges across them.
+        let items = [
+            item(10, SORT_BLOCK_DEPTH_LE, 0, rt0, true, 0),
+            item(20, SORT_BLOCK_DEPTH_EQ_RO, 0, rt0, true, 0),
+            item(10, SORT_BLOCK_DEPTH_LE, 0, rt0, true, 0),
+            item(20, SORT_BLOCK_DEPTH_EQ_RO, 0, rt0, true, 0),
+        ];
+        let (ord1, c1) = reorder_batch_indices(&items, |x| x.meta, |a, b| a.state == b.state, 1, true);
+        assert_eq!(ord1, vec![0, 1, 2, 3]);
+        assert_eq!((c1.kept_depth_le, c1.kept_depth_ro_eq), (2, 2));
+        let (ord2, c2) = reorder_batch_indices(&items, |x| x.meta, |a, b| a.state == b.state, 2, true);
+        assert_eq!(ord2, vec![0, 2, 1, 3]);
+        assert_eq!((c2.kept_depth_le, c2.kept_depth_ro_eq), (0, 0));
+
+        // 5. Per-item state splits buckets when enabled, ignores when disabled.
+        let items = [
+            item(10, 0, 0, rt0, true, 1),
+            item(20, 0, 0, rt0, true, 1),
+            item(10, 0, 0, rt0, true, 2),
+            item(10, 0, 0, rt0, true, 1),
+        ];
+        let (ord_st, _) = reorder_batch_indices(&items, |x| x.meta, |a, b| a.state == b.state, 1, true);
+        assert_eq!(ord_st, vec![0, 3, 1, 2]);
+        let (ord_nost, _) = reorder_batch_indices(&items, |x| x.meta, |a, b| a.state == b.state, 1, false);
+        assert_eq!(ord_nost, vec![0, 2, 3, 1]);
     }
 }

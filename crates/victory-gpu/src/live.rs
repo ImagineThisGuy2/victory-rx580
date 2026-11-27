@@ -103,6 +103,9 @@ static MESH_POOL_MB: AtomicU64 = AtomicU64::new(0);
 static EI_MERGE: AtomicU32 = AtomicU32::new(0);
 /// Flatten mesh-fallback runs into one compute + one draw per run (`ei_flat`: 0 off, 1 flatten).
 static EI_FLAT: AtomicU32 = AtomicU32::new(0);
+/// Reorder provably order-independent runs inside a mesh-fallback batch to merge
+/// interleaved same-pipeline draws (`ei_flat_sort`: 0 off, 1 strict, 2 +LE/GE/prepass-EQ).
+static EI_FLAT_SORT: AtomicU32 = AtomicU32::new(0);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -283,6 +286,11 @@ pub(crate) fn init() {
             .and_then(|v| parse_ei_flat(&v))
             .unwrap_or(0);
         EI_FLAT.store(ei_flat, Relaxed);
+        let ei_flat_sort = std::env::var("VICTORY_EI_FLAT_SORT")
+            .ok()
+            .and_then(|v| parse_ei_flat_sort(&v))
+            .unwrap_or(0);
+        EI_FLAT_SORT.store(ei_flat_sort, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -574,6 +582,11 @@ pub(crate) fn ei_merge() -> u32 {
 pub(crate) fn ei_flat() -> u32 {
     init();
     EI_FLAT.load(Relaxed)
+}
+
+pub(crate) fn ei_flat_sort() -> u32 {
+    init();
+    EI_FLAT_SORT.load(Relaxed)
 }
 
 pub(crate) fn async_mesh() -> bool {
@@ -1142,6 +1155,16 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid ei_flat ignored (0|1)");
                 }
             }
+            "ei_flat_sort" => {
+                if let Some(next) = parse_ei_flat_sort(val) {
+                    let prev = EI_FLAT_SORT.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: ei_flat_sort={next} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid ei_flat_sort ignored (0|1|2)");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -1368,6 +1391,15 @@ fn parse_ei_flat(s: &str) -> Option<u32> {
     }
 }
 
+fn parse_ei_flat_sort(s: &str) -> Option<u32> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0),
+        "1" | "on" | "true" | "yes" | "strict" => Some(1),
+        "2" | "all" | "le" | "relaxed" => Some(2),
+        _ => None,
+    }
+}
+
 pub(crate) fn parse_mirror_fast(s: &str) -> Option<u32> {
     match s.trim().to_ascii_lowercase().as_str() {
         "0" | "off" | "false" | "no" | "none" => Some(0),
@@ -1475,10 +1507,14 @@ mod tests {
         assert_eq!(parse_mesh_batch("99"), None);
 
         assert_eq!(ei_flat(), 0);
-        apply_text("ei_flat=1\n");
+        apply_text("ei_flat=1\nei_flat_sort=1\n");
         assert_eq!(ei_flat(), 1);
-        apply_text("ei_flat=0\n");
+        assert_eq!(ei_flat_sort(), 1);
+        apply_text("ei_flat_sort=2\n");
+        assert_eq!(ei_flat_sort(), 2);
+        apply_text("ei_flat=0\nei_flat_sort=0\n");
         assert_eq!(ei_flat(), 0);
+        assert_eq!(ei_flat_sort(), 0);
 
         apply_text(
             "safe_copy=1\nsync_in_place=1\njoin_barriers=1\nasync_submit=1\nskip_draw_tables=1\none_flight=1\npresent_queue=1\nindirect_clamp=0\nindirect_window=1\nthin=1\n",

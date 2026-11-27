@@ -23,7 +23,7 @@ const SLOTS: [(&str, &[&str]); 9] = [
     ("mesh_pool_mb", &["8", "16", "32", "64"]),
     ("mirror_fast", &["0", "heaps"]),
     ("ei_merge", &["0", "1"]),
-    ("async_mesh", &["0", "1"]),
+    ("ei_flat_sort", &["0", "1", "2"]),
     ("ei_flat", &["0", "1"]),
     ("async_submit", &["0", "1"]),
     ("gpu_timing", &["0", "1"]),
@@ -427,15 +427,27 @@ fn lines() -> Vec<Vec<(String, u32)>> {
     }
     {
         let mode = crate::live::ei_flat();
+        let sort = crate::live::ei_flat_sort();
         let (runs, recs, d_cs, d_gfx, gfx_sub) = crate::draw::take_ei_flat_box();
         let (f_runs, f_recs, fb_recs) = crate::draw::take_ei_flat_run_box();
+        let (s_before, s_after) = crate::draw::take_ei_flat_sort_box();
         let making = crate::pipeline::host::flat_making();
         if mode > 0 || f_runs > 0 || making > 0 {
             let mut row = vec![
-                (format!("ei_flat({mode}): "), CYAN),
+                (
+                    if sort > 0 {
+                        format!("ei_flat({mode}) s{sort}: ")
+                    } else {
+                        format!("ei_flat({mode}): ")
+                    },
+                    CYAN,
+                ),
                 (format!("{f_recs}->{f_runs}r "), GREEN),
                 (format!("({fb_recs}fb)"), WHITE),
             ];
+            if s_before > 0 {
+                row.push((format!(" [{s_before}->{s_after}]"), GRAY));
+            }
             if making > 0 {
                 row.push((format!(" m{making}"), YELLOW));
             }

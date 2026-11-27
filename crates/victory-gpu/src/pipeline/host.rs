@@ -931,6 +931,78 @@ impl MeshFallback {
     }
 }
 
+/// (rx580-main-fps, `ei_flat_sort`) Bitflags describing why a graphics pipeline
+/// cannot be freely reordered relative to neighboring draws inside a batch.
+pub(crate) const SORT_BLOCK_BLEND: u8 = 1 << 0;
+pub(crate) const SORT_BLOCK_DEPTH: u8 = 1 << 1;
+pub(crate) const SORT_BLOCK_STENCIL: u8 = 1 << 2;
+pub(crate) const SORT_BLOCK_UAV: u8 = 1 << 3;
+/// `DepthWriteMask == ALL` with `LESS_EQUAL` or `GREATER_EQUAL`: blocked in
+/// strict mode (`ei_flat_sort=1`), allowed in relaxed mode (`ei_flat_sort=2`).
+pub(crate) const SORT_BLOCK_DEPTH_LE: u8 = 1 << 4;
+/// `DepthWriteMask == ZERO` with `EQUAL` (Z-prepass-tested opaque pass):
+/// blocked in strict mode (`ei_flat_sort=1`), allowed in relaxed mode (`ei_flat_sort=2`).
+pub(crate) const SORT_BLOCK_DEPTH_EQ_RO: u8 = 1 << 5;
+
+/// Classifies a graphics pipeline's order-independence blockers for `ei_flat_sort`.
+/// Returns `0` iff the pipeline is strictly order-independent (opaque, depth-enabled
+/// with strict `LESS`/`GREATER` + depth-write, safe stencil, no UAV/ROV side effects).
+pub(crate) fn classify_sort_block(g: &GraphicsState, has_uav_or_rov: bool) -> u8 {
+    let mut flags = 0u8;
+    // 1. Blending / logic ops on any active color render target.
+    if g.targets.NumRenderTargets > 0 {
+        let n = if g.blend.IndependentBlendEnable.as_bool() {
+            (g.targets.NumRenderTargets as usize).min(8)
+        } else {
+            1
+        };
+        if g.blend.RenderTarget[..n]
+            .iter()
+            .any(|rt| rt.BlendEnable.as_bool() || rt.LogicOpEnable.as_bool())
+        {
+            flags |= SORT_BLOCK_BLEND;
+        }
+    }
+    // 2. Depth test & depth write mode.
+    if !g.depth.DepthEnable.as_bool() {
+        flags |= SORT_BLOCK_DEPTH;
+    } else {
+        let writes_depth = g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+        match (writes_depth, g.depth.DepthFunc) {
+            (true, D3D12_COMPARISON_FUNC_LESS | D3D12_COMPARISON_FUNC_GREATER) => {}
+            (true, D3D12_COMPARISON_FUNC_LESS_EQUAL | D3D12_COMPARISON_FUNC_GREATER_EQUAL) => {
+                flags |= SORT_BLOCK_DEPTH_LE;
+            }
+            (false, D3D12_COMPARISON_FUNC_EQUAL) => {
+                flags |= SORT_BLOCK_DEPTH_EQ_RO;
+            }
+            _ => {
+                flags |= SORT_BLOCK_DEPTH;
+            }
+        }
+    }
+    // 3. Stencil test / read-modify-write stencil ops.
+    if g.depth.StencilEnable.as_bool() {
+        let safe_face = |op: &D3D12_DEPTH_STENCILOP_DESC| {
+            op.StencilFunc == D3D12_COMPARISON_FUNC_ALWAYS
+                && op.StencilFailOp == D3D12_STENCIL_OP_KEEP
+                && op.StencilDepthFailOp == D3D12_STENCIL_OP_KEEP
+                && matches!(
+                    op.StencilPassOp,
+                    D3D12_STENCIL_OP_KEEP | D3D12_STENCIL_OP_ZERO | D3D12_STENCIL_OP_REPLACE
+                )
+        };
+        if !safe_face(&g.depth.FrontFace) || !safe_face(&g.depth.BackFace) {
+            flags |= SORT_BLOCK_STENCIL;
+        }
+    }
+    // 4. Shader UAV / ROV / title-memory writes.
+    if has_uav_or_rov {
+        flags |= SORT_BLOCK_UAV;
+    }
+    flags
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -958,6 +1030,10 @@ pub(crate) struct HostPipeline {
     /// (rx580) The same pair in the moved spaces, for a mesh program run as
     /// compute that marks its writes (`MESH_COMPUTE_SPACES`).
     pub(crate) mesh_marks: Option<(u32, u32)>,
+    /// (rx580-main-fps, `ei_flat_sort`) Order-independence blocker flags (`SORT_BLOCK_*`).
+    pub(crate) sort_block: u8,
+    /// (rx580-main-fps, `ei_flat_sort`) `(NumRenderTargets, DSVFormat)` signature.
+    pub(crate) rt_sig: (u32, i32),
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1318,11 +1394,41 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 marks,
                 mesh_marks,
+                sort_block: SORT_BLOCK_UAV,
+                rt_sig: (0, 0),
             });
         }
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
+        let has_uav_or_rov = bound.iter().any(|s| {
+            if !s.root_uavs.is_empty() {
+                return true;
+            }
+            let t = s.translated();
+            if t.host.heap_writes
+                || t.host.memory_writes
+                || t.host.view_marks
+                || t.used
+                    .iter()
+                    .any(|u| u.kind == victory_shader::ResourceType::Uav)
+            {
+                return true;
+            }
+            // SFI0 bit 0x0400 = D3D_SHADER_REQUIRES_ROVS.
+            victory_shader::Container::parse(&t.host.dxil)
+                .ok()
+                .and_then(|c| {
+                    c.part(victory_shader::FourCC::SFI0)?
+                        .data
+                        .get(..4)?
+                        .try_into()
+                        .ok()
+                })
+                .is_some_and(|b: [u8; 4]| u32::from_le_bytes(b) & 0x0000_0400 != 0)
+        });
+        let sort_block = classify_sort_block(g, has_uav_or_rov);
+        let rt_sig = (g.targets.NumRenderTargets, g.depth_format.0);
         let state = g.describe();
         if let (Some((f, vertex)), Some((outputs, inputs))) = (fallback, fallback_params) {
             let bytes = |dxil: &[u8]| D3D12_SHADER_BYTECODE {
@@ -1477,6 +1583,8 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 marks,
                 mesh_marks,
+                sort_block,
+                rt_sig,
             });
         }
         if mesh.is_some() {
@@ -1509,6 +1617,8 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 marks,
                 mesh_marks,
+                sort_block,
+                rt_sig,
             });
         }
 
@@ -1596,6 +1706,8 @@ impl HostPipeline {
             inputs: g.elements(),
             marks,
             mesh_marks,
+            sort_block,
+            rt_sig,
         })
     }
 }
@@ -1784,5 +1896,74 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    #[test]
+    fn ei_flat_sort_classify_block_flags() {
+        let opaque_revz = || {
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = 3;
+            g.depth.DepthEnable = true.into();
+            g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+            g
+        };
+
+        // Strict opaque reversed-Z and standard-Z are fully reorderable.
+        let mut g = opaque_revz();
+        assert_eq!(classify_sort_block(&g, false), 0);
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        assert_eq!(classify_sort_block(&g, false), 0);
+
+        // LESS_EQUAL / GREATER_EQUAL with depth write -> mode-2-only flag.
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        assert_eq!(classify_sort_block(&g, false), SORT_BLOCK_DEPTH_LE);
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        assert_eq!(classify_sort_block(&g, false), SORT_BLOCK_DEPTH_LE);
+
+        // Read-only EQUAL (Z-prepass shading) -> mode-2-only flag.
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        assert_eq!(classify_sort_block(&g, false), SORT_BLOCK_DEPTH_EQ_RO);
+
+        // Read-only GREATER or DepthEnable=false -> always blocked.
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+        assert_eq!(classify_sort_block(&g, false), SORT_BLOCK_DEPTH);
+        g.depth.DepthEnable = false.into();
+        assert_eq!(classify_sort_block(&g, false), SORT_BLOCK_DEPTH);
+
+        // Blending on RT0 or independent RT2 -> blocked.
+        let mut b = opaque_revz();
+        b.blend.RenderTarget[0].BlendEnable = true.into();
+        assert_eq!(classify_sort_block(&b, false), SORT_BLOCK_BLEND);
+        b.blend.RenderTarget[0].BlendEnable = false.into();
+        b.blend.IndependentBlendEnable = true.into();
+        b.blend.RenderTarget[2].BlendEnable = true.into();
+        assert_eq!(classify_sort_block(&b, false), SORT_BLOCK_BLEND);
+
+        // Depth-only pass ignores RT blend flags.
+        b.targets.NumRenderTargets = 0;
+        assert_eq!(classify_sort_block(&b, false), 0);
+
+        // Stencil: ALWAYS + KEEP/KEEP/REPLACE is safe; EQUAL or INCR blocks.
+        let mut s = opaque_revz();
+        s.depth.StencilEnable = true.into();
+        let safe_op = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_REPLACE,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        s.depth.FrontFace = safe_op;
+        s.depth.BackFace = safe_op;
+        assert_eq!(classify_sort_block(&s, false), 0);
+        s.depth.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        assert_eq!(classify_sort_block(&s, false), SORT_BLOCK_STENCIL);
+        s.depth.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        s.depth.BackFace.StencilPassOp = D3D12_STENCIL_OP_INCR;
+        assert_eq!(classify_sort_block(&s, false), SORT_BLOCK_STENCIL);
+
+        // UAV / ROV flag always blocks.
+        assert_eq!(classify_sort_block(&opaque_revz(), true), SORT_BLOCK_UAV);
     }
 }

@@ -1567,10 +1567,18 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
-extern "system" fn query_mark(_: This, _heap: This, kind: u32, _index: u32) {
+extern "system" fn query_mark(this: This, _heap: This, kind: u32, _index: u32) {
     // (rx580-main-fps) Begin + End per query, by type, for the in-game box.
     if let Some(c) = QUERY_MARKS.get(kind as usize) {
         c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    // (rx580-main-fps, `ei_flat_sort`) Bump the list's query epoch so mesh-fallback
+    // reordering never moves draws across a BeginQuery/EndQuery boundary.
+    #[cfg(windows)]
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        state.lock().unwrap_or_else(|e| e.into_inner()).note_query();
     }
 }
 
