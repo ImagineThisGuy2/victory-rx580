@@ -427,6 +427,10 @@ fn prewarm(segments: &[std::sync::Arc<HostList>], flight_writes: &[(usize, usize
 static INDIRECT_BUDGET_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static INDIRECT_BUDGET_BIGGEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static INDIRECT_MESH_CAP_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// (rx580-main-fps) Mesh fallback groups and records the merged conversion
+/// pass gave out (ei_merge), since the last frame-rate line.
+static MESH_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_RECORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static INDIRECT_LISTS_OVER_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -681,19 +685,45 @@ fn gpu_times(wall: Duration, commands: &[(f64, String)]) {
     let mut times = GPU_TIMES.lock().unwrap_or_else(|e| e.into_inner());
     let (by, wall_ms, sum) = times.get_or_insert_with(Default::default);
     *wall_ms += wall.as_secs_f64() * 1e3;
+    let mut split = MESH_SPLIT.lock().unwrap_or_else(|e| e.into_inner());
     for (ms, note) in commands {
         // "draw 3x1 [mesh 1f.., pixel 2e..] | ...": the kind and the pipeline.
         let head = note.split(" | ").next().unwrap_or_default();
-        let kind = head.split(' ').next().unwrap_or_default();
+        let mut kind = head.split(' ').next().unwrap_or_default().to_owned();
+        // (rx580-main-fps) mesh fallback: the compute half and the draw half
+        // apart, with the mesh records each ExecuteIndirect carries.
+        let half = if head.contains(" as compute") {
+            Some(0)
+        } else if head.contains(" drawn") {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(h) = half {
+            kind.push_str(if h == 0 { "-CS" } else { "-DRAW" });
+            let records = head
+                .split("mesh ")
+                .nth(1)
+                .and_then(|r| r.split(' ').next())
+                .and_then(|r| r.parse::<u64>().ok())
+                .unwrap_or(0);
+            let s = &mut split[h];
+            (s.0, s.1, s.2) = (s.0 + ms, s.1 + 1, s.2 + records);
+        }
         let key = match head.find('[') {
             Some(at) => format!("{kind} {}", &head[at..]),
-            None => kind.to_owned(),
+            None => kind,
         };
         let e = by.entry(key).or_default();
         (e.0, e.1) = (e.0 + ms, e.1 + 1);
         *sum += ms;
     }
 }
+
+/// (rx580-main-fps) Mesh fallback GPU time by half, since the last log:
+/// `[compute, draw]` as (ms, ExecuteIndirect commands, mesh records).
+#[cfg(feature = "diagnostics")]
+static MESH_SPLIT: Mutex<[(f64, u64, u64); 2]> = Mutex::new([(0.0, 0, 0); 2]);
 
 /// Logs [`GPU_TIMES`] per frame over `frames` frames: the 25 costliest.
 #[cfg(feature = "diagnostics")]
@@ -706,6 +736,17 @@ fn log_gpu_times(frames: f64) {
         wall / frames,
         sum / frames
     );
+    let split = std::mem::take(&mut *MESH_SPLIT.lock().unwrap_or_else(|e| e.into_inner()));
+    for (name, (ms, n, recs)) in ["compute", "draw"].iter().zip(split) {
+        tracing::info!(
+            "  mesh_split {name}: {:.1} ms/frame in {:.0} EIs/frame ({:.1} us/EI, {:.1} records/EI, {:.2} us/record)",
+            ms / frames,
+            n as f64 / frames,
+            if n > 0 { ms * 1e3 / n as f64 } else { 0.0 },
+            if n > 0 { recs as f64 / n as f64 } else { 0.0 },
+            if recs > 0 { ms * 1e3 / recs as f64 } else { 0.0 },
+        );
+    }
     let mut by: Vec<_> = by.into_iter().collect();
     by.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
     *GPU_TOP.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -3934,7 +3975,7 @@ impl HostList {
             // and read back once the submission finishes.
             deferred.copies.push(Step::Host(Box::new(move || unsafe {
                 let words = at as *mut u32;
-                for i in 0..6 {
+                for i in 0..8 {
                     words.add(i).write_volatile(0);
                 }
             })));
@@ -3953,6 +3994,8 @@ impl HostList {
                 if mesh_cap > 0 {
                     INDIRECT_MESH_CAP_REFUSED.fetch_add(u64::from(mesh_cap), Ordering::Relaxed);
                 }
+                MESH_GROUPS.fetch_add(u64::from(words.add(6).read_volatile()), Ordering::Relaxed);
+                MESH_RECORDS.fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);
             }));
         }
         // SAFETY: a live buffer.
@@ -5395,6 +5438,18 @@ impl Meter {
                  mesh_cap_refused {ind_mesh_cap:.1}/frame",
                 making = crate::pipeline::making()
             );
+            {
+                let groups = MESH_GROUPS.swap(0, Ordering::Relaxed);
+                let records = MESH_RECORDS.swap(0, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                let g1 = crate::live::mesh_g1();
+                #[cfg(not(feature = "diagnostics"))]
+                let g1 = false;
+                tracing::info!(
+                    "mesh_groups (5 s): {groups} groups in {records} records, {:.1} groups/record, mesh_g1={g1}",
+                    if records > 0 { groups as f64 / records as f64 } else { 0.0 },
+                );
+            }
             let (textures, bytes, used, shared, saved, replaced) = crate::resource::texture_counts();
             let (heaps, heap_used, heap_free) = crate::placement::stats();
             let (rebound, sa_held, sa_shown) = crate::descriptor::host::take_show_stats();

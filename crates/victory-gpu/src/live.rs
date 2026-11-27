@@ -105,6 +105,8 @@ static EI_MERGE: AtomicU32 = AtomicU32::new(0);
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
 static MS_VS: AtomicBool = AtomicBool::new(false);
+/// Test: every mesh fallback record runs one group (`mesh_g1`; breaks the picture).
+static MESH_G1: AtomicBool = AtomicBool::new(false);
 /// Enable per-call `mirror_diag` / `prepare_diag` QPC timers (default true; 0 cuts QPC overhead).
 static DIAG_TIMERS: AtomicBool = AtomicBool::new(true);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
@@ -570,6 +572,11 @@ pub(crate) fn async_mesh() -> bool {
 pub(crate) fn ms_vs() -> bool {
     init();
     MS_VS.load(Relaxed)
+}
+
+pub(crate) fn mesh_g1() -> bool {
+    init();
+    MESH_G1.load(Relaxed)
 }
 
 pub(crate) fn gpu_timing() -> bool {
@@ -1121,6 +1128,16 @@ fn apply_text(text: &str) -> bool {
                     }
                 } else {
                     tracing::warn!(value = val, "live: invalid async_mesh ignored");
+                }
+            }
+            "mesh_g1" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = MESH_G1.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: mesh_g1={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid mesh_g1 ignored");
                 }
             }
             "ms_vs" => {

@@ -221,6 +221,9 @@ void main(uint tid : SV_GroupIndex) {
             }
         }
     }
+    if ((flags & 2u) != 0u && g > 1u) {
+        g = 1u;
+    }
     gs_g[tid] = g;
     gs_charge[tid] = charge;
     GroupMemoryBarrierWithGroupSync();
@@ -231,8 +234,10 @@ void main(uint tid : SV_GroupIndex) {
         uint cap_refused = 0u;
         uint budget_refused = 0u;
         uint biggest = 0u;
+        uint groups = 0u;
         for (uint i = 0u; i < total_records; i++) {
             uint gi = gs_g[i];
+            groups += gi;
             if (has_budget != 0u && gs_charge[i] != 0u && gi > 0u) {
                 uint cost = gi * 128u;
                 biggest = max(biggest, cost);
@@ -264,6 +269,9 @@ void main(uint tid : SV_GroupIndex) {
             if (biggest >= (1u << 22)) {
                 budget.InterlockedMax(16, biggest, told);
             }
+            // (rx580-main-fps) mesh groups and records per list, for the log.
+            budget.InterlockedAdd(24, groups, told);
+            budget.InterlockedAdd(28, total_records, told);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -759,7 +767,13 @@ pub(crate) fn record_merge(
     bind_pso: bool,
 ) {
     let mut constants = *plan;
-    constants[13] = u32::from(budget_gpu.is_some());
+    // (rx580-main-fps) flags & 2: live `mesh_g1` test, every record runs one
+    // group (picture breaks; tells per-EI fixed cost from per-group work).
+    #[cfg(feature = "diagnostics")]
+    let g1 = crate::live::mesh_g1();
+    #[cfg(not(feature = "diagnostics"))]
+    let g1 = false;
+    constants[13] = u32::from(budget_gpu.is_some()) | (u32::from(g1) << 1);
     // SAFETY: an open list; our root signature and pipeline, and buffers kept alive on `list`.
     unsafe {
         if bind_pso {
