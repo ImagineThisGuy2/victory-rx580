@@ -249,6 +249,104 @@ static BUSY: AtomicBits = AtomicBits::new();
 /// Known uncommitted/placeholder hole pages (`VICTORY_WATCH_INTERVALS=1`,
 /// after ka1 2fd92042 / victory-fork #1279), cleared on remap/writing/fault.
 static HOLES: AtomicBits = AtomicBits::new();
+/// Lock-free bitset of pages currently recorded in `Guards::opened` (`watch_fast=1`):
+/// lets `rests_at` skip locking `g.opened` for the ~99% of pages not resting.
+static RESTING: AtomicBits = AtomicBits::new();
+/// Lock-free bitsets for adaptive hot-page rest (`hot_rest_ms > 0`):
+/// a page that faults a second time (within a frame or across consecutive frames)
+/// is promoted into `HOT_PAGES` and rested for `hot_rest_ms` instead of `guard_rest`.
+static SEEN_FAULT: AtomicBits = AtomicBits::new();
+static HOT_PAGES: AtomicBits = AtomicBits::new();
+/// Pre-allocated pool of 64 KiB `Saved` buffers so `on_write` VEH avoids heap
+/// allocations while holding `GUARDS.read()` (`watch_fast=1`).
+static SAVE_POOL: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+const SAVE_POOL_MAX: usize = 256;
+/// Diagnostics-only frame written-page tracking (outside `GUARDS`, so `frame_done`
+/// never takes `GUARDS.write()`).
+#[cfg(feature = "diagnostics")]
+static WRITTEN_STATS: Mutex<(BTreeSet<usize>, BTreeSet<usize>)> =
+    Mutex::new((BTreeSet::new(), BTreeSet::new()));
+
+/// Task F watch-side counters:
+/// 0: already-guarded fast-path pages, 1: resting bitset fast skips,
+/// 2: already-guarded alias skips, 3: save pool hits,
+/// 4: hot-rest kept pages, 5: batched land calls.
+static TASKF_WATCH_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const TF_ALREADY_GUARDED: usize = 0;
+const TF_REST_FAST_SKIP: usize = 1;
+const TF_ALIAS_SKIP: usize = 2;
+const TF_SAVE_POOL_HIT: usize = 3;
+const TF_HOT_KEPT: usize = 4;
+const TF_BATCH_LAND: usize = 5;
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_taskf_watch_stats() -> [u64; 6] {
+    std::array::from_fn(|i| TASKF_WATCH_STATS[i].swap(0, Ordering::Relaxed))
+}
+
+/// Task F: fast watch path (`VICTORY_WATCH_FAST`, live `watch_fast`, default OFF).
+pub(crate) fn watch_fast() -> bool {
+    #[cfg(test)]
+    if let Some(v) = WATCH_FAST_IN_TEST.get() {
+        return v;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::watch_fast()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_FAST").is_some_and(|v| v == "1"))
+    }
+}
+
+/// Task F: adaptive rest duration for hot pages written repeatedly
+/// (`VICTORY_HOT_REST_MS`, live `hot_rest_ms`, default 0 = OFF).
+pub(crate) fn hot_rest() -> Duration {
+    #[cfg(test)]
+    if let Some(v) = HOT_REST_IN_TEST.get() {
+        return v;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        Duration::from_millis(crate::live::hot_rest_ms())
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let ms = *MS.get_or_init(|| {
+            std::env::var("VICTORY_HOT_REST_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&m| m <= 2_000)
+                .unwrap_or(0)
+        });
+        Duration::from_millis(ms)
+    }
+}
+
+fn take_save_buf() -> Box<[u8]> {
+    if watch_fast()
+        && let Ok(mut pool) = SAVE_POOL.try_lock()
+        && let Some(buf) = pool.pop()
+    {
+        TASKF_WATCH_STATS[TF_SAVE_POOL_HIT].fetch_add(1, Ordering::Relaxed);
+        return buf;
+    }
+    vec![0u8; PAGE].into_boxed_slice()
+}
+
+fn return_save_buf(buf: Box<[u8]>) {
+    if buf.len() != PAGE || !watch_fast() {
+        return;
+    }
+    if let Ok(mut pool) = SAVE_POOL.try_lock()
+        && pool.len() < SAVE_POOL_MAX
+    {
+        pool.push(buf);
+    }
+}
 
 /// Per-frame Group 1 counters:
 /// 0: shared faults, 1: fault lock wait ns, 2: shared take chunks,
@@ -335,7 +433,11 @@ pub(crate) fn log_guard_line(frames: f64) {
 }
 
 /// Per-page claims in [`BUSY`], released on drop.
-struct Claims(Vec<usize>);
+struct Claims {
+    inline: [usize; 16],
+    inline_len: usize,
+    extra: Vec<usize>,
+}
 
 impl Claims {
     /// Acquires claims for `pages` (sorted, deduplicated) in ascending order.
@@ -357,15 +459,32 @@ impl Claims {
         if spun != 0 {
             G1_STATS[G1_CLAIM_SPINS].fetch_add(spun, Ordering::Relaxed);
         }
-        Claims(pages.to_vec())
+        let mut c = Claims::none();
+        for &p in pages {
+            c.push_claimed(p);
+        }
+        c
     }
 
     fn none() -> Claims {
-        Claims(Vec::new())
+        Claims {
+            inline: [0; 16],
+            inline_len: 0,
+            extra: Vec::new(),
+        }
+    }
+
+    fn push_claimed(&mut self, page: usize) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = page;
+            self.inline_len += 1;
+        } else {
+            self.extra.push(page);
+        }
     }
 
     fn holds(&self, page: usize) -> bool {
-        self.0.contains(&page)
+        self.inline[..self.inline_len].contains(&page) || self.extra.contains(&page)
     }
 
     fn try_one(&mut self, page: usize) -> bool {
@@ -373,7 +492,7 @@ impl Claims {
             return true;
         }
         if BUSY.try_set(page) {
-            self.0.push(page);
+            self.push_claimed(page);
             true
         } else {
             G1_STATS[G1_CLAIMS_MISSED].fetch_add(1, Ordering::Relaxed);
@@ -384,7 +503,10 @@ impl Claims {
 
 impl Drop for Claims {
     fn drop(&mut self) {
-        for &page in &self.0 {
+        for &page in &self.inline[..self.inline_len] {
+            BUSY.clear(page);
+        }
+        for &page in &self.extra {
             BUSY.clear(page);
         }
     }
@@ -422,6 +544,8 @@ thread_local! {
     static OPEN_ONE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static PORT_GUARD_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static WATCH_INTERVALS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static WATCH_FAST_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static HOT_REST_IN_TEST: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether a write fault opens only the faulting view and leaves alias views
@@ -514,7 +638,9 @@ struct Saved {
 impl Changed {
     /// Page `page` was taken: what it saved of it is stale.
     fn taken(&self, page: usize) {
-        self.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.remove(&page);
+        if let Some(buf) = self.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.remove(&page) {
+            return_save_buf(buf);
+        }
     }
 
     /// Page `page` is about to change for the first time since it was
@@ -524,11 +650,13 @@ impl Changed {
         if !saved.armed.contains(&page) || saved.bytes.contains_key(&page) {
             return;
         }
-        let mut bytes = vec![0u8; PAGE].into_boxed_slice();
+        let mut bytes = take_save_buf();
         if crate::host::read_into((page * PAGE) as *const u8, &mut bytes) {
             saved.bytes.insert(page, bytes);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SavedPages, 1);
+        } else {
+            return_save_buf(bytes);
         }
     }
 }
@@ -575,33 +703,106 @@ impl Guards {
         self.busy.iter().any(|&(a, b)| (a..b).contains(&page))
     }
 
+    fn effective_rest(page: usize, base_rest: Duration, hot: Duration) -> (Duration, bool) {
+        if !hot.is_zero() && hot > base_rest && HOT_PAGES.contains(page) {
+            (hot, true)
+        } else {
+            (base_rest, false)
+        }
+    }
+
     fn rests(&self, page: usize, rest: Duration) -> bool {
-        if rest.is_zero() {
+        self.rests_at(page, rest, hot_rest(), Instant::now(), watch_fast())
+    }
+
+    fn rests_at(&self, page: usize, rest: Duration, hot: Duration, now: Instant, fast: bool) -> bool {
+        let (limit, is_hot) = Self::effective_rest(page, rest, hot);
+        if limit.is_zero() {
             return false;
         }
-        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        opened
-            .as_ref()
-            .is_some_and(|m| m.get(&page).is_some_and(|at| at.elapsed() < rest))
+        if fast && !RESTING.contains(page) {
+            TASKF_WATCH_STATS[TF_REST_FAST_SKIP].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        let still_resting = match opened.as_mut() {
+            Some(m) => match m.get(&page) {
+                Some(&at) => {
+                    if now.saturating_duration_since(at) < limit {
+                        true
+                    } else {
+                        if fast {
+                            m.remove(&page);
+                            RESTING.clear(page);
+                        }
+                        false
+                    }
+                }
+                None => {
+                    if fast {
+                        RESTING.clear(page);
+                    }
+                    false
+                }
+            },
+            None => {
+                if fast {
+                    RESTING.clear(page);
+                }
+                false
+            }
+        };
+        if still_resting && is_hot {
+            TASKF_WATCH_STATS[TF_HOT_KEPT].fetch_add(1, Ordering::Relaxed);
+        }
+        still_resting
     }
 
     fn alias_open(&self, page: usize, rest: Duration) -> bool {
-        self.alias_of
-            .get(&page)
-            .is_some_and(|o| o.iter().any(|&a| self.is_busy(a) || self.rests(a, rest)))
+        self.alias_open_at(page, rest, hot_rest(), Instant::now(), watch_fast())
+    }
+
+    fn alias_open_at(
+        &self,
+        page: usize,
+        rest: Duration,
+        hot: Duration,
+        now: Instant,
+        fast: bool,
+    ) -> bool {
+        self.alias_of.get(&page).is_some_and(|o| {
+            o.iter()
+                .any(|&a| self.is_busy(a) || self.rests_at(a, rest, hot, now, fast))
+        })
     }
 
     fn note_opened(&self, page: usize) {
         const MANY: usize = 1 << 13;
+        let hot_ms = hot_rest().as_millis();
+        if hot_ms > 0 && !SEEN_FAULT.try_set(page) {
+            HOT_PAGES.set(page);
+        }
+        let retain_ms = 50u128.max(hot_ms + 50);
+        let now = Instant::now();
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         let map = opened.get_or_insert_with(HashMap::new);
         if map.len() >= MANY {
-            map.retain(|_, at| at.elapsed().as_millis() < 50);
+            map.retain(|&p, at| {
+                let keep = now.saturating_duration_since(*at).as_millis() < retain_ms;
+                if !keep {
+                    RESTING.clear(p);
+                }
+                keep
+            });
             if map.len() >= MANY {
+                for &p in map.keys() {
+                    RESTING.clear(p);
+                }
                 map.clear();
             }
         }
-        map.insert(page, Instant::now());
+        map.insert(page, now);
+        RESTING.set(page);
     }
 }
 
@@ -738,13 +939,24 @@ fn aliases(g: &Guards, pages: &[usize]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Guards the other mappings of taken pages. Returns false for any alias that
+/// Guards the other mappings of taken pages. Returns source pages whose alias
 /// could not be claimed under shared-lock mode (its source page stays dirty).
 fn guard_aliases(g: &Guards, pairs: &[(usize, usize)], rest: Duration, claims: Option<&mut Claims>) -> Vec<usize> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let fast = watch_fast();
     let mut skipped_sources = Vec::new();
     let mut others = Vec::with_capacity(pairs.len());
     if let Some(claims) = claims {
         for &(src, alias) in pairs {
+            // Under `watch_fast=1`, an alias already in `g.protected` needs no
+            // `VirtualProtect`, and claiming `src` already serializes against
+            // any `on_write` fault on `alias` (since `on_write` claims `[alias, ...alias_of[alias]]`).
+            if fast && g.protected.contains(alias) {
+                TASKF_WATCH_STATS[TF_ALIAS_SKIP].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             if claims.try_one(alias) {
                 others.push(alias);
             } else {
@@ -752,7 +964,16 @@ fn guard_aliases(g: &Guards, pairs: &[(usize, usize)], rest: Duration, claims: O
             }
         }
     } else {
-        others.extend(pairs.iter().map(|&(_, a)| a));
+        for &(_, alias) in pairs {
+            if fast && g.protected.contains(alias) {
+                TASKF_WATCH_STATS[TF_ALIAS_SKIP].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            others.push(alias);
+        }
+    }
+    if others.is_empty() {
+        return skipped_sources;
     }
     others.sort_unstable();
     others.dedup();
@@ -930,6 +1151,53 @@ impl Drop for Tracked {
 /// Returns how many guarded pages were opened.
 fn open_pages(g: &Guards, pages: &[usize]) -> usize {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    // Stack fast path for small VEH fault slices (zero heap allocation).
+    if pages.len() <= 8 {
+        let mut stack = [0usize; 8];
+        let mut count = 0usize;
+        for &p in pages {
+            if g.protected.remove(p) {
+                stack[count] = p;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0;
+        }
+        let guarded = &mut stack[..count];
+        guarded.sort_unstable();
+        let mut i = 0;
+        while i < guarded.len() {
+            let first = i;
+            while i + 1 < guarded.len() && guarded[i + 1] == guarded[i] + 1 {
+                i += 1;
+            }
+            let run = &guarded[first..=i];
+            i += 1;
+            let mut old = 0;
+            // SAFETY: blocks we made read-only (failing harmlessly if unmapped).
+            let ok = unsafe {
+                VirtualProtect(
+                    (run[0] * PAGE) as *const _,
+                    run.len() * PAGE,
+                    PAGE_READWRITE,
+                    &mut old,
+                ) != 0
+            };
+            if !ok && run.len() > 1 {
+                for &page in run {
+                    // SAFETY: as above, one page at a time on a split/unmapped run.
+                    unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) };
+                }
+            }
+        }
+        for &page in guarded.iter() {
+            PROTECTED.clear(page);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::OpenPages, count as u64);
+        return count;
+    }
     let mut guarded: Vec<usize> = pages
         .iter()
         .copied()
@@ -1023,9 +1291,16 @@ impl Tracked {
         // Release `GUARDS` every chunk so faulting title threads do not stall
         // behind a large refresh's `VirtualProtect` sequence.
         let rest = guard_rest();
+        let hot = hot_rest();
         let pg = port_guard();
         let wi = watch_intervals();
-        let chunk_size = if wi {
+        let wf = watch_fast();
+        let chunk_size = if wf && pg {
+            // Smaller chunks under `watch_fast` keep `GUARDS.read()` and per-page
+            // `BUSY` claims short so faulting title threads and streaming writes
+            // never pile up behind a 512-page `VirtualProtect` sweep.
+            64
+        } else if wi {
             if pg { 512 } else { 256 }
         } else {
             16
@@ -1040,25 +1315,78 @@ impl Tracked {
                 #[cfg(feature = "diagnostics")]
                 drop(waited);
                 G1_STATS[G1_SHARED_TAKES].fetch_add(1, Ordering::Relaxed);
+                let now = Instant::now();
                 let mut claims = Claims::none();
-                #[cfg(feature = "diagnostics")]
-                let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
-                let others = aliases(&g, chunk);
-                let skipped_src = guard_aliases(&g, &others, rest, Some(&mut claims));
-                #[cfg(feature = "diagnostics")]
-                drop(asked);
-                let eligible: Vec<usize> = chunk
-                    .iter()
-                    .copied()
-                    .filter(|&p| {
-                        !g.is_busy(p)
-                            && !g.rests(p, rest)
-                            && !g.alias_open(p, rest)
-                            && !skipped_src.contains(&p)
-                            && claims.try_one(p)
-                    })
-                    .collect();
-                let protected = protect_noting(&g, &eligible, rest, &mut unmapped);
+                let protected = if wf {
+                    // Fast path: pages already `g.protected` whose aliases are also
+                    // already `g.protected` need no `VirtualProtect` or `guard_aliases`.
+                    let mut done = Vec::with_capacity(chunk.len());
+                    let mut need = Vec::new();
+                    for &p in chunk {
+                        if g.is_busy(p)
+                            || g.rests_at(p, rest, hot, now, true)
+                            || g.alias_open_at(p, rest, hot, now, true)
+                        {
+                            continue;
+                        }
+                        if g.protected.contains(p)
+                            && g.alias_of
+                                .get(&p)
+                                .is_none_or(|o| o.iter().all(|&a| g.protected.contains(a)))
+                        {
+                            if claims.try_one(p) {
+                                // Re-verify under `BUSY[p]` that no fault opened `p` or an alias
+                                // right before we claimed `p`.
+                                if g.protected.contains(p)
+                                    && g.alias_of
+                                        .get(&p)
+                                        .is_none_or(|o| o.iter().all(|&a| g.protected.contains(a)))
+                                {
+                                    done.push(p);
+                                    TASKF_WATCH_STATS[TF_ALREADY_GUARDED]
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                need.push(p);
+                            }
+                        } else {
+                            need.push(p);
+                        }
+                    }
+                    if !need.is_empty() {
+                        #[cfg(feature = "diagnostics")]
+                        let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
+                        let others = aliases(&g, &need);
+                        let skipped_src = guard_aliases(&g, &others, rest, Some(&mut claims));
+                        #[cfg(feature = "diagnostics")]
+                        drop(asked);
+                        let eligible: Vec<usize> = need
+                            .into_iter()
+                            .filter(|&p| !skipped_src.contains(&p) && claims.try_one(p))
+                            .collect();
+                        done.extend(protect_noting_at(&g, &eligible, rest, hot, now, true, &mut unmapped));
+                    }
+                    done
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
+                    let others = aliases(&g, chunk);
+                    let skipped_src = guard_aliases(&g, &others, rest, Some(&mut claims));
+                    #[cfg(feature = "diagnostics")]
+                    drop(asked);
+                    let eligible: Vec<usize> = chunk
+                        .iter()
+                        .copied()
+                        .filter(|&p| {
+                            !g.is_busy(p)
+                                && !g.rests_at(p, rest, hot, now, false)
+                                && !g.alias_open_at(p, rest, hot, now, false)
+                                && !skipped_src.contains(&p)
+                                && claims.try_one(p)
+                        })
+                        .collect();
+                    protect_noting_at(&g, &eligible, rest, hot, now, false, &mut unmapped)
+                };
                 if !protected.is_empty() {
                     let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
                     for page in protected {
@@ -1074,6 +1402,7 @@ impl Tracked {
                 let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
                 #[cfg(feature = "diagnostics")]
                 drop(waited);
+                let now = Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
                 let others = aliases(&g, chunk);
@@ -1083,9 +1412,13 @@ impl Tracked {
                 let eligible: Vec<usize> = chunk
                     .iter()
                     .copied()
-                    .filter(|&p| !g.is_busy(p) && !g.rests(p, rest) && !g.alias_open(p, rest))
+                    .filter(|&p| {
+                        !g.is_busy(p)
+                            && !g.rests_at(p, rest, hot, now, wf)
+                            && !g.alias_open_at(p, rest, hot, now, wf)
+                    })
                     .collect();
-                for page in protect_noting(&g, &eligible, rest, &mut unmapped) {
+                for page in protect_noting_at(&g, &eligible, rest, hot, now, wf, &mut unmapped) {
                     changed.remove(&page);
                     self.changed.taken(page);
                 }
@@ -1207,13 +1540,20 @@ impl Tracked {
     pub(crate) fn disarm(&self) {
         let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
         saved.armed.clear();
-        saved.bytes.clear();
+        for (_, buf) in saved.bytes.drain() {
+            return_save_buf(buf);
+        }
     }
 
     /// The bytes page `page` (a page number) held when it was first written
     /// since it was taken, if it was armed then (and so changed).
     pub(crate) fn saved(&self, page: usize) -> Option<Box<[u8]>> {
         self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.remove(&page)
+    }
+
+    /// Recycles a saved page buffer returned by [`Tracked::saved`].
+    pub(crate) fn recycle_saved(buf: Box<[u8]>) {
+        return_save_buf(buf);
     }
 }
 
@@ -1222,17 +1562,20 @@ impl Tracked {
 /// mapped but cannot be guarded (or is resting/busy) is left out (it stays
 /// changed).
 fn protect(g: &Guards, pages: &[usize], rest: Duration) -> Vec<usize> {
-    protect_noting(g, pages, rest, &mut Vec::new())
+    protect_noting_at(g, pages, rest, hot_rest(), Instant::now(), watch_fast(), &mut Vec::new())
 }
 
 /// [`protect`], also listing in `unmapped` the pages taken because nothing
 /// is mapped there. With `VICTORY_WATCH_INTERVALS=1`, skips cached placeholder
 /// holes with zero syscalls and falls back region-by-region via `VirtualQuery`
 /// instead of page-by-page when a run hits a hole or region boundary.
-fn protect_noting(
+fn protect_noting_at(
     g: &Guards,
     pages: &[usize],
     rest: Duration,
+    hot: Duration,
+    now: Instant,
+    fast: bool,
     unmapped_pages: &mut Vec<usize>,
 ) -> Vec<usize> {
     #[cfg(feature = "diagnostics")]
@@ -1271,7 +1614,7 @@ fn protect_noting(
     let pages: Vec<usize> = pages
         .iter()
         .copied()
-        .filter(|&p| !g.is_busy(p) && !g.rests(p, rest))
+        .filter(|&p| !g.is_busy(p) && !g.rests_at(p, rest, hot, now, fast))
         .collect();
     let mut i = 0;
     while i < pages.len() {
@@ -1424,7 +1767,11 @@ fn changed_here(g: &Guards, first: usize, last: usize, save: bool, do_open: bool
             }
         }
         #[cfg(feature = "diagnostics")]
-        g.written.lock().unwrap_or_else(|e| e.into_inner()).insert(page);
+        if watch_fast() {
+            WRITTEN_STATS.lock().unwrap_or_else(|e| e.into_inner()).0.insert(page);
+        } else {
+            g.written.lock().unwrap_or_else(|e| e.into_inner()).insert(page);
+        }
     }
     opened != 0
 }
@@ -1433,12 +1780,155 @@ fn changed_here(g: &Guards, first: usize, last: usize, save: bool, do_open: bool
 /// in it, and those written the frame before too.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn frame_done() {
+    if watch_fast() {
+        let mut stats = WRITTEN_STATS.lock().unwrap_or_else(|e| e.into_inner());
+        let written = std::mem::take(&mut stats.0);
+        let again = written.intersection(&stats.1).count();
+        // Cool pages that stopped being written so `HOT_PAGES` stays fresh.
+        if !hot_rest().is_zero() {
+            for &p in stats.1.difference(&written) {
+                HOT_PAGES.clear(p);
+                SEEN_FAULT.clear(p);
+            }
+        }
+        crate::copystat::add(crate::copystat::C::WrittenPages, written.len() as u64);
+        crate::copystat::add(crate::copystat::C::WrittenAgain, again as u64);
+        stats.1 = written;
+        return;
+    }
     let mut g = guards();
     let written = std::mem::take(&mut *g.written.lock().unwrap_or_else(|e| e.into_inner()));
     let again = written.intersection(&g.written_before).count();
+    if !hot_rest().is_zero() {
+        for &p in g.written_before.difference(&written) {
+            HOT_PAGES.clear(p);
+            SEEN_FAULT.clear(p);
+        }
+    }
     crate::copystat::add(crate::copystat::C::WrittenPages, written.len() as u64);
     crate::copystat::add(crate::copystat::C::WrittenAgain, again as u64);
     g.written_before = written;
+}
+
+/// Batched version of [`Writing`] for `copy_back_marks` (`land_fast=1`): opens
+/// all pages being written back under ONE `GUARDS.write()` and re-guards them
+/// in contiguous runs under ONE `GUARDS.write()` via [`finish_landed_batch`].
+pub(crate) struct BatchWriting {
+    runs: Vec<(usize, usize)>,
+}
+
+impl BatchWriting {
+    pub(crate) fn empty() -> Self {
+        Self { runs: Vec::new() }
+    }
+}
+
+impl Drop for BatchWriting {
+    fn drop(&mut self) {
+        if self.runs.is_empty() {
+            return;
+        }
+        let g = guards();
+        let mut g = g;
+        for &(first, last) in &self.runs {
+            if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
+                g.busy.swap_remove(i);
+            }
+            changed(&g, first, last, false, true);
+        }
+    }
+}
+
+/// Opens all `pages` (64 KiB page indices) for batched landing writes under a
+/// single `GUARDS.write()` lock and contiguous-run `VirtualProtect(PAGE_READWRITE)`.
+pub(crate) fn writing_batch(pages: &[usize]) -> BatchWriting {
+    if pages.is_empty() {
+        return BatchWriting::empty();
+    }
+    let mut sorted = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for p in sorted {
+        match runs.last_mut() {
+            Some((_, end)) if *end == p => *end = p + 1,
+            _ => runs.push((p, p + 1)),
+        }
+    }
+    for &(first, last) in &runs {
+        HOLES.clear_range(first, last);
+    }
+    let mut g = guards();
+    for &(first, last) in &runs {
+        g.busy.push((first, last));
+        changed(&g, first, last, true, true);
+    }
+    BatchWriting { runs }
+}
+
+/// Completes a batched landing write (`land_fast=1`): clears `busy`, notifies
+/// trackers of written runs, re-guards all `synced` `(tracked, page)` pairs in
+/// contiguous runs under ONE `GUARDS.write()`, and marks each owning tracker
+/// clean for its re-guarded pages.
+pub(crate) fn finish_landed_batch(mut writing: BatchWriting, synced: &[(&Tracked, usize)]) {
+    TASKF_WATCH_STATS[TF_BATCH_LAND].fetch_add(1, Ordering::Relaxed);
+    let runs = std::mem::take(&mut writing.runs);
+    if runs.is_empty() && synced.is_empty() {
+        return;
+    }
+    let rest = guard_rest();
+    let hot = hot_rest();
+    let wf = watch_fast();
+    let now = Instant::now();
+    let mut g = guards();
+    for &(first, last) in &runs {
+        if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
+            g.busy.swap_remove(i);
+        }
+        changed(&g, first, last, false, true);
+    }
+    if synced.is_empty() {
+        return;
+    }
+    let mut unique_pages: Vec<usize> = synced.iter().map(|&(_, p)| p).collect();
+    unique_pages.sort_unstable();
+    unique_pages.dedup();
+    let others = aliases(&g, &unique_pages);
+    let _ = guard_aliases(&g, &others, rest, None);
+    let eligible: Vec<usize> = unique_pages
+        .into_iter()
+        .filter(|&p| {
+            !g.is_busy(p)
+                && !g.rests_at(p, rest, hot, now, wf)
+                && !g.alias_open_at(p, rest, hot, now, wf)
+        })
+        .collect();
+    let protected = protect_noting_at(&g, &eligible, rest, hot, now, wf, &mut Vec::new());
+    if protected.is_empty() {
+        return;
+    }
+    let protected_set: BTreeSet<usize> = protected.into_iter().collect();
+    // Group synced pages by `Tracked` pointer so each tracker's `changed` lock is taken once.
+    let mut by_tracker: Vec<(*const Tracked, &Tracked, Vec<usize>)> = Vec::new();
+    for &(t, page) in synced {
+        if !protected_set.contains(&page) {
+            continue;
+        }
+        let key = std::ptr::from_ref(t);
+        if let Some((_, _, pages)) = by_tracker.iter_mut().find(|(k, _, _)| *k == key) {
+            pages.push(page);
+        } else {
+            by_tracker.push((key, t, vec![page]));
+        }
+    }
+    for (_, t, pages) in by_tracker {
+        let mut set = t.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+        for page in pages {
+            set.remove(&page);
+            t.changed.taken(page);
+        }
+        set_dirty(t.changed.2, !set.is_empty());
+    }
 }
 
 /// A write into title memory the guards do not see, under way: its pages
@@ -1601,14 +2091,34 @@ pub(crate) fn install() {
                 let began = Instant::now();
                 let g = guards_shared();
                 G1_STATS[G1_FAULT_WAIT_NS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                let mut claim_pages = Vec::with_capacity(4);
-                claim_pages.push(page);
-                if let Some(others) = g.alias_of.get(&page) {
-                    claim_pages.extend(others.iter().copied());
+                let alias_slice = g.alias_of.get(&page).map(Vec::as_slice).unwrap_or(&[]);
+                let _claims = if alias_slice.len() < 16 {
+                    // Stack fast path: zero heap allocations inside VEH handler.
+                    let mut stack = [0usize; 16];
+                    stack[0] = page;
+                    let mut n = 1usize;
+                    for &a in alias_slice {
+                        stack[n] = a;
+                        n += 1;
+                    }
+                    let slice = &mut stack[..n];
+                    slice.sort_unstable();
+                    let mut uniq = 1usize;
+                    for i in 1..n {
+                        if slice[i] != slice[uniq - 1] {
+                            slice[uniq] = slice[i];
+                            uniq += 1;
+                        }
+                    }
+                    Claims::wait_for(&slice[..uniq])
+                } else {
+                    let mut claim_pages = Vec::with_capacity(alias_slice.len() + 1);
+                    claim_pages.push(page);
+                    claim_pages.extend(alias_slice.iter().copied());
                     claim_pages.sort_unstable();
                     claim_pages.dedup();
-                }
-                let _claims = Claims::wait_for(&claim_pages);
+                    Claims::wait_for(&claim_pages)
+                };
                 if changed(&g, page, page + 1, true, true) {
                     g.note_opened(page);
                     drop(_claims);
@@ -2152,6 +2662,60 @@ pub(crate) mod tests {
         PORT_GUARD_IN_TEST.set(None);
         WATCH_INTERVALS_IN_TEST.set(None);
         drop(t);
+        free(p);
+    }
+
+    #[test]
+    fn watch_fast_and_hot_rest_and_batch_land_preserve_detection() {
+        let p = pool(4);
+        PORT_GUARD_IN_TEST.set(Some(true));
+        WATCH_INTERVALS_IN_TEST.set(Some(true));
+        WATCH_FAST_IN_TEST.set(Some(true));
+        let a = track_copy(p, 4 * PAGE, true).expect("tracked a");
+        let b = track_copy(p, 4 * PAGE, true).expect("tracked b");
+        // First take guards pages via `a`; `b` hits the already-guarded fast path.
+        assert_eq!(a.take(p, p + 4 * PAGE), [(p, p + 4 * PAGE)]);
+        assert_eq!(b.take(p, p + 4 * PAGE), [(p, p + 4 * PAGE)]);
+        assert!(a.clean() && b.clean());
+
+        // Batched landing opens pages, writes, marks other trackers dirty, re-guards owner.
+        let batch = writing_batch(&[p / PAGE, p / PAGE + 2]);
+        assert!(writable(p) && writable(p + 2 * PAGE));
+        // SAFETY: opened committed pages.
+        unsafe {
+            ((p + 8) as *mut u32).write_volatile(0x1111);
+            ((p + 2 * PAGE + 8) as *mut u32).write_volatile(0x2222);
+        }
+        finish_landed_batch(batch, &[(&a, p / PAGE), (&a, p / PAGE + 2)]);
+        assert!(a.clean(), "owning tracker marked clean after finish_landed_batch");
+        assert!(!b.clean(), "other tracker saw landed writes");
+        assert!(!writable(p) && !writable(p + 2 * PAGE), "landed pages re-guarded");
+        assert_eq!(b.take(p, p + 4 * PAGE), [(p, p + PAGE), (p + 2 * PAGE, p + 3 * PAGE)]);
+        assert!(b.clean());
+
+        // Hot-page adaptive rest: second fault promotes page to HOT_PAGES and keeps it open.
+        HOT_REST_IN_TEST.set(Some(Duration::from_millis(80)));
+        SEEN_FAULT.clear(p / PAGE + 1);
+        HOT_PAGES.clear(p / PAGE + 1);
+        // First fault: cold (rest=0 -> re-guarded on take).
+        unsafe { ((p + PAGE + 16) as *mut u32).write_volatile(1) };
+        assert_eq!(a.take(p, p + 4 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(!writable(p + PAGE), "cold page re-guarded immediately");
+        // Second fault: promoted to hot (rest=80 ms -> stays open during rest).
+        unsafe { ((p + PAGE + 16) as *mut u32).write_volatile(2) };
+        assert_eq!(a.take(p, p + 4 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(writable(p + PAGE), "hot page rests open");
+        assert!(!a.clean(), "hot resting page stays dirty");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(a.take(p, p + 4 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(!writable(p + PAGE), "hot page re-guarded after hot_rest expires");
+        assert!(a.clean());
+
+        HOT_REST_IN_TEST.set(None);
+        WATCH_FAST_IN_TEST.set(None);
+        PORT_GUARD_IN_TEST.set(None);
+        WATCH_INTERVALS_IN_TEST.set(None);
+        drop((a, b));
         free(p);
     }
 }

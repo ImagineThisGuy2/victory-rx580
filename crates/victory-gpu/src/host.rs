@@ -5734,6 +5734,53 @@ impl Meter {
                 crate::watch::log_guard_line(copy_frames);
                 {
                     let f = copy_frames.max(1.0);
+                    let wf_on = crate::live::watch_fast();
+                    let hr_ms = crate::live::hot_rest_ms();
+                    let cd_on = crate::live::copy_diff();
+                    let lf_on = crate::live::land_fast();
+                    let tf_w = crate::watch::take_taskf_watch_stats();
+                    let tf_cd = crate::shadow::take_copy_diff_stats();
+                    let tf_lf = crate::shadow::take_land_fast_stats();
+                    if wf_on
+                        || hr_ms > 0
+                        || cd_on
+                        || lf_on
+                        || tf_w.iter().any(|&v| v > 0)
+                        || tf_cd[2] > 0
+                        || tf_lf[2] > 0
+                    {
+                        let saved_pct = if tf_cd[0] > 0 {
+                            100.0 * (tf_cd[0].saturating_sub(tf_cd[1])) as f64 / tf_cd[0] as f64
+                        } else {
+                            0.0
+                        };
+                        tracing::info!(
+                            "taskf_cpu: watch_fast={} (already_guarded={:.0}/f rest_skip={:.0}/f alias_skip={:.0}/f save_pool={:.0}/f) \
+                             hot_rest={}ms (kept={:.0}/f) \
+                             copy_diff={} (chk={:.1}MB/f wr={:.1}MB/f saved={:.1}% {:.2}ms) \
+                             land_fast={} (cmp={:.0}/f wr={:.0}/f batches={:.1}/f {:.2}ms)",
+                            u8::from(wf_on),
+                            tf_w[0] as f64 / f,
+                            tf_w[1] as f64 / f,
+                            tf_w[2] as f64 / f,
+                            tf_w[3] as f64 / f,
+                            hr_ms,
+                            tf_w[4] as f64 / f,
+                            u8::from(cd_on),
+                            tf_cd[0] as f64 / 1e6 / f,
+                            tf_cd[1] as f64 / 1e6 / f,
+                            saved_pct,
+                            tf_cd[3] as f64 / 1e3 / f,
+                            u8::from(lf_on),
+                            tf_lf[0] as f64 / f,
+                            tf_lf[1] as f64 / f,
+                            tf_lf[2] as f64 / f,
+                            tf_lf[3] as f64 / 1e3 / f,
+                        );
+                    }
+                }
+                {
+                    let f = copy_frames.max(1.0);
                     let pf_cnt = G2_FLUSH_STATS[0].swap(0, Ordering::Relaxed);
                     let pf_us = G2_FLUSH_STATS[1].swap(0, Ordering::Relaxed);
                     let g2 = crate::descriptor::take_g2_sync_stats();
@@ -6444,6 +6491,19 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    /// Whether `shared_buffer` mappings are CPU-cached (`WRITE_BACK` L0 RAM) rather than
+    /// uncached `GPU_UPLOAD` memory, making AVX2 read-compare-write (`copy_diff`) fast.
+    pub(crate) fn copies_cached(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        {
+            !self.copies_in_video_memory()
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            true
+        }
+    }
+
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE_BYTES[2].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {

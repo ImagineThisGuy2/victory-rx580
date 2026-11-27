@@ -74,6 +74,61 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_copy_diff",
+    ".globl victory_safe_copy_diff_at1",
+    ".globl victory_safe_copy_diff_after1",
+    ".globl victory_safe_copy_diff_at2",
+    ".globl victory_safe_copy_diff_after2",
+    ".globl victory_safe_copy_diff_failed",
+    // Windows x64 ABI: rcx = dst, rdx = src, r8 = len, r9 = written_out (*mut usize).
+    // Compares 32 bytes at a time with AVX2 and writes `[dst]` ONLY where bytes differ.
+    // Returns eax = 1 on success, 0 on fault on `[src]`. Leaf function, no stack.
+    "victory_safe_copy_diff:",
+    "xor r10d, r10d",
+    "cmp r8, 32",
+    "jb 3f",
+    "1:",
+    "victory_safe_copy_diff_at1:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "victory_safe_copy_diff_after1:",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [rcx]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "je 2f",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add r10, 32",
+    "2:",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "cmp r8, 32",
+    "jae 1b",
+    "3:",
+    "test r8, r8",
+    "jz 5f",
+    "4:",
+    "victory_safe_copy_diff_at2:",
+    "mov al, byte ptr [rdx]",
+    "victory_safe_copy_diff_after2:",
+    "cmp al, byte ptr [rcx]",
+    "je 6f",
+    "mov byte ptr [rcx], al",
+    "inc r10",
+    "6:",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jnz 4b",
+    "5:",
+    "mov qword ptr [r9], r10",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_copy_diff_failed:",
+    "mov qword ptr [r9], r10",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -86,6 +141,17 @@ unsafe extern "system" {
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_copy_diff(
+        dst: *mut u8,
+        src: *const u8,
+        len: usize,
+        written_out: *mut usize,
+    ) -> u32;
+    fn victory_safe_copy_diff_at1();
+    fn victory_safe_copy_diff_after1();
+    fn victory_safe_copy_diff_at2();
+    fn victory_safe_copy_diff_after2();
+    fn victory_safe_copy_diff_failed();
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -196,6 +262,58 @@ pub(crate) unsafe fn changed(
     unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
 }
 
+/// Whether AVX2 compare-and-copy is active (`VICTORY_COPY_DIFF=1` or live `copy_diff=1`;
+/// default off). Only runs on x86_64 with AVX2.
+pub(crate) fn copy_diff_on() -> bool {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return false;
+        }
+        let enabled = {
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::live::copy_diff()
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| {
+                    std::env::var_os("VICTORY_COPY_DIFF").is_some_and(|v| v != "0")
+                })
+            }
+        };
+        if enabled {
+            ensure_handler();
+        }
+        enabled
+    }
+}
+
+/// Compares `len` bytes of `src` (title memory) against `dst` (WRITE_BACK host
+/// memory) in 32-byte AVX2 chunks and writes `dst` ONLY where bytes differ.
+/// Returns `Some(bytes_written)` on full success, or `None` if `src` faulted
+/// on an unmapped page.
+///
+/// # Safety
+/// Caller must ensure `ensure_handler()` ran (via [`copy_diff_on()`]), `dst` is
+/// valid writable cached host memory for `len` bytes without aliasing Rust
+/// references, and AVX2 is supported.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn copy_diff(dst: *mut u8, src: *const u8, len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
+    }
+    let mut written = 0usize;
+    // SAFETY: faults inside `victory_safe_copy_diff_at{1,2}` redirect to `_failed`.
+    let ok = unsafe { victory_safe_copy_diff(dst, src, len, &raw mut written) != 0 };
+    ok.then_some(written)
+}
+
 /// For `crate::watch`'s vectored handler: if RIP `at` lies inside a safe-copy
 /// or safe-changed faultable instruction, returns its leaf failing-exit address.
 #[cfg(target_arch = "x86_64")]
@@ -213,6 +331,17 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     );
     if (from..to).contains(&at) {
         return Some(victory_safe_changed_failed as *const () as usize);
+    }
+    let (from1, to1) = (
+        victory_safe_copy_diff_at1 as *const () as usize,
+        victory_safe_copy_diff_after1 as *const () as usize,
+    );
+    let (from2, to2) = (
+        victory_safe_copy_diff_at2 as *const () as usize,
+        victory_safe_copy_diff_after2 as *const () as usize,
+    );
+    if (from1..to1).contains(&at) || (from2..to2).contains(&at) {
+        return Some(victory_safe_copy_diff_failed as *const () as usize);
     }
     None
 }
@@ -311,6 +440,57 @@ mod tests {
         assert_eq!(found, vec![0]);
         assert_eq!(seen[0], title[0]);
         assert_ne!(seen[200 * 32], title[200 * 32]);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn safe_copy_diff_writes_only_changed_and_catches_unmapped() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        ensure_handler();
+        // 2 committed 4 KiB pages + 13 tail bytes to test both AVX2 loop and scalar tail.
+        let alloc_len = 8192;
+        let len = 4096 + 45;
+        // SAFETY: committed pages freed below.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), alloc_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                as *mut u8
+        };
+        assert!(!p.is_null());
+        // SAFETY: valid `len` bytes.
+        unsafe {
+            for i in 0..len {
+                p.add(i).write(((i * 13 + 5) & 0xff) as u8);
+            }
+        }
+        let mut dst = vec![0u8; len];
+        // First copy: all bytes differ (except any accidental zero match in tail/32B chunks).
+        // SAFETY: valid buffers and handler installed.
+        let w1 = unsafe { copy_diff(dst.as_mut_ptr(), p, len) }.expect("first diff succeeds");
+        assert!(w1 > 0);
+        // SAFETY: valid slice.
+        assert_eq!(dst, unsafe { std::slice::from_raw_parts(p, len) });
+
+        // Identical second pass: 0 bytes written.
+        let w2 = unsafe { copy_diff(dst.as_mut_ptr(), p, len) }.expect("unchanged pass succeeds");
+        assert_eq!(w2, 0);
+
+        // Mutate one byte in chunk 3 and one byte in tail: exactly 32 + 1 = 33 bytes written.
+        // SAFETY: valid offsets inside committed allocation.
+        unsafe {
+            p.add(3 * 32 + 7).write(p.add(3 * 32 + 7).read() ^ 0xFF);
+            p.add(len - 3).write(p.add(len - 3).read() ^ 0xFF);
+        }
+        let w3 = unsafe { copy_diff(dst.as_mut_ptr(), p, len) }.expect("partial diff succeeds");
+        assert_eq!(w3, 33);
+        assert_eq!(dst, unsafe { std::slice::from_raw_parts(p, len) });
+
+        // Decommit second page: must return None cleanly without crashing.
+        // SAFETY: second page of our allocation.
+        unsafe { VirtualFree(p.add(4096).cast(), 4096, MEM_DECOMMIT) };
+        assert!(unsafe { copy_diff(dst.as_mut_ptr(), p, len) }.is_none());
         // SAFETY: our allocation.
         unsafe { VirtualFree(p.cast(), 0, MEM_RELEASE) };
     }

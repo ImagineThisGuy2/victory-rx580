@@ -84,6 +84,37 @@ static VRAM_UPLOADS: Mutex<Vec<VramCopy>> = Mutex::new(Vec::new());
 static VRAM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VRAM_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Task F `copy_diff` stats: `[checked_bytes, written_bytes, calls, us]`.
+static COPY_DIFF_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Task F `land_fast` stats: `[pages_compared, pages_written, batches, us]`.
+static LAND_FAST_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_copy_diff_stats() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| COPY_DIFF_STATS[i].swap(0, Relaxed))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_land_fast_stats() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| LAND_FAST_STATS[i].swap(0, Relaxed))
+}
+
+fn land_fast_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::land_fast()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_FAST").is_some_and(|v| v == "1"))
+    }
+}
+
 pub(crate) fn vram_shadow_usage() -> (u64, u64) {
     (
         VRAM_BYTES.load(std::sync::atomic::Ordering::Relaxed),
@@ -718,6 +749,9 @@ impl Shadow {
         if from == page && to == page + PAGE {
             t.taken(&[page / PAGE]);
         }
+        if let Some(buf) = saved {
+            crate::watch::Tracked::recycle_saved(buf);
+        }
         written.map_or(0, |_| n)
     }
 
@@ -889,11 +923,95 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        let len = to.saturating_sub(from);
+        if len == 0 {
+            return 0;
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
-        self.queue_vram_upload((from - start) as u64, (to - from) as u64);
-        to - from
+        #[cfg(target_arch = "x86_64")]
+        if crate::safecopy::copy_diff_on()
+            && (self.vram || crate::host::host().is_none_or(|h| h.copies_cached()))
+        {
+            let started = std::time::Instant::now();
+            if self.vram {
+                // Upload only 4 KiB sub-ranges that actually changed.
+                const CHUNK: usize = 4096;
+                let mut off = 0usize;
+                let mut total_written = 0usize;
+                let mut pending_run: Option<(usize, usize)> = None;
+                let mut ok = true;
+                while off < len {
+                    let n = CHUNK.min(len - off);
+                    // SAFETY: inside `self.data`, handler installed by `copy_diff_on()`.
+                    match unsafe {
+                        crate::safecopy::copy_diff(
+                            at.add(off),
+                            (from + off) as *const u8,
+                            n,
+                        )
+                    } {
+                        Some(w) => {
+                            if w > 0 {
+                                total_written += w;
+                                match pending_run {
+                                    Some((a, b)) if b == off => pending_run = Some((a, off + n)),
+                                    Some((a, b)) => {
+                                        self.queue_vram_upload((from - start + a) as u64, (b - a) as u64);
+                                        pending_run = Some((off, off + n));
+                                    }
+                                    None => pending_run = Some((off, off + n)),
+                                }
+                            }
+                            off += n;
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if let Some((a, b)) = pending_run {
+                        self.queue_vram_upload((from - start + a) as u64, (b - a) as u64);
+                    }
+                    let us = started.elapsed().as_micros() as u64;
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::MoveUs, us);
+                    COPY_DIFF_STATS[0].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+                    COPY_DIFF_STATS[1].fetch_add(total_written as u64, std::sync::atomic::Ordering::Relaxed);
+                    COPY_DIFF_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    COPY_DIFF_STATS[3].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+                    return total_written;
+                }
+                if let Some((a, b)) = pending_run {
+                    self.queue_vram_upload((from - start + a) as u64, (b - a) as u64);
+                }
+                // Fall back to safe page-by-page copy for the unmapped tail.
+                let rem_from = from + off;
+                let rem_len = len - off;
+                crate::host::copy_mapped(unsafe { at.add(off) }, rem_from as *const u8, rem_len, false);
+                self.queue_vram_upload((rem_from - start) as u64, rem_len as u64);
+                return total_written + rem_len;
+            } else {
+                // SAFETY: inside `self.data`, handler installed by `copy_diff_on()`.
+                if let Some(written) =
+                    unsafe { crate::safecopy::copy_diff(at, from as *const u8, len) }
+                {
+                    let us = started.elapsed().as_micros() as u64;
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::MoveUs, us);
+                    COPY_DIFF_STATS[0].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+                    COPY_DIFF_STATS[1].fetch_add(written as u64, std::sync::atomic::Ordering::Relaxed);
+                    COPY_DIFF_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    COPY_DIFF_STATS[3].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+                    return written;
+                }
+            }
+        }
+        crate::host::copy_mapped(at, from as *const u8, len, false);
+        self.queue_vram_upload((from - start) as u64, len as u64);
+        len
     }
 }
 
@@ -1227,6 +1345,165 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
         let m = marks();
         marked.iter().filter_map(|&n| page_of(&m, n)).collect()
     };
+    if land_fast_on() {
+        let started = std::time::Instant::now();
+        let candidates: Vec<(Arc<Shadow>, usize)> = pages
+            .into_iter()
+            .filter(|(copy, page)| {
+                !withheld
+                    .iter()
+                    .any(|(c, a, n)| Arc::ptr_eq(c, copy) && *a < *page + PAGE && *page < a + n)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        enum Prepared {
+            Skip,
+            CleanOnly { idx: usize },
+            WriteHost { idx: usize, from: usize, len: usize, host_ptr: usize, whole: bool },
+            WriteMerged { idx: usize, from: usize, data: Vec<u8>, whole: bool },
+        }
+        let prep_one = |idx: usize, copy: &Shadow, page: usize| -> Prepared {
+            let Some(t) = &copy.tracked else {
+                return Prepared::Skip;
+            };
+            let (start, end) = (copy.start as usize, (copy.start + copy.len) as usize);
+            let (from, to) = (page.max(start), (page + PAGE).min(end));
+            if from >= to {
+                return Prepared::Skip;
+            }
+            t.unarm(page / PAGE);
+            let saved = t.saved(page / PAGE);
+            if saved.is_none() && t.changed(page / PAGE) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::MarkedKept, 1);
+                return Prepared::Skip;
+            }
+            let n = to - from;
+            let whole = from == page && to == page + PAGE;
+            // SAFETY: inside `copy.data`; GPU is done with this submission and each
+            // candidate `(copy, page)` covers a disjoint page of `copy.data`.
+            let host = unsafe { std::slice::from_raw_parts_mut(copy.data.add(from - start), n) };
+            let mut title = vec![0u8; n];
+            if !crate::host::read_into(from as *const u8, &mut title) {
+                if let Some(buf) = saved {
+                    crate::watch::Tracked::recycle_saved(buf);
+                }
+                return Prepared::Skip;
+            }
+            match saved {
+                None => {
+                    if *host != title[..] {
+                        Prepared::WriteHost {
+                            idx,
+                            from,
+                            len: n,
+                            host_ptr: host.as_ptr() as usize,
+                            whole,
+                        }
+                    } else if whole {
+                        Prepared::CleanOnly { idx }
+                    } else {
+                        Prepared::Skip
+                    }
+                }
+                Some(before) => {
+                    let changed = merge_gpu_writes(&mut title, host, &before[from - page..to - page]);
+                    crate::watch::Tracked::recycle_saved(before);
+                    if changed {
+                        Prepared::WriteMerged {
+                            idx,
+                            from,
+                            data: title,
+                            whole,
+                        }
+                    } else if whole {
+                        Prepared::CleanOnly { idx }
+                    } else {
+                        Prepared::Skip
+                    }
+                }
+            }
+        };
+        let results: Vec<Prepared> = if candidates.len() >= 4 {
+            let slots: Vec<Mutex<Prepared>> =
+                (0..candidates.len()).map(|_| Mutex::new(Prepared::Skip)).collect();
+            crate::texture::in_parallel(candidates.len(), |i| {
+                let (ref copy, page) = candidates[i];
+                let res = prep_one(i, copy, page);
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = res;
+            });
+            slots
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .collect()
+        } else {
+            candidates
+                .iter()
+                .enumerate()
+                .map(|(i, (copy, page))| prep_one(i, copy, *page))
+                .collect()
+        };
+        let mut write_pages: Vec<usize> = Vec::new();
+        let mut synced: Vec<(&crate::watch::Tracked, usize)> = Vec::new();
+        let mut written_pages = 0u64;
+        for res in &results {
+            match *res {
+                Prepared::Skip => {}
+                Prepared::CleanOnly { idx } => {
+                    if let Some(t) = candidates[idx].0.tracked.as_ref() {
+                        synced.push((t, candidates[idx].1 / PAGE));
+                    }
+                }
+                Prepared::WriteHost { idx, whole, .. } => {
+                    write_pages.push(candidates[idx].1 / PAGE);
+                    written_pages += 1;
+                    if whole && let Some(t) = candidates[idx].0.tracked.as_ref() {
+                        synced.push((t, candidates[idx].1 / PAGE));
+                    }
+                }
+                Prepared::WriteMerged { idx, whole, .. } => {
+                    write_pages.push(candidates[idx].1 / PAGE);
+                    written_pages += 1;
+                    if whole && let Some(t) = candidates[idx].0.tracked.as_ref() {
+                        synced.push((t, candidates[idx].1 / PAGE));
+                    }
+                }
+            }
+        }
+        let batch = crate::watch::writing_batch(&write_pages);
+        let mut written_bytes = 0u64;
+        for res in &results {
+            match res {
+                Prepared::WriteHost { from, len, host_ptr, .. } => {
+                    crate::host::write_mapped(*from as *mut u8, *host_ptr as *const u8, *len);
+                    written_bytes += *len as u64;
+                }
+                Prepared::WriteMerged { from, data, .. } => {
+                    crate::host::write_mapped(*from as *mut u8, data.as_ptr(), data.len());
+                    written_bytes += data.len() as u64;
+                }
+                Prepared::Skip | Prepared::CleanOnly { .. } => {}
+            }
+        }
+        crate::watch::finish_landed_batch(batch, &synced);
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::add(crate::copystat::C::MarkedPages, candidates.len() as u64);
+            crate::copystat::add(crate::copystat::C::MarkedBytes, written_bytes);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = written_bytes;
+        LAND_FAST_STATS[0].fetch_add(candidates.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        LAND_FAST_STATS[1].fetch_add(written_pages, std::sync::atomic::Ordering::Relaxed);
+        LAND_FAST_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LAND_FAST_STATS[3].fetch_add(
+            started.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        return;
+    }
     for (copy, page) in pages {
         if withheld
             .iter()

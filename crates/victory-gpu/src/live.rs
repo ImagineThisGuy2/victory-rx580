@@ -117,6 +117,14 @@ static STAMP_REBOUND: AtomicBool = AtomicBool::new(false);
 /// Stamp brand-new un-uploaded textures unconditionally even when `show_after` is off
 /// (`stamp_new_tex`: 0 off default, 1 on).
 static STAMP_NEW_TEX: AtomicBool = AtomicBool::new(false);
+/// Task F: fast watch path (`watch_fast`: 0 off default, 1 on).
+static WATCH_FAST: AtomicBool = AtomicBool::new(false);
+/// Task F: adaptive hot-page guard rest in ms (`hot_rest_ms`: 0 off default, 1..=2000).
+static HOT_REST_MS: AtomicU64 = AtomicU64::new(0);
+/// Task F: AVX2 compare-and-copy only changed bytes in `Shadow::copy` (`copy_diff`: 0 off default, 1 on).
+static COPY_DIFF: AtomicBool = AtomicBool::new(false);
+/// Task F: parallel compare + batched guard open/re-guard in `copy_back_marks` (`land_fast`: 0 off default, 1 on).
+static LAND_FAST: AtomicBool = AtomicBool::new(false);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -313,6 +321,20 @@ pub(crate) fn init() {
         let stamp_new_tex = std::env::var("VICTORY_STAMP_NEW_TEX")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         STAMP_NEW_TEX.store(stamp_new_tex, Relaxed);
+        let watch_fast = std::env::var("VICTORY_WATCH_FAST")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        WATCH_FAST.store(watch_fast, Relaxed);
+        let hot_rest_ms = std::env::var("VICTORY_HOT_REST_MS")
+            .ok()
+            .and_then(|v| parse_hot_rest_ms(&v))
+            .unwrap_or(0);
+        HOT_REST_MS.store(hot_rest_ms, Relaxed);
+        let copy_diff = std::env::var("VICTORY_COPY_DIFF")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        COPY_DIFF.store(copy_diff, Relaxed);
+        let land_fast = std::env::var("VICTORY_LAND_FAST")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        LAND_FAST.store(land_fast, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -624,6 +646,26 @@ pub(crate) fn stamp_rebound() -> bool {
 pub(crate) fn stamp_new_tex() -> bool {
     init();
     STAMP_NEW_TEX.load(Relaxed)
+}
+
+pub(crate) fn watch_fast() -> bool {
+    init();
+    WATCH_FAST.load(Relaxed)
+}
+
+pub(crate) fn hot_rest_ms() -> u64 {
+    init();
+    HOT_REST_MS.load(Relaxed)
+}
+
+pub(crate) fn copy_diff() -> bool {
+    init();
+    COPY_DIFF.load(Relaxed)
+}
+
+pub(crate) fn land_fast() -> bool {
+    init();
+    LAND_FAST.load(Relaxed)
 }
 
 pub(crate) fn async_mesh() -> bool {
@@ -1232,6 +1274,46 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid stamp_new_tex ignored");
                 }
             }
+            "watch_fast" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = WATCH_FAST.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: watch_fast={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid watch_fast ignored");
+                }
+            }
+            "hot_rest_ms" => {
+                if let Some(next) = parse_hot_rest_ms(val) {
+                    let prev = HOT_REST_MS.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: hot_rest_ms={next} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid hot_rest_ms ignored (0..=2000)");
+                }
+            }
+            "copy_diff" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = COPY_DIFF.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: copy_diff={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid copy_diff ignored");
+                }
+            }
+            "land_fast" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = LAND_FAST.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: land_fast={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid land_fast ignored");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -1513,6 +1595,15 @@ fn parse_evict_floor(s: &str) -> Option<u64> {
     }
 }
 
+fn parse_hot_rest_ms(s: &str) -> Option<u64> {
+    let t = s.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "0" | "off" | "false" | "no" | "none" => Some(0),
+        "1" | "on" | "true" | "yes" => Some(50),
+        _ => t.parse::<u64>().ok().filter(|&ms| ms <= 2_000),
+    }
+}
+
 fn parse_skip_shaders(s: &str) -> Option<Vec<String>> {
     let t = s.trim();
     if t.is_empty()
@@ -1692,5 +1783,16 @@ mod tests {
         assert!(stamp_rebound() && stamp_new_tex());
         apply_text("stamp_rebound=0\nstamp_new_tex=0\n");
         assert!(!stamp_rebound() && !stamp_new_tex());
+    }
+
+    #[test]
+    fn taskf_switches_default_off_and_toggle_live() {
+        assert!(!watch_fast() && hot_rest_ms() == 0 && !copy_diff() && !land_fast());
+        apply_text("watch_fast=1\nhot_rest_ms=100\ncopy_diff=1\nland_fast=1\n");
+        assert!(watch_fast() && hot_rest_ms() == 100 && copy_diff() && land_fast());
+        apply_text("hot_rest_ms=on\n");
+        assert_eq!(hot_rest_ms(), 50);
+        apply_text("watch_fast=0\nhot_rest_ms=0\ncopy_diff=0\nland_fast=0\n");
+        assert!(!watch_fast() && hot_rest_ms() == 0 && !copy_diff() && !land_fast());
     }
 }
