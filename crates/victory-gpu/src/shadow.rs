@@ -1577,15 +1577,115 @@ struct Entry {
     shadow: Option<Arc<Shadow>>,
 }
 
-/// Title buffers by (start address, resource), with their copy once made.
-static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> =
-    std::sync::RwLock::new(BTreeMap::new());
+const SPAN_BLOCK: usize = 64;
 
-fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
+struct BufSpan {
+    start: u64,
+    resource: usize,
+    end: u64,
+    /// `max(spans[0..=i].end)` — monotonically non-decreasing with index.
+    prefix_max_end: u64,
+}
+
+struct BufferTable {
+    map: BTreeMap<(u64, usize), Entry>,
+    spans: Vec<BufSpan>,
+    block_max: Vec<u64>,
+    dirty: bool,
+}
+
+impl BufferTable {
+    const fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            spans: Vec::new(),
+            block_max: Vec::new(),
+            dirty: false,
+        }
+    }
+
+    fn rebuild_spans(&mut self) {
+        self.spans.clear();
+        self.spans.reserve(self.map.len());
+        self.block_max.clear();
+        self.block_max.reserve(self.map.len().div_ceil(SPAN_BLOCK));
+        let mut pmax = 0u64;
+        let mut bmax = 0u64;
+        for (&(start, resource), e) in &self.map {
+            pmax = pmax.max(e.end);
+            bmax = bmax.max(e.end);
+            self.spans.push(BufSpan {
+                start,
+                resource,
+                end: e.end,
+                prefix_max_end: pmax,
+            });
+            if self.spans.len() % SPAN_BLOCK == 0 {
+                self.block_max.push(bmax);
+                bmax = 0;
+            }
+        }
+        if self.spans.len() % SPAN_BLOCK != 0 {
+            self.block_max.push(bmax);
+        }
+        self.dirty = false;
+    }
+
+    /// Finds the innermost (largest `(start, resource)`) buffer covering `[address, end)`
+    /// without any 64-entry cap using binary search + 64-entry block-max skip + prefix-max
+    /// early out. Returns `(found_key, depth_from_hi, skipped_max_end, next_start)`.
+    fn find_span(&self, address: u64, end: u64) -> (Option<(u64, usize)>, usize, u64, u64) {
+        let hi = self.spans.partition_point(|s| s.start <= address);
+        let next_start = self.spans.get(hi).map_or(u64::MAX, |s| s.start);
+        if hi == 0 {
+            return (None, 0, 0, next_start);
+        }
+        if self.spans[hi - 1].prefix_max_end < end {
+            return (None, hi, self.spans[hi - 1].prefix_max_end, next_start);
+        }
+        let mut skipped_max_end = 0u64;
+        let tail_start = (hi - 1) & !(SPAN_BLOCK - 1);
+        for i in (tail_start..hi).rev() {
+            let s = &self.spans[i];
+            if s.end >= end {
+                return (Some((s.start, s.resource)), hi - i, skipped_max_end, next_start);
+            }
+            skipped_max_end = skipped_max_end.max(s.end);
+        }
+        let mut b = tail_start / SPAN_BLOCK;
+        while b > 0 {
+            b -= 1;
+            let block_last = b * SPAN_BLOCK + (SPAN_BLOCK - 1);
+            if self.spans[block_last].prefix_max_end < end {
+                skipped_max_end = skipped_max_end.max(self.spans[block_last].prefix_max_end);
+                break;
+            }
+            if self.block_max[b] < end {
+                skipped_max_end = skipped_max_end.max(self.block_max[b]);
+                continue;
+            }
+            let block_first = b * SPAN_BLOCK;
+            for i in (block_first..=block_last).rev() {
+                let s = &self.spans[i];
+                if s.end >= end {
+                    return (Some((s.start, s.resource)), hi - i, skipped_max_end, next_start);
+                }
+                skipped_max_end = skipped_max_end.max(s.end);
+            }
+        }
+        (None, hi, skipped_max_end, next_start)
+    }
+}
+
+/// Title buffers by (start address, resource), with their copy once made, plus
+/// a lazily rebuilt prefix-max-end span index for `find_fix=1`.
+static BUFFERS: std::sync::RwLock<BufferTable> = std::sync::RwLock::new(BufferTable::new());
+
+fn buffers_read() -> std::sync::RwLockReadGuard<'static, BufferTable> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn buffers_write() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+fn buffers_write() -> std::sync::RwLockWriteGuard<'static, BufferTable> {
     BUFFERS.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1641,19 +1741,21 @@ fn prep_changed() {
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let end = start.saturating_add(len);
     let buf_overlap = {
-        let mut map = buffers_write();
+        let mut table = buffers_write();
         let overlap = end > start
-            && map
+            && table
+                .map
                 .range(..(end, 0))
                 .rev()
                 .any(|(_, e)| e.shadow.is_some() && e.end > start);
-        map.insert(
+        table.map.insert(
             (start, resource),
             Entry {
                 end,
                 shadow: None,
             },
         );
+        table.dirty = true;
         overlap
     };
     changed();
@@ -1671,7 +1773,15 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    if let Some(removed) = buffers_write().remove(&(start, resource)) {
+    let removed = {
+        let mut table = buffers_write();
+        let r = table.map.remove(&(start, resource));
+        if r.is_some() {
+            table.dirty = true;
+        }
+        r
+    };
+    if let Some(removed) = removed {
         changed();
         if removed.shadow.is_some() {
             table_changed();
@@ -1682,9 +1792,23 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 
 struct FindCache {
     generation: u64,
+    fix_mode: bool,
     /// `(safe_start, safe_end, shadow)` where every query `[a, e) ⊆ [safe_start, safe_end)`
-    /// is guaranteed to resolve to `shadow` while `GENERATION == generation`.
+    /// is guaranteed to resolve to `shadow` while generation matches.
     entries: Vec<(u64, u64, Arc<Shadow>)>,
+}
+
+#[inline]
+fn find_fix_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::find_fix()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_FIND_FIX").is_some_and(|v| v == "1"))
+    }
 }
 
 fn exact_parent_pages_on() -> bool {
@@ -1725,6 +1849,14 @@ const FIND_CACHE_MAX: usize = 64;
 static FIND_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Task I addendum 2 (`find_fix` stats):
+/// `[0]` cap64_miss (when `find_fix=0`: containing buffer existed >64 entries back),
+/// `[1]` cap64_saved (when `find_fix=1`: containing buffer rescued from >64 entries back),
+/// `[2]` find_cache_clears (non-empty `FIND_CACHE` cleared on generation change).
+#[cfg(feature = "diagnostics")]
+static FIND_FIX_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 #[cfg(feature = "diagnostics")]
 static EXACT_STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -1733,6 +1865,12 @@ static EXACT_STATS: [std::sync::atomic::AtomicU64; 2] =
 pub(crate) fn take_find_stats() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
     std::array::from_fn(|i| FIND_STATS[i].swap(0, Relaxed))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_find_fix_stats() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| FIND_FIX_STATS[i].swap(0, Relaxed))
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1745,6 +1883,7 @@ thread_local! {
     static FIND_CACHE: std::cell::RefCell<FindCache> = const {
         std::cell::RefCell::new(FindCache {
             generation: u64::MAX,
+            fix_mode: false,
             entries: Vec::new(),
         })
     };
@@ -1754,10 +1893,25 @@ thread_local! {
 /// len)`, made on first use.
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    let cur_gen = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    let fix = find_fix_on();
+    let cur_gen = if fix {
+        PREP_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    } else {
+        GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    };
     let cached = FIND_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
+        if cache.fix_mode != fix {
+            cache.entries.clear();
+            cache.fix_mode = fix;
+            cache.generation = cur_gen;
+            return None;
+        }
         if cache.generation != cur_gen {
+            if !cache.entries.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                FIND_FIX_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             cache.entries.clear();
             cache.generation = cur_gen;
             return None;
@@ -1784,34 +1938,79 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     // Fast path under shared read lock (nearly every call during recording).
     let (key, loose_bounds) = {
-        let map = buffers_read();
-        let mut skipped_max_end = 0u64;
-        let mut found = None;
-        for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
-            if e.end >= end {
-                found = Some((k, e));
-                break;
+        let table = if fix {
+            let r = buffers_read();
+            if r.dirty {
+                drop(r);
+                {
+                    let mut w = buffers_write();
+                    if w.dirty {
+                        w.rebuild_spans();
+                    }
+                }
+                buffers_read()
+            } else {
+                r
             }
-            skipped_max_end = skipped_max_end.max(e.end);
-        }
-        let next_start = map
-            .range((
-                std::ops::Bound::Excluded((address, usize::MAX)),
-                std::ops::Bound::Unbounded,
-            ))
-            .next()
-            .map_or(u64::MAX, |(&(s, _), _)| s);
-        match found {
+        } else {
+            buffers_read()
+        };
+        let (found_key, skipped_max_end, next_start) = if fix {
+            let (fk, depth, sk_max, ns) = table.find_span(address, end);
+            #[cfg(feature = "diagnostics")]
+            if fk.is_some() && depth > 64 {
+                FIND_FIX_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            (fk, sk_max, ns)
+        } else {
+            let map = &table.map;
+            let mut skipped_max_end = 0u64;
+            let mut found = None;
+            let mut walked = 0usize;
+            for (&k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
+                walked += 1;
+                if e.end >= end {
+                    found = Some(k);
+                    break;
+                }
+                skipped_max_end = skipped_max_end.max(e.end);
+            }
+            #[cfg(feature = "diagnostics")]
+            if found.is_none()
+                && walked == 64
+                && map
+                    .range(..=(address, usize::MAX))
+                    .rev()
+                    .skip(64)
+                    .any(|(_, e)| e.end >= end)
+            {
+                FIND_FIX_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let next_start = map
+                .range((
+                    std::ops::Bound::Excluded((address, usize::MAX)),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .map_or(u64::MAX, |(&(s, _), _)| s);
+            (found, skipped_max_end, next_start)
+        };
+        match found_key.and_then(|k| table.map.get(&k).map(|e| (k, e))) {
             Some((k, e)) if e.shadow.is_some() => {
                 let shadow = e.shadow.clone().unwrap();
                 let safe_start = k.0.max(skipped_max_end);
                 let safe_end = e.end.min(next_start);
                 if safe_start <= address && end <= safe_end {
-                    let cur_gen = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+                    let cur_gen = if fix {
+                        PREP_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+                    } else {
+                        GENERATION.load(std::sync::atomic::Ordering::Acquire)
+                    };
                     FIND_CACHE.with(|cell| {
                         let mut cache = cell.borrow_mut();
-                        if cache.generation != cur_gen {
+                        if cache.fix_mode != fix || cache.generation != cur_gen {
                             cache.entries.clear();
+                            cache.fix_mode = fix;
                             cache.generation = cur_gen;
                         }
                         if cache.entries.len() >= FIND_CACHE_MAX {
@@ -1826,7 +2025,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 }
                 return Some(shadow);
             }
-            Some((k, _)) => (Some(*k), (0, 0)),
+            Some((k, _)) => (Some(k), (0, 0)),
             None => (None, (skipped_max_end, next_start)),
         }
     };
@@ -1840,11 +2039,16 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
             let safe_start = shadow.start.max(loose_bounds.0);
             let safe_end = (shadow.start + shadow.len).min(loose_bounds.1);
             if safe_start <= address && end <= safe_end {
-                let cur_gen = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+                let cur_gen = if fix {
+                    PREP_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+                } else {
+                    GENERATION.load(std::sync::atomic::Ordering::Acquire)
+                };
                 FIND_CACHE.with(|cell| {
                     let mut cache = cell.borrow_mut();
-                    if cache.generation != cur_gen {
+                    if cache.fix_mode != fix || cache.generation != cur_gen {
                         cache.entries.clear();
+                        cache.fix_mode = fix;
                         cache.generation = cur_gen;
                     }
                     if cache.entries.len() >= FIND_CACHE_MAX {
@@ -1856,8 +2060,8 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
         }
         return Some(shadow);
     };
-    let mut map = buffers_write();
-    let entry = map.get_mut(&key)?;
+    let mut table = buffers_write();
+    let entry = table.map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
@@ -2162,7 +2366,11 @@ impl Arena {
 
 /// Every host copy of title memory made so far (buffers and windows).
 pub(crate) fn all() -> Vec<Arc<Shadow>> {
-    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
+    let mut all: Vec<Arc<Shadow>> = buffers_read()
+        .map
+        .values()
+        .filter_map(|e| e.shadow.clone())
+        .collect();
     all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all
 }
@@ -2171,6 +2379,7 @@ pub(crate) fn all() -> Vec<Arc<Shadow>> {
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
     let mut all: Vec<(u64, u64, u64)> = buffers_read()
+        .map
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();
@@ -2393,6 +2602,49 @@ pub(crate) mod tests {
         assert!(generation() > g1, "unregister bumps FIND_CACHE generation");
         assert_eq!(table_generation(), t0, "unregister without shadow must not bump table_generation");
         assert_eq!(prep_generation(), p0, "unregister without shadow must not bump prep_generation");
+    }
+
+    #[test]
+    fn find_span_rescues_buffer_beyond_64_inner_buffers() {
+        let mut t = BufferTable::new();
+        let outer_start = 0x1000_0000u64;
+        let outer_end = 0x2000_0000u64;
+        t.map.insert(
+            (outer_start, 1),
+            Entry {
+                end: outer_end,
+                shadow: None,
+            },
+        );
+        // 100 small buffers inside the outer heap (more than the legacy .take(64) cap).
+        for i in 0..100u64 {
+            let s = outer_start + 0x1000 + i * 0x2000;
+            t.map.insert(
+                (s, (i + 2) as usize),
+                Entry {
+                    end: s + 0x1000,
+                    shadow: None,
+                },
+            );
+        }
+        t.rebuild_spans();
+        // Query past all 100 small buffers but still inside the outer heap.
+        let q = outer_start + 0x1000 + 100 * 0x2000 + 0x500;
+        let (fk, depth, sk_max, ns) = t.find_span(q, q + 0x100);
+        assert_eq!(fk, Some((outer_start, 1)));
+        assert_eq!(depth, 101);
+        assert_eq!(sk_max, outer_start + 0x1000 + 99 * 0x2000 + 0x1000);
+        assert_eq!(ns, u64::MAX);
+        // Query inside inner buffer #50 returns inner buffer #50 (depth 1).
+        let q_in = outer_start + 0x1000 + 50 * 0x2000 + 0x100;
+        let (fk2, depth2, _, _) = t.find_span(q_in, q_in + 0x100);
+        assert_eq!(fk2, Some((outer_start + 0x1000 + 50 * 0x2000, 52)));
+        assert_eq!(depth2, 1);
+        // Query outside outer heap returns None immediately via prefix_max_end.
+        let (fk3, _, sk3, ns3) = t.find_span(outer_end + 0x100, outer_end + 0x200);
+        assert_eq!(fk3, None);
+        assert_eq!(sk3, outer_end);
+        assert_eq!(ns3, u64::MAX);
     }
 
     /// Pages shaders marked (`copy_back_marks`, `victory_shader::emit`

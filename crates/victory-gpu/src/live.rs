@@ -159,6 +159,10 @@ static MESH_BATCH_CAP: AtomicU32 = AtomicU32::new(0);
 /// `shadow::register`/`unregister` (`prep_generation()`) and use FIFO eviction
 /// instead of clear-all (`prep_cache_keep`: 0 off default, 1 on).
 static PREP_CACHE_KEEP: AtomicBool = AtomicBool::new(false);
+/// Task I addendum 2: remove the `.take(64)` cap in `shadow::find` via an O(log N)
+/// prefix-max-end block-skip span index and key `FIND_CACHE` on `prep_generation()`
+/// (`find_fix`: 0 off default, 1 on).
+static FIND_FIX: AtomicBool = AtomicBool::new(false);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -404,6 +408,9 @@ pub(crate) fn init() {
         let prep_cache_keep = std::env::var("VICTORY_PREP_CACHE_KEEP")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         PREP_CACHE_KEEP.store(prep_cache_keep, Relaxed);
+        let find_fix = std::env::var("VICTORY_FIND_FIX")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        FIND_FIX.store(find_fix, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -791,6 +798,12 @@ pub(crate) fn mesh_batch_cap() -> u32 {
 pub(crate) fn prep_cache_keep() -> bool {
     init();
     PREP_CACHE_KEEP.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn find_fix() -> bool {
+    init();
+    FIND_FIX.load(Relaxed)
 }
 
 pub(crate) fn async_mesh() -> bool {
@@ -1554,6 +1567,16 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid prep_cache_keep ignored");
                 }
             }
+            "find_fix" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = FIND_FIX.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: find_fix={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid find_fix ignored");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -2069,11 +2092,11 @@ mod tests {
 
     #[test]
     fn taski_switches_default_off_and_toggle_live() {
-        assert!(!sync_pool() && mesh_batch_cap() == 0 && !prep_cache_keep());
-        apply_text("sync_pool=1\nmesh_batch_cap=32\nprep_cache_keep=1\n");
-        assert!(sync_pool() && mesh_batch_cap() == 32 && prep_cache_keep());
-        apply_text("sync_pool=0\nmesh_batch_cap=0\nprep_cache_keep=0\n");
-        assert!(!sync_pool() && mesh_batch_cap() == 0 && !prep_cache_keep());
+        assert!(!sync_pool() && mesh_batch_cap() == 0 && !prep_cache_keep() && !find_fix());
+        apply_text("sync_pool=1\nmesh_batch_cap=32\nprep_cache_keep=1\nfind_fix=1\n");
+        assert!(sync_pool() && mesh_batch_cap() == 32 && prep_cache_keep() && find_fix());
+        apply_text("sync_pool=0\nmesh_batch_cap=0\nprep_cache_keep=0\nfind_fix=0\n");
+        assert!(!sync_pool() && mesh_batch_cap() == 0 && !prep_cache_keep() && !find_fix());
         assert_eq!(clear_shot_line("timeline=1\nshot=1\n"), "timeline=0\nshot=0\n");
     }
 }
