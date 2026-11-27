@@ -185,6 +185,7 @@ macro_rules! rec_state {
 /// Flushes any queued batched indirect mesh fallback draws and active clamped
 /// indirect argument window onto the list's current host command list.
 #[cfg(windows)]
+#[track_caller]
 fn flush_mesh(this: This) {
     let Some(list) = existing_host_list(this) else { return };
     // SAFETY: the title passes one of our lists.
@@ -1566,7 +1567,19 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+extern "system" fn query_mark(_: This, _heap: This, kind: u32, _index: u32) {
+    // (rx580-main-fps) Begin + End per query, by type, for the in-game box.
+    if let Some(c) = QUERY_MARKS.get(kind as usize) {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Query marks (Begin and End) and resolved queries by type (occlusion,
+/// binary occlusion, timestamp, pipeline statistics) since last taken.
+pub(crate) static QUERY_MARKS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(crate) static QUERY_RESOLVES: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1588,12 +1601,19 @@ extern "system" fn resolve_queries(
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
     const PIPELINE_STATISTICS: u32 = 3;
+    if let Some(c) = QUERY_RESOLVES.get(kind as usize) {
+        c.fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed);
+    }
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    let hidden = crate::live::query_zero();
+    #[cfg(not(feature = "diagnostics"))]
+    let hidden = false;
     let (what, bytes) = match kind {
-        OCCLUSION => (Written::Value(1 << 20), 8),
-        BINARY => (Written::Value(1), 8),
+        OCCLUSION => (Written::Value(if hidden { 0 } else { 1 << 20 }), 8),
+        BINARY => (Written::Value(u64::from(!hidden)), 8),
         TIMESTAMP => (Written::GpuTimestamp, 8),
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),

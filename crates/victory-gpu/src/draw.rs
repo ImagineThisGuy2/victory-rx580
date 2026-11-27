@@ -172,6 +172,70 @@ struct BatchedMesh {
     index_bytes: u32,
     data: crate::host::ScratchRegion,
     commands: crate::host::ScratchRegion,
+    /// (rx580-main-fps, `batch_state`) The fixed-function state the call was
+    /// made with, set again before its draw so state changes need not end
+    /// the batch.
+    state: ItemState,
+}
+
+/// Viewports, scissors, blend factor and stencil reference of a batched call.
+#[derive(Clone, PartialEq, Default)]
+struct ItemState {
+    viewports: Option<Vec<D3D12_VIEWPORT>>,
+    scissors: Option<Vec<RECT>>,
+    blend_factor: Option<Option<[f32; 4]>>,
+    stencil_ref: Option<u32>,
+}
+
+impl ItemState {
+    fn of(fixed: &Fixed) -> Self {
+        ItemState {
+            viewports: fixed.viewports.clone(),
+            scissors: fixed.scissors.clone(),
+            blend_factor: fixed.blend_factor,
+            stencil_ref: fixed.stencil_ref,
+        }
+    }
+
+    /// Sets on `l` what differs from `was` (all of it when `was` is `None`).
+    fn apply(&self, l: &ID3D12GraphicsCommandList, was: Option<&ItemState>) {
+        // SAFETY: an open list.
+        unsafe {
+            if let Some(v) = &self.viewports
+                && was.is_none_or(|w| w.viewports != self.viewports)
+            {
+                l.RSSetViewports(v);
+            }
+            if let Some(s) = &self.scissors
+                && was.is_none_or(|w| w.scissors != self.scissors)
+            {
+                l.RSSetScissorRects(s);
+            }
+            if let Some(b) = self.blend_factor
+                && was.is_none_or(|w| w.blend_factor != self.blend_factor)
+            {
+                l.OMSetBlendFactor(b.as_ref());
+            }
+            if let Some(r) = self.stencil_ref
+                && was.is_none_or(|w| w.stencil_ref != self.stencil_ref)
+            {
+                l.OMSetStencilRef(r);
+            }
+        }
+    }
+}
+
+/// Whether fixed-function state changes keep the mesh batch going
+/// (`batch_state`, live).
+fn batch_state() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::batch_state()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        std::env::var_os("VICTORY_BATCH_STATE").is_some_and(|v| v == "1")
+    }
 }
 
 static MESH_BATCH_STATS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -182,6 +246,12 @@ pub(crate) fn take_mesh_batch_stats() -> (u64, u64) {
         MESH_BATCH_STATS[1].swap(0, Ordering::Relaxed),
     )
 }
+
+/// (rx580-main-fps) Where non-empty mesh batches were flushed (caller
+/// `file:line`), counted since last taken (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) static BATCH_BREAKS: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> =
+    std::sync::Mutex::new(None);
 
 fn mesh_batch_max() -> u32 {
     #[cfg(feature = "diagnostics")]
@@ -447,7 +517,9 @@ impl State {
         if self.fixed.viewports.as_deref() == Some(viewports) {
             return;
         }
-        self.flush_mesh_batch(list);
+        if !batch_state() {
+            self.flush_mesh_batch(list);
+        }
         self.fixed.viewports = Some(viewports.to_vec());
         // SAFETY: an open list.
         unsafe { list.list.RSSetViewports(viewports) };
@@ -457,7 +529,9 @@ impl State {
         if self.fixed.scissors.as_deref() == Some(rects) {
             return;
         }
-        self.flush_mesh_batch(list);
+        if !batch_state() {
+            self.flush_mesh_batch(list);
+        }
         self.fixed.scissors = Some(rects.to_vec());
         // SAFETY: an open list.
         unsafe { list.list.RSSetScissorRects(rects) };
@@ -467,7 +541,9 @@ impl State {
         if self.fixed.blend_factor == Some(factor.copied()) {
             return;
         }
-        self.flush_mesh_batch(list);
+        if !batch_state() {
+            self.flush_mesh_batch(list);
+        }
         self.fixed.blend_factor = Some(factor.copied());
         // SAFETY: an open list.
         unsafe { list.list.OMSetBlendFactor(factor) };
@@ -477,7 +553,9 @@ impl State {
         if self.fixed.stencil_ref == Some(reference) {
             return;
         }
-        self.flush_mesh_batch(list);
+        if !batch_state() {
+            self.flush_mesh_batch(list);
+        }
         self.fixed.stencil_ref = Some(reference);
         // SAFETY: an open list.
         unsafe { list.list.OMSetStencilRef(reference) };
@@ -1833,6 +1911,7 @@ impl State {
             index_bytes,
             data,
             commands,
+            state: ItemState::of(&self.fixed),
         });
         Some(true)
     }
@@ -1841,9 +1920,22 @@ impl State {
     /// 1) combined clamp+convert compute passes (one PSO bind, zero barriers between)
     /// 2) mesh-emulation compute ExecuteIndirects (cached PSO, zero barriers between)
     /// 3) graphics draw ExecuteIndirects (cached PSO, zero barriers between)
+    #[track_caller]
     pub(crate) fn flush_mesh_batch(&mut self, list: &HostList) {
         if self.mesh_batch.is_empty() {
             return;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            // (rx580-main-fps) What ends batches, for the in-game box.
+            let at = std::panic::Location::caller();
+            let file = at.file().rsplit(['/', '\\']).next().unwrap_or_default();
+            *BATCH_BREAKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .entry(format!("{file}:{}", at.line()))
+                .or_default() += 1;
         }
         self.end_window(list);
         #[cfg(feature = "diagnostics")]
@@ -2009,6 +2101,9 @@ impl State {
 
         // Phase 3: all graphics draw ExecuteIndirects back-to-back.
         let mut set_topo = false;
+        // Each call's own fixed-function state when batches span state changes.
+        let per_item_state = batch_state();
+        let mut applied: Option<ItemState> = None;
         for (idx, item) in batch.iter_mut().enumerate() {
             if !ran[idx] {
                 continue;
@@ -2018,6 +2113,10 @@ impl State {
             };
             let Some(f) = &p.fallback else { continue };
             let Some(signatures) = &f.signatures else { continue };
+            if per_item_state {
+                item.state.apply(l, applied.as_ref());
+                applied = Some(item.state.clone());
+            }
             self.pipeline = item.pipeline;
             self.heaps = item.heaps;
             std::mem::swap(&mut self.graphics, &mut item.graphics);
@@ -2070,6 +2169,10 @@ impl State {
             std::mem::swap(&mut self.graphics, &mut item.graphics);
         }
 
+        // The title's current fixed-function state again, after the calls' own.
+        if let Some(was) = &applied {
+            ItemState::of(&self.fixed).apply(l, Some(was));
+        }
         // Restore caller's live state and topology.
         self.pipeline = saved_pipeline;
         self.heaps = saved_heaps;

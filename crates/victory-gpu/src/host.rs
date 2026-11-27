@@ -380,8 +380,29 @@ fn land_worker_loop() {
 fn prewarm(segments: &[std::sync::Arc<HostList>], flight_writes: &[(usize, usize, usize)]) {
     let started = Instant::now();
     let mut batch = Batch::default();
+    #[cfg(feature = "diagnostics")]
+    let heaps_too = crate::live::prewarm_heaps();
+    #[cfg(not(feature = "diagnostics"))]
+    let heaps_too = std::env::var_os("VICTORY_PREWARM_HEAPS").is_some_and(|v| v == "1");
     for list in segments {
         for step in &list.deferred().copies {
+            // Heap (bindless) copies too, while the previous flight runs:
+            // only the ranges that flight's shaders do not write.
+            if heaps_too {
+                if let Step::Heap(viewed) = step {
+                    crate::bindless::refresh(viewed, |shadow, address, len| {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let end = address.saturating_add(len);
+                        let overlaps = flight_writes
+                            .iter()
+                            .any(|&(wk, wa, wb)| wk == key && address < wb && wa < end);
+                        if !overlaps {
+                            batch.add(shadow, address, len);
+                        }
+                    });
+                    continue;
+                }
+            }
             if let Step::Refresh(shadow, address, len) = step {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 let end = address.saturating_add(*len);
@@ -687,6 +708,8 @@ fn log_gpu_times(frames: f64) {
     );
     let mut by: Vec<_> = by.into_iter().collect();
     by.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    *GPU_TOP.lock().unwrap_or_else(|e| e.into_inner()) =
+        (sum / frames, by.iter().take(6).map(|(k, (ms, _))| (ms / frames, k.clone())).collect());
     for (key, (ms, n)) in by.iter().take(25) {
         tracing::info!("  GPU {:.2} ms/frame in {:.1} commands/frame: {key}", ms / frames, *n as f64 / frames);
     }
@@ -1237,8 +1260,15 @@ pub(crate) fn dred_on() -> bool {
 #[cfg(feature = "diagnostics")]
 fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
+    // (rx580-main-fps) Also live (`gpu_timing`, Ctrl+Alt+9 in the box).
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING")) || crate::live::gpu_timing()
 }
+
+/// (rx580-main-fps) The costliest GPU commands per frame from the last
+/// timing line, for the in-game box: (ms per frame, kind and pipeline),
+/// and the commands' total.
+#[cfg(feature = "diagnostics")]
+pub(crate) static GPU_TOP: Mutex<(f64, Vec<(f64, String)>)> = Mutex::new((0.0, Vec::new()));
 
 /// Names a host object for the device-removed report, which names the
 /// allocations a page fault hit (only with device-removed data on).
@@ -1438,6 +1468,12 @@ const MESH_POOL_BUDGET: u64 = 64 << 20;
 /// (rx580) The budget in use: `VICTORY_MESH_POOL_MB` (1 to 64, default 64 =
 /// [`MESH_POOL_BUDGET`]); each list has two pools and keeps them.
 fn mesh_pool_budget() -> u64 {
+    // (rx580-main-fps) Live (`mesh_pool_mb`, Ctrl+Alt+3 in the box): small
+    // pools end mesh batches early ("pool would wrap").
+    #[cfg(feature = "diagnostics")]
+    if let Some(mb) = crate::live::mesh_pool_mb() {
+        return mb << 20;
+    }
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
         let mb = std::env::var("VICTORY_MESH_POOL_MB")
@@ -3142,7 +3178,7 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if dred_on() {
+        if dred_on() || timing() {
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
                 // SAFETY: an open list and our query heap.
@@ -3847,7 +3883,7 @@ impl Batch {
         let mut total = 0;
         for ((shadow, from, to), (copied, us)) in items.into_iter().zip(results) {
             #[cfg(feature = "diagnostics")]
-            crate::copystat::range(from, to - from, us, 0);
+            crate::copystat::range(from, to - from, copied, us, 0);
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
             total += copied;
@@ -5174,6 +5210,8 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         let mut text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        #[cfg(feature = "diagnostics")]
+        let overlay_head = format!("{fps:.1} fps  {ms:.0} ms  {draws:.0} draws");
         {
             // rx580: the process's committed memory and the card's memory in
             // the caption, to watch them against the RAM guard while playing.
@@ -5187,6 +5225,11 @@ impl Meter {
             if let Some([(own, _), (shared, _)]) = video_memory() {
                 text.push_str(&format!(" | VRAM {:.1} + shared {:.1} GB", own / 1e3, shared / 1e3));
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let tail = text.split_once("draws/frame").map_or("", |(_, t)| t);
+            crate::overlay::status(&format!("{overlay_head} | {}", tail.trim_start_matches(" | ")));
         }
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -5500,6 +5543,22 @@ impl Host {
                 }
                 (capture, probe)
             };
+            // (rx580-main-fps) The in-game switch box, after the screenshot
+            // read-back so shots stay clean.
+            #[cfg(feature = "diagnostics")]
+            if crate::overlay::wanted() {
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                crate::overlay::draw(&self.device, list, &back, format, width, height, p.hwnd);
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+            }
             // Frame generation reads the last submitted upscale's depth and
             // motion in this list, before the present inserts its frames.
             #[cfg(feature = "diagnostics")]

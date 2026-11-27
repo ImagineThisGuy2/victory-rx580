@@ -89,6 +89,16 @@ static POOL_RECLAIM: AtomicBool = AtomicBool::new(false);
 static VRAM_GATE_MB: AtomicU64 = AtomicU64::new(0);
 /// Skip `Viewed::set_seen` on draw-table buffer slots (already refreshed by `readable`).
 static SKIP_DRAW_VIEWED: AtomicBool = AtomicBool::new(false);
+/// Prewarm heap (bindless) refreshes while the previous flight runs (`prewarm_heaps`).
+static PREWARM_HEAPS: AtomicBool = AtomicBool::new(false);
+/// Test: occlusion queries answer "hidden" (0 samples) instead of "visible" (`query_zero`).
+static QUERY_ZERO: AtomicBool = AtomicBool::new(false);
+/// GPU timing of every list's commands, live (`gpu_timing`; lists run one by one while on).
+static GPU_TIMING: AtomicBool = AtomicBool::new(false);
+/// Mesh fallback batches span viewport/scissor/blend/stencil changes (`batch_state`).
+static BATCH_STATE: AtomicBool = AtomicBool::new(false);
+/// Mesh fallback pool budget per list and pool in MiB (`mesh_pool_mb`, 1..=256; 0 = env/default).
+static MESH_POOL_MB: AtomicU64 = AtomicU64::new(0);
 /// Enable per-call `mirror_diag` / `prepare_diag` QPC timers (default true; 0 cuts QPC overhead).
 static DIAG_TIMERS: AtomicBool = AtomicBool::new(true);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
@@ -246,6 +256,10 @@ pub(crate) fn init() {
         let skip_draw_viewed = std::env::var("VICTORY_SKIP_DRAW_VIEWED")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         SKIP_DRAW_VIEWED.store(skip_draw_viewed, Relaxed);
+        PREWARM_HEAPS.store(
+            std::env::var("VICTORY_PREWARM_HEAPS").is_ok_and(|v| parse_bool(&v).unwrap_or(false)),
+            Relaxed,
+        );
         let diag_timers = std::env::var("VICTORY_DIAG_TIMERS")
             .map_or(true, |v| parse_bool(&v).unwrap_or(true));
         DIAG_TIMERS.store(diag_timers, Relaxed);
@@ -514,6 +528,31 @@ pub(crate) fn pool_reclaim() -> bool {
 pub(crate) fn vram_gate_mb() -> u64 {
     init();
     VRAM_GATE_MB.load(Relaxed)
+}
+
+pub(crate) fn mesh_pool_mb() -> Option<u64> {
+    init();
+    Some(MESH_POOL_MB.load(Relaxed)).filter(|&mb| mb > 0)
+}
+
+pub(crate) fn batch_state() -> bool {
+    init();
+    BATCH_STATE.load(Relaxed)
+}
+
+pub(crate) fn gpu_timing() -> bool {
+    init();
+    GPU_TIMING.load(Relaxed)
+}
+
+pub(crate) fn query_zero() -> bool {
+    init();
+    QUERY_ZERO.load(Relaxed)
+}
+
+pub(crate) fn prewarm_heaps() -> bool {
+    init();
+    PREWARM_HEAPS.load(Relaxed)
 }
 
 pub(crate) fn skip_draw_viewed() -> bool {
@@ -1008,6 +1047,58 @@ fn apply_text(text: &str) -> bool {
                     }
                 } else {
                     tracing::warn!(value = val, "live: invalid vram_gate ignored (0|1|<MB>)");
+                }
+            }
+            "mesh_pool_mb" => {
+                if let Ok(next) = val.trim().parse::<u64>()
+                    && next <= 256
+                {
+                    let prev = MESH_POOL_MB.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: mesh_pool_mb={next} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid mesh_pool_mb ignored (0..=256)");
+                }
+            }
+            "batch_state" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = BATCH_STATE.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: batch_state={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid batch_state ignored");
+                }
+            }
+            "gpu_timing" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = GPU_TIMING.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: gpu_timing={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid gpu_timing ignored");
+                }
+            }
+            "query_zero" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = QUERY_ZERO.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: query_zero={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid query_zero ignored");
+                }
+            }
+            "prewarm_heaps" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = PREWARM_HEAPS.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: prewarm_heaps={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid prewarm_heaps ignored");
                 }
             }
             "skip_draw_viewed" => {
