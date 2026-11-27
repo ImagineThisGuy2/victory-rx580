@@ -186,6 +186,9 @@ impl Census {
 }
 
 pub fn run(paths: Vec<PathBuf>) -> Result<()> {
+    if let Some(log) = std::env::var_os("VICTORY_CITY_LOG") {
+        return run_ms_vs_census(paths, std::path::Path::new(&log));
+    }
     let paths = crate::default_paths(paths)?;
     let mut census = Census::default();
     for root in &paths {
@@ -230,6 +233,254 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
         }
     }
     print!("{}", census.report());
+    Ok(())
+}
+
+/// Fast `ms_vs` pattern census (invoked when `VICTORY_CITY_LOG` is set on
+/// `victory mesh-census <paths>`): classifies every unique mesh container in
+/// `<paths>` by IR/SSA dataflow of its vertex & primitive exports, and weights
+/// the active city shaders by their measured `GPU timing:` ms/frame in the log.
+pub fn run_ms_vs_census(paths: Vec<PathBuf>, log_path: &std::path::Path) -> Result<()> {
+    use std::collections::{HashMap, HashSet};
+    use victory_shader::io::{self, Target};
+    use victory_shader::ir::{self, Value};
+
+    // Parse `GPU <ms> ms/frame in <cmds> commands/frame: ... [mesh <hash>...]` from log.
+    let log_text = std::fs::read_to_string(log_path).unwrap_or_default();
+    // Use the LAST `GPU timing:` block in the log so we get one clean snapshot.
+    let mut gpu_ms_by_hash: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut all_seen_in_log: HashSet<String> = HashSet::new();
+    for line in log_text.lines() {
+        if let Some(at) = line.find("hash=") {
+            let h: String = line[at + 5..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            if h.len() == 16 {
+                all_seen_in_log.insert(h);
+            }
+        }
+        if line.contains("GPU timing: lists ") {
+            gpu_ms_by_hash.clear();
+        }
+        if let Some(pos) = line.find("GPU ")
+            && let Some(mpos) = line.find("[mesh ")
+        {
+            let rest = &line[pos + 4..];
+            let ms: f64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+            let cmds: f64 = rest
+                .split(" in ")
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+            let hash: String = line[mpos + 6..]
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
+            if hash.len() == 16 {
+                all_seen_in_log.insert(hash.clone());
+                let e = gpu_ms_by_hash.entry(hash).or_default();
+                e.0 += ms;
+                e.1 += cmds;
+            }
+        }
+    }
+
+    #[derive(Default, Clone)]
+    struct Bucket {
+        count: usize,
+        city_bound: usize,
+        gpu_ms: f64,
+        gpu_cmds: f64,
+    }
+
+    let mut buckets: BTreeMap<&'static str, Bucket> = BTreeMap::new();
+    let mut top_details: Vec<(f64, f64, String, &'static str, u32, u32, u32, u32, bool)> = Vec::new();
+    let mut seen_hashes: HashSet<[u8; 32]> = HashSet::new();
+
+    let paths = crate::default_paths(paths)?;
+    for root in &paths {
+        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+            if !entry.file_type().is_file()
+                || entry.metadata().map(|m| m.len()).unwrap_or(0) > crate::shader::MAX_FILE
+            {
+                continue;
+            }
+            let Ok(data) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            for source in crate::shader::sources(&data) {
+                let Some(bytes) = source.bytes() else {
+                    continue;
+                };
+                let full = *blake3::hash(&bytes).as_bytes();
+                if !seen_hashes.insert(full) {
+                    continue;
+                }
+                let Ok(container) = Container::parse(&bytes) else {
+                    continue;
+                };
+                let Some(Ok(programs)) = container.part(FourCC::DXIL).map(|p| native_programs(p.data))
+                else {
+                    continue;
+                };
+                let Some(native) = programs.iter().find(|p| p.stage == HwStage::Ms) else {
+                    continue;
+                };
+                let StageIo::Ms(ms) = &native.io else {
+                    continue;
+                };
+                let hash16 = blake3::Hash::from(full).to_hex()[..16].to_owned();
+                let has_prims_sig = container
+                    .part(FourCC::PSG1)
+                    .map_or(false, |p| p.data.len() > 8 && u32::from_le_bytes(p.data[0..4].try_into().unwrap_or([0; 4])) > 0);
+
+                // Decode + build IR + raise IO to inspect exact SSA slice of vertex vs prim exports.
+                let mut lane_reads = false;
+                for ins in gfx10::decode(&native.code).unwrap_or_default() {
+                    let n = ins.name().unwrap_or("");
+                    lane_reads |= n.starts_with("ds_swizzle")
+                        || n.contains("permute")
+                        || n.starts_with("v_permlane")
+                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                        || matches!(ins.fields(native.wave64), Fields::Valu(v) if v.dpp.is_some());
+                }
+
+                let mut vtx_uses_lds = false;
+                let mut prim_uses_lds = false;
+                let mut has_prim_param_export = false;
+                let mut ir_ok = false;
+                if let Ok(p) = ir::build(&native.patched_code(), native.wave64, native.vgprs)
+                    && let Ok(raised) = io::raise(&p, native)
+                {
+                    ir_ok = true;
+                    // Map Value -> defining instruction or phi
+                    let mut def_inst: HashMap<Value, (usize, usize)> = HashMap::new();
+                    let mut def_phi: HashMap<Value, (usize, usize)> = HashMap::new();
+                    for (b, blk) in p.blocks.iter().enumerate() {
+                        for (pi, phi) in blk.phis.iter().enumerate() {
+                            def_phi.insert(phi.value, (b, pi));
+                        }
+                        for (ii, inst) in blk.insts.iter().enumerate() {
+                            for &(_, v) in &inst.writes {
+                                def_inst.insert(v, (b, ii));
+                            }
+                        }
+                    }
+                    let traces_to_lds = |roots: Vec<Value>| -> bool {
+                        let mut stack = roots;
+                        let mut visited: HashSet<Value> = HashSet::new();
+                        while let Some(v) = stack.pop() {
+                            if !visited.insert(v) {
+                                continue;
+                            }
+                            if let Some(&(b, ii)) = def_inst.get(&v) {
+                                let inst = &p.blocks[b].insts[ii];
+                                match &inst.fields {
+                                    Fields::Ds { .. } => return true,
+                                    Fields::Buffer { lds: true, .. } => return true,
+                                    _ => {}
+                                }
+                                for &(_, rv) in &inst.reads {
+                                    stack.push(rv);
+                                }
+                            } else if let Some(&(b, pi)) = def_phi.get(&v) {
+                                for &av in &p.blocks[b].phis[pi].args {
+                                    stack.push(av);
+                                }
+                            }
+                        }
+                        false
+                    };
+                    let mut vtx_roots = Vec::new();
+                    let mut prim_roots = Vec::new();
+                    for ex in &raised.exports {
+                        match ex.target {
+                            Target::PrimitiveParam { .. } => has_prim_param_export = true,
+                            Target::Primitive => {
+                                prim_roots.extend(ex.values.into_iter().flatten());
+                            }
+                            Target::Position(_) | Target::Param { .. } => {
+                                vtx_roots.extend(ex.values.into_iter().flatten());
+                            }
+                            _ => {}
+                        }
+                    }
+                    vtx_uses_lds = traces_to_lds(vtx_roots);
+                    prim_uses_lds = traces_to_lds(prim_roots);
+                }
+
+                let cat = if !ir_ok {
+                    "5_ir_unsupported"
+                } else if has_prim_param_export || has_prims_sig {
+                    "4_prim_outputs_expanded"
+                } else if lane_reads {
+                    "3_cross_lane_ops"
+                } else if ms.lds_bytes == 0 {
+                    "1_pure_vtx_no_lds"
+                } else if !vtx_uses_lds {
+                    "2_pure_vtx_lds_cull_only"
+                } else {
+                    "3_vtx_reads_lds"
+                };
+
+                let (gms, gcmds) = gpu_ms_by_hash.get(&hash16).copied().unwrap_or((0.0, 0.0));
+                let in_city = all_seen_in_log.contains(&hash16);
+                let b = buckets.entry(cat).or_default();
+                b.count += 1;
+                if in_city {
+                    b.city_bound += 1;
+                }
+                b.gpu_ms += gms;
+                b.gpu_cmds += gcmds;
+                if gms > 0.0 {
+                    top_details.push((
+                        gms,
+                        gcmds,
+                        hash16,
+                        cat,
+                        ms.threads,
+                        ms.max_vertices,
+                        ms.max_primitives,
+                        ms.lds_bytes,
+                        prim_uses_lds,
+                    ));
+                }
+            }
+        }
+    }
+
+    let total_gpu_ms: f64 = buckets.values().map(|b| b.gpu_ms).sum();
+    let total_progs: usize = buckets.values().map(|b| b.count).sum();
+    let total_city: usize = buckets.values().map(|b| b.city_bound).sum();
+    println!(
+        "=== MS->VS CENSUS (total={} mesh shaders, city_bound={}, timed_fallback_ms={:.2} ms/f) ===",
+        total_progs, total_city, total_gpu_ms
+    );
+    println!("| Category | All MS | City Bound | Timed GPU ms/f | % of Timed MS GPU | Cmds/f |");
+    println!("|---|---:|---:|---:|---:|---:|");
+    for (cat, b) in &buckets {
+        let pct = if total_gpu_ms > 0.0 {
+            100.0 * b.gpu_ms / total_gpu_ms
+        } else {
+            0.0
+        };
+        println!(
+            "| {cat} | {} | {} | {:.2} | {:.1}% | {:.1} |",
+            b.count, b.city_bound, b.gpu_ms, pct, b.gpu_cmds
+        );
+    }
+    top_details.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("\n=== TOP TIMED CITY MESH SHADERS ===");
+    println!("| Hash | GPU ms/f | Cmds/f | Category | thr/vtx/prim | LDS B | prim_lds |");
+    println!("|---|---:|---:|---|---|---:|---|");
+    for (ms, cmds, h, cat, thr, mv, mp, lds, plds) in top_details.iter().take(25) {
+        println!(
+            "| {h} | {ms:6.2} | {cmds:6.1} | {cat} | {thr}/{mv}/{mp} | {lds} | {plds} |"
+        );
+    }
     Ok(())
 }
 
