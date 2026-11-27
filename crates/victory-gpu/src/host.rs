@@ -5469,6 +5469,19 @@ impl Meter {
                 rebound as f64 / frames,
                 rebind_stamped as f64 / frames,
             );
+            {
+                let [ev_n, ev_b, ev_rem, ev_soon, sp_n, sp_b] = crate::resource::take_eviction_log();
+                let floor = crate::resource::evict_floor_frames();
+                if ev_n > 0 || ev_rem > 0 || sp_n > 0 || texture_mb > 0.1 {
+                    tracing::info!(
+                        "evictions (5 s, floor={floor}): evicted {ev_n} ({:.0} MB), remade {ev_rem} (soon {ev_soon}), \
+                         tex_uploaded {:.0} MB ({texture_mb:.1} MB/f), floor_spared {sp_n} ({:.0} MB)",
+                        ev_b as f64 / 1e6,
+                        texture_mb * frames,
+                        sp_b as f64 / 1e6,
+                    );
+                }
+            }
             #[cfg(feature = "diagnostics")]
             {
                 if crate::live::skip_shaders_active() || live_skipped > 0.0 {

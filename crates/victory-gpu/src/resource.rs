@@ -1854,6 +1854,44 @@ const SOON_FRAMES: u64 = 10;
 #[cfg(windows)]
 pub(crate) static EVICTIONS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Per-5s log counters for texture eviction:
+/// `[evicted, evicted_bytes, remade, remade_soon, floor_spared, floor_spared_bytes]`.
+#[cfg(windows)]
+static EVICTIONS_LOG: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// Per-present overlay box counters for texture eviction (same layout).
+#[cfg(windows)]
+static EVICTIONS_BOX: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(windows)]
+pub(crate) fn evict_floor_frames() -> u64 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::evict_floor()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *FLOOR.get_or_init(|| {
+            std::env::var("VICTORY_EVICT_FLOOR")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(8)
+        })
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn take_eviction_log() -> [u64; 6] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| EVICTIONS_LOG[i].swap(0, Relaxed))
+}
+
+#[cfg(windows)]
+pub(crate) fn take_eviction_box() -> [u64; 6] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| EVICTIONS_BOX[i].swap(0, Relaxed))
+}
+
 /// Memories whose host texture was given up, with the frame it was.
 #[cfg(windows)]
 static GIVEN_UP: std::sync::Mutex<Option<std::collections::HashMap<MemoryKey, u64>>> = std::sync::Mutex::new(None);
@@ -1865,8 +1903,12 @@ fn remade(k: &MemoryKey) {
     let mut given = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(at) = given.as_mut().and_then(|g| g.remove(k)) {
         EVICTIONS[2].fetch_add(1, Relaxed);
+        EVICTIONS_LOG[2].fetch_add(1, Relaxed);
+        EVICTIONS_BOX[2].fetch_add(1, Relaxed);
         if crate::queue::presented().saturating_sub(at) <= SOON_FRAMES {
             EVICTIONS[3].fetch_add(1, Relaxed);
+            EVICTIONS_LOG[3].fetch_add(1, Relaxed);
+            EVICTIONS_BOX[3].fetch_add(1, Relaxed);
         }
     }
 }
@@ -1923,18 +1965,30 @@ fn evict(frame: u64, now: u64, over: u64) -> (u64, u64) {
     // reported as new only once, so its first read alone stamped it; run
     // evict1 gave up and made again hundreds of textures a frame).
     let read = crate::descriptor::read_textures(&crate::shadow::reads_since());
-    evict_among(&candidates(), &read, frame, now, over)
+    evict_among_with_floor(&candidates(), &read, frame, now, over, evict_floor_frames())
 }
 
 /// [`evict`] among `candidates`, with `read` (raw pointers) the host
-/// textures shaders read through the heap since the last pass.
-#[cfg(windows)]
+/// textures shaders read through the heap since the last pass (tests).
+#[cfg(all(windows, test))]
 pub(crate) fn evict_among(
     candidates: &[Owned],
     read: &std::collections::HashSet<usize>,
     frame: u64,
     now: u64,
     over: u64,
+) -> (u64, u64) {
+    evict_among_with_floor(candidates, read, frame, now, over, 0)
+}
+
+#[cfg(windows)]
+fn evict_among_with_floor(
+    candidates: &[Owned],
+    read: &std::collections::HashSet<usize>,
+    frame: u64,
+    now: u64,
+    over: u64,
+    floor_frames: u64,
 ) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     for (t, _) in candidates {
@@ -1944,7 +1998,13 @@ pub(crate) fn evict_among(
     }
     let uses: Vec<(u64, u64, u64)> =
         candidates.iter().map(|(t, _)| (t.last[0].load(Relaxed), t.last[1].load(Relaxed), t.bytes)).collect();
-    let chosen = choose(&uses, frame, now, over);
+    let (chosen, spared, spared_bytes) = choose_with_floor(&uses, frame, now, over, floor_frames);
+    if spared > 0 {
+        EVICTIONS_LOG[4].fetch_add(spared, Relaxed);
+        EVICTIONS_LOG[5].fetch_add(spared_bytes, Relaxed);
+        EVICTIONS_BOX[4].fetch_add(spared, Relaxed);
+        EVICTIONS_BOX[5].fetch_add(spared_bytes, Relaxed);
+    }
     let gone: Vec<Owned> = chosen.into_iter().map(|i| candidates[i].clone()).collect();
     give_up(&gone, frame)
 }
@@ -1967,19 +2027,47 @@ fn candidates() -> Vec<Owned> {
 /// up at (`frame`, `now`): every one idle for [`IDLE_FRAMES`] and
 /// [`IDLE_MS`], then the least recently used others until `over` bytes are
 /// gone (indices).
+#[cfg(test)]
 fn choose(uses: &[(u64, u64, u64)], frame: u64, now: u64, over: u64) -> Vec<usize> {
+    choose_with_floor(uses, frame, now, over, 0).0
+}
+
+/// Like `choose`, but budget eviction (`over > 0`) never evicts a texture
+/// used within the last `floor_frames` presented frames (`floor_frames == 0`
+/// disables the floor). Returns `(evict_indices, spared_count, spared_bytes)`.
+/// If every remaining texture is within `floor_frames` while still over
+/// budget, we stop evicting and let DXGI/WDDM spill cold allocations to
+/// shared memory rather than thrashing live on-screen textures and blanking
+/// their descriptor heap slots.
+fn choose_with_floor(
+    uses: &[(u64, u64, u64)],
+    frame: u64,
+    now: u64,
+    over: u64,
+    floor_frames: u64,
+) -> (Vec<usize>, u64, u64) {
     let idle = |&(f, ms, _): &(u64, u64, u64)| frame.saturating_sub(f) >= IDLE_FRAMES && now.saturating_sub(ms) >= IDLE_MS;
     let (mut gone, mut rest): (Vec<usize>, Vec<usize>) = (0..uses.len()).partition(|&i| idle(&uses[i]));
     let mut over = over.saturating_sub(gone.iter().map(|&i| uses[i].2).sum());
-    rest.sort_by_key(|&i| uses[i].1);
-    for i in rest {
-        if over == 0 {
-            break;
+    let mut spared = 0u64;
+    let mut spared_bytes = 0u64;
+    if over > 0 {
+        rest.sort_by_key(|&i| uses[i].1);
+        for i in rest {
+            if over == 0 {
+                break;
+            }
+            let (f, _, bytes) = uses[i];
+            if floor_frames > 0 && f != NEVER && frame.saturating_sub(f) < floor_frames {
+                spared += 1;
+                spared_bytes += bytes;
+                continue;
+            }
+            over = over.saturating_sub(bytes);
+            gone.push(i);
         }
-        over = over.saturating_sub(uses[i].2);
-        gone.push(i);
     }
-    gone
+    (gone, spared, spared_bytes)
 }
 
 /// Gives up host textures `gone` at `frame`: first every heap slot viewing
@@ -2020,6 +2108,10 @@ fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
     }
     EVICTIONS[0].fetch_add(gone.len() as u64, Relaxed);
     EVICTIONS[1].fetch_add(bytes, Relaxed);
+    EVICTIONS_LOG[0].fetch_add(gone.len() as u64, Relaxed);
+    EVICTIONS_LOG[1].fetch_add(bytes, Relaxed);
+    EVICTIONS_BOX[0].fetch_add(gone.len() as u64, Relaxed);
+    EVICTIONS_BOX[1].fetch_add(bytes, Relaxed);
     (gone.len() as u64, bytes)
 }
 
@@ -2851,6 +2943,26 @@ mod tests {
         assert_eq!(choose(&uses, frame, now, 1 << 20), vec![1, 2, 0], "all of them if need be");
         let early = (frame - 1, now - IDLE_MS, 10);
         assert!(choose(&[early], frame, now, 0).is_empty(), "too few frames ago");
+    }
+
+    #[test]
+    fn budget_eviction_respects_recency_floor() {
+        let (frame, now) = (1_000, 1_000_000);
+        let on_screen = (frame, now - 10, 100);
+        let recent_7 = (frame - 7, now - 500, 200);
+        let cold_8 = (frame - 8, now - 600, 50);
+        let idle = (frame - IDLE_FRAMES, now - IDLE_MS, 25);
+        let uses = [on_screen, recent_7, cold_8, idle];
+
+        // floor = 8: evicts idle (idx 3) and cold_8 (idx 2), spares on_screen & recent_7.
+        let (gone, spared, spared_bytes) = choose_with_floor(&uses, frame, now, 1000, 8);
+        assert_eq!(gone, vec![3, 2]);
+        assert_eq!((spared, spared_bytes), (2, 300));
+
+        // floor = 0: old behaviour evicts everything to cover `over`.
+        let (gone0, spared0, spared_bytes0) = choose_with_floor(&uses, frame, now, 1000, 0);
+        assert_eq!(gone0, vec![3, 2, 1, 0]);
+        assert_eq!((spared0, spared_bytes0), (0, 0));
     }
 
     /// Title textures of one memory share a key in any format of the same

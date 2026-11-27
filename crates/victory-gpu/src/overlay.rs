@@ -499,6 +499,23 @@ fn lines() -> Vec<Vec<(String, u32)>> {
             out.push(vec![("ms_vs: off".into(), GRAY)]);
         }
     }
+    {
+        let floor = crate::resource::evict_floor_frames();
+        let [ev_n, ev_b, ev_rem, ev_soon, sp_n, sp_b] = crate::resource::take_eviction_box();
+        let active = ev_n > 0 || ev_rem > 0 || sp_n > 0;
+        let color = if active { YELLOW } else { GRAY };
+        out.push(vec![
+            (format!("evict(f{floor}): "), CYAN),
+            (
+                format!(
+                    "{ev_n} ({:.0}MB) rem {ev_rem}({ev_soon}) sp {sp_n}({:.0}MB)",
+                    ev_b as f64 / 1e6,
+                    sp_b as f64 / 1e6,
+                ),
+                color,
+            ),
+        ]);
+    }
     if crate::live::gpu_timing() {
         // The costliest GPU commands (kind + pipeline), from the last timing line.
         let (total, top) = crate::host::GPU_TOP.lock().unwrap_or_else(|e| e.into_inner()).clone();

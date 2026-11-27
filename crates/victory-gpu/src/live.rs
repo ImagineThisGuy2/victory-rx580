@@ -106,6 +106,11 @@ static EI_FLAT: AtomicU32 = AtomicU32::new(0);
 /// Reorder provably order-independent runs inside a mesh-fallback batch to merge
 /// interleaved same-pipeline draws (`ei_flat_sort`: 0 off, 1 strict, 2 +LE/GE/prepass-EQ).
 static EI_FLAT_SORT: AtomicU32 = AtomicU32::new(0);
+/// Default recency floor (presented frames) protecting recently used textures from
+/// budget eviction (`evict_floor`: 0 = old behaviour, default 8).
+pub(crate) const DEFAULT_EVICT_FLOOR: u64 = 8;
+/// Minimum frames since last use before budget eviction may give up a host texture.
+static EVICT_FLOOR: AtomicU64 = AtomicU64::new(DEFAULT_EVICT_FLOOR);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -291,6 +296,11 @@ pub(crate) fn init() {
             .and_then(|v| parse_ei_flat_sort(&v))
             .unwrap_or(0);
         EI_FLAT_SORT.store(ei_flat_sort, Relaxed);
+        let evict_floor = std::env::var("VICTORY_EVICT_FLOOR")
+            .ok()
+            .and_then(|v| parse_evict_floor(&v))
+            .unwrap_or(DEFAULT_EVICT_FLOOR);
+        EVICT_FLOOR.store(evict_floor, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -587,6 +597,11 @@ pub(crate) fn ei_flat() -> u32 {
 pub(crate) fn ei_flat_sort() -> u32 {
     init();
     EI_FLAT_SORT.load(Relaxed)
+}
+
+pub(crate) fn evict_floor() -> u64 {
+    init();
+    EVICT_FLOOR.load(Relaxed)
 }
 
 pub(crate) fn async_mesh() -> bool {
@@ -1165,6 +1180,16 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid ei_flat_sort ignored (0|1|2)");
                 }
             }
+            "evict_floor" => {
+                if let Some(next) = parse_evict_floor(val) {
+                    let prev = EVICT_FLOOR.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: evict_floor={next} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid evict_floor ignored (0..=10000)");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -1437,6 +1462,15 @@ fn parse_guard_rest_us(s: &str) -> Option<u64> {
     }
 }
 
+fn parse_evict_floor(s: &str) -> Option<u64> {
+    let t = s.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "off" | "false" | "no" | "none" => Some(0),
+        "on" | "true" | "yes" | "default" => Some(DEFAULT_EVICT_FLOOR),
+        _ => t.parse::<u64>().ok().filter(|&n| n <= 10_000),
+    }
+}
+
 fn parse_skip_shaders(s: &str) -> Option<Vec<String>> {
     let t = s.trim();
     if t.is_empty()
@@ -1598,5 +1632,18 @@ mod tests {
         assert!(!port_guard() && !watch_intervals() && !parallel_flush() && !port_journal());
         assert_eq!(mirror_fast(), 0);
         assert!(!indirect_keep_readable() && !pool_reclaim() && vram_gate_mb() == 0);
+    }
+
+    #[test]
+    fn evict_floor_defaults_to_8_and_toggles_live() {
+        assert_eq!(evict_floor(), DEFAULT_EVICT_FLOOR);
+        apply_text("evict_floor=0\n");
+        assert_eq!(evict_floor(), 0);
+        apply_text("evict_floor=16\n");
+        assert_eq!(evict_floor(), 16);
+        apply_text("evict_floor=off\n");
+        assert_eq!(evict_floor(), 0);
+        apply_text("evict_floor=8\n");
+        assert_eq!(evict_floor(), 8);
     }
 }
