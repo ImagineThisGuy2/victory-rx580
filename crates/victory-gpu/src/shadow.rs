@@ -1589,17 +1589,33 @@ fn buffers_write() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize)
     BUFFERS.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Counts copies made and title buffers released: [`all`] may differ when
-/// it changed.
+/// Counts buffer registrations, copies made, and title buffers released:
+/// [`FIND_CACHE`] invalidates when it changes.
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The generation of [`all`]: read it before calling that.
+/// Counts ONLY actual changes to [`all`] (a host `Shadow` created in `find` or
+/// `loose`, a buffer with an existing `Shadow` unregistered, or an idle loose
+/// shadow dropped). Does NOT bump when an unmaterialized buffer (`shadow: None`)
+/// is registered or unregistered, so `memory::Shared` avoids spurious page-table
+/// rewrites and `late_wait` GPU settles.
+static TABLE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The generation of `BUFFERS` + `LOOSE` (for `FIND_CACHE` and legacy callers).
 pub(crate) fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The generation of [`all`] (materialized host copies only).
+pub(crate) fn table_generation() -> u64 {
+    TABLE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn changed() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+fn table_changed() {
+    TABLE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -1616,8 +1632,11 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    if buffers_write().remove(&(start, resource)).is_some() {
+    if let Some(removed) = buffers_write().remove(&(start, resource)) {
         changed();
+        if removed.shadow.is_some() {
+            table_changed();
+        }
     }
 }
 
@@ -1816,6 +1835,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
         }
         entry.shadow = Some(Shadow::new(backing, key.0, len));
         changed();
+        table_changed();
     }
     entry.shadow.clone()
 }
@@ -1859,6 +1879,7 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     LIVE[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     map.insert((start, len), shadow.clone());
     changed();
+    table_changed();
     Some(shadow)
 }
 
@@ -2306,6 +2327,24 @@ pub(crate) mod tests {
         unregister(p, p as u64);
     }
 
+    /// Registering and unregistering a title buffer that never materialized a
+    /// host `Shadow` bumps `generation()` (for `FIND_CACHE`) without bumping
+    /// `table_generation()` (so `memory::Shared` does not rewrite the page table).
+    #[test]
+    fn unmaterialized_buffer_does_not_bump_table_generation() {
+        let g0 = generation();
+        let t0 = table_generation();
+        let fake_res = 0xDEAD_BEEF_1234usize;
+        let fake_addr = 0x7FFF_1000_0000u64;
+        register(fake_res, fake_addr, 0x1000);
+        assert!(generation() > g0, "register bumps FIND_CACHE generation");
+        assert_eq!(table_generation(), t0, "register without shadow must not bump table_generation");
+        let g1 = generation();
+        unregister(fake_res, fake_addr);
+        assert!(generation() > g1, "unregister bumps FIND_CACHE generation");
+        assert_eq!(table_generation(), t0, "unregister without shadow must not bump table_generation");
+    }
+
     /// Pages shaders marked (`copy_back_marks`, `victory_shader::emit`
     /// "Write marks") go back by the bytes the GPU changed. The title writes
     /// a marked page after the copy took it (the guard saves its bytes from
@@ -2538,6 +2577,7 @@ pub(crate) fn let_go_idle() {
     LIVE[2].fetch_sub(bytes, Relaxed);
     LIVE[3].fetch_sub(gone.len() as u64, Relaxed);
     changed();
+    table_changed();
     tracing::debug!(windows = gone.len(), bytes, "idle copies of loose title memory let go");
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| tracing::info!(windows = gone.len(), bytes, "idle copies of loose title memory let go (first time)"));

@@ -5563,18 +5563,26 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let t0 = std::time::Instant::now();
         if let Some((view, prepared, fast_key)) = host.mirror_for_draw(index, handle) {
-            #[cfg(feature = "diagnostics")]
-            let tr = std::time::Instant::now();
-            let cacheable = readable_prepared(list, u, &view, &prepared, true);
-            #[cfg(feature = "diagnostics")]
-            crate::descriptor::host::add_mirror_readable_ns(tr.elapsed().as_nanos() as u64);
-            if fast_key != 0 && cacheable {
-                let after = list.state_epoch();
-                if self.readable_epoch != after {
-                    self.readable_seen.clear();
-                    self.readable_epoch = after;
+            if fast_key != 0
+                && crate::descriptor::host::list_views_on()
+                && self.readable_epoch == list.state_epoch()
+                && self.readable_seen.contains(&(fast_key, kind_tag))
+            {
+                crate::descriptor::host::note_list_views_readable_skip();
+            } else {
+                #[cfg(feature = "diagnostics")]
+                let tr = std::time::Instant::now();
+                let cacheable = readable_prepared(list, u, &view, &prepared, true);
+                #[cfg(feature = "diagnostics")]
+                crate::descriptor::host::add_mirror_readable_ns(tr.elapsed().as_nanos() as u64);
+                if fast_key != 0 && cacheable {
+                    let after = list.state_epoch();
+                    if self.readable_epoch != after {
+                        self.readable_seen.clear();
+                        self.readable_epoch = after;
+                    }
+                    self.readable_seen.insert((fast_key, kind_tag));
                 }
-                self.readable_seen.insert((fast_key, kind_tag));
             }
         }
         #[cfg(feature = "diagnostics")]

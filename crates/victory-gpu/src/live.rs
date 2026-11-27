@@ -129,6 +129,15 @@ static LAND_FAST: AtomicBool = AtomicBool::new(false);
 /// Keeps multiple submissions in flight on the GPU, predicts bottom-of-pipe `ValueWait`s,
 /// and settles together only on real CPU-visible hazards, logging per-reason wait ms.
 static LATE_WAIT: AtomicBool = AtomicBool::new(false);
+/// Task G: eliminate `table` settles via `shadow::table_generation()` + ring-buffered
+/// page table upload (`table_ring`: 0 off default, 1 on).
+static TABLE_RING: AtomicBool = AtomicBool::new(false);
+/// Task G: fast O(written_shadows) hazard check in `late_blocked` instead of rescanning
+/// bindless/memory hulls every submission (`late_fast`: 0 off default, 1 on).
+static LATE_FAST: AtomicBool = AtomicBool::new(false);
+/// Task G: per-thread CPU staging descriptor cache (`CopyDescriptorsSimple`) for buffer
+/// views + `readable_seen` reuse on `mirror_for_draw` (`list_views`: 0 off default, 1 on).
+static LIST_VIEWS: AtomicBool = AtomicBool::new(false);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -342,6 +351,15 @@ pub(crate) fn init() {
         let late_wait = std::env::var("VICTORY_LATE_WAIT")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         LATE_WAIT.store(late_wait, Relaxed);
+        let table_ring = std::env::var("VICTORY_TABLE_RING")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        TABLE_RING.store(table_ring, Relaxed);
+        let late_fast = std::env::var("VICTORY_LATE_FAST")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        LATE_FAST.store(late_fast, Relaxed);
+        let list_views = std::env::var("VICTORY_LIST_VIEWS")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        LIST_VIEWS.store(list_views, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -678,6 +696,21 @@ pub(crate) fn land_fast() -> bool {
 pub(crate) fn late_wait() -> bool {
     init();
     LATE_WAIT.load(Relaxed)
+}
+
+pub(crate) fn table_ring() -> bool {
+    init();
+    TABLE_RING.load(Relaxed)
+}
+
+pub(crate) fn late_fast() -> bool {
+    init();
+    LATE_FAST.load(Relaxed)
+}
+
+pub(crate) fn list_views() -> bool {
+    init();
+    LIST_VIEWS.load(Relaxed)
 }
 
 pub(crate) fn async_mesh() -> bool {
@@ -1336,6 +1369,36 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid late_wait ignored");
                 }
             }
+            "table_ring" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = TABLE_RING.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: table_ring={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid table_ring ignored");
+                }
+            }
+            "late_fast" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = LATE_FAST.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: late_fast={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid late_fast ignored");
+                }
+            }
+            "list_views" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = LIST_VIEWS.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: list_views={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid list_views ignored");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -1816,5 +1879,14 @@ mod tests {
         assert_eq!(hot_rest_ms(), 50);
         apply_text("watch_fast=0\nhot_rest_ms=0\ncopy_diff=0\nland_fast=0\nlate_wait=0\n");
         assert!(!watch_fast() && hot_rest_ms() == 0 && !copy_diff() && !land_fast() && !late_wait());
+    }
+
+    #[test]
+    fn taskg_switches_default_off_and_toggle_live() {
+        assert!(!table_ring() && !late_fast() && !list_views());
+        apply_text("table_ring=1\nlate_fast=1\nlist_views=1\n");
+        assert!(table_ring() && late_fast() && list_views());
+        apply_text("table_ring=0\nlate_fast=0\nlist_views=0\n");
+        assert!(!table_ring() && !late_fast() && !list_views());
     }
 }

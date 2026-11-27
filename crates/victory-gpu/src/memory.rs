@@ -90,6 +90,34 @@ struct Layout {
     owner: Vec<Option<usize>>,
 }
 
+/// Number of upload staging slots in the page-table ring (`table_ring=1`).
+const RING_SLOTS: usize = 4;
+
+/// Task G `table_ring=1` switch (default OFF).
+pub(crate) fn table_ring_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::table_ring()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_RING").is_some_and(|v| v == "1"))
+    }
+}
+
+/// `[0]` spurious rewrites avoided (gen bumped without `table_generation`),
+/// `[1]` ring-buffered mid-frame GPU copies,
+/// `[2]` ring-full settles forced,
+/// `[3]` deferred view-pair slots freed on settle.
+static TABLE_RING_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_table_ring_stats() -> [u64; 4] {
+    std::array::from_fn(|i| TABLE_RING_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// A view heap's page table, shared by every list using title memory with
 /// the heap bound, and the view pairs of the copies it names.
 struct Shared {
@@ -101,12 +129,25 @@ struct Shared {
     dirty: bool,
     data: usize,
     gpu: u64,
+    /// Upload staging ring `(buffer, mapped_ptr)` used when `table_ring=1`
+    /// rewrites the table while prior GPU flights are still in the air.
+    ring: Vec<(ID3D12Resource, usize)>,
+    ring_next: usize,
+    ring_in_use: usize,
+    /// Pending GPU copy into `vram` before the next submission runs:
+    /// `Some(usize::MAX)` copies from `self.table`, `Some(i)` copies from `self.ring[i]`.
+    pending_copy: Option<usize>,
+    /// Removed view-pair slots deferred until `on_late_settled()` so in-flight
+    /// GPU shaders reading an older page table never see recycled slots.
+    retired_pairs: Vec<u32>,
     /// The pair of null views entries without a copy name.
     null: u32,
     /// Each copy's view pair (its first slot), by copy.
     pairs: HashMap<usize, u32>,
     /// The copies' generation it names ([`crate::shadow::generation`]).
     generation: u64,
+    /// The materialized copies' generation it names ([`crate::shadow::table_generation`]).
+    table_gen: u64,
     layout: Arc<Layout>,
 }
 
@@ -153,7 +194,14 @@ pub(crate) fn needs_vram_post() -> bool {
 pub(crate) fn sync_vram_pre(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) {
     let bytes = (LEVEL1 + (CAPACITY + 1) * BLOCK * 2) as u64 * 4;
     for (_, s) in shared().iter_mut() {
-        if s.dirty {
+        if let Some(slot) = s.pending_copy.take() {
+            s.dirty = false;
+            if let Some(vram) = &s.vram {
+                let src = if slot == usize::MAX { &s.table } else { &s.ring[slot].0 };
+                // SAFETY: live table buffers of `bytes`.
+                unsafe { list.CopyBufferRegion(vram, 0, src, 0, bytes) };
+            }
+        } else if s.dirty {
             s.dirty = false;
             if let Some(vram) = &s.vram {
                 // SAFETY: live table buffers of `bytes`.
@@ -167,6 +215,65 @@ pub(crate) fn sync_vram_pre(list: &windows::Win32::Graphics::Direct3D12::ID3D12G
             // SAFETY: live buffers of `BITMAP_BYTES`.
             unsafe { list.CopyBufferRegion(vram, 0, &zeros, 0, BITMAP_BYTES) };
         }
+    }
+}
+
+/// Whether any `Shared` page table has a pending ring/staging copy into VRAM
+/// (for `table_ring=1` when `vram_shadow_mb == 0`).
+pub(crate) fn has_pending_table_copy() -> bool {
+    shared()
+        .iter()
+        .any(|(_, s)| s.vram.is_some() && (s.pending_copy.is_some() || s.dirty))
+}
+
+/// Records `CopyBufferRegion` for any pending `Shared` page-table staging
+/// updates into their fixed-VA VRAM page tables.
+pub(crate) fn record_pending_table_copies(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+) {
+    let bytes = (LEVEL1 + (CAPACITY + 1) * BLOCK * 2) as u64 * 4;
+    for (_, s) in shared().iter_mut() {
+        let src_slot = s.pending_copy.take().or_else(|| s.dirty.then_some(usize::MAX));
+        if let Some(slot) = src_slot {
+            s.dirty = false;
+            if let Some(vram) = &s.vram {
+                let src = if slot == usize::MAX { &s.table } else { &s.ring[slot].0 };
+                // SAFETY: live table buffers of `bytes`.
+                unsafe { list.CopyBufferRegion(vram, 0, src, 0, bytes) };
+            }
+        }
+    }
+}
+
+/// Called after `late_wait` settles all in-flight GPU work: resets ring-slot
+/// occupancy and frees any view-pair slots retired during mid-frame rewrites.
+pub(crate) fn on_late_settled() {
+    let to_free: Vec<(usize, usize, Vec<u32>)> = {
+        let mut guard = shared();
+        let mut out = Vec::new();
+        for (key, s) in guard.iter_mut() {
+            s.ring_in_use = 0;
+            if !s.retired_pairs.is_empty() {
+                out.push((*key, s.host, std::mem::take(&mut s.retired_pairs)));
+            }
+        }
+        out
+    };
+    let mut freed = 0u64;
+    for (key, expected_host, slots) in to_free {
+        let _ = with_heap(key, |heap| {
+            if std::ptr::from_ref(heap) as usize != expected_host {
+                return;
+            }
+            for slot in slots {
+                heap.raw_pair_at(slot, None, 0);
+                heap.free_pair(slot);
+                freed += 1;
+            }
+        });
+    }
+    if freed > 0 {
+        TABLE_RING_STATS[3].fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -427,7 +534,8 @@ impl Shared {
         crate::host::name(&table, || "title memory page table".into());
         let null = heap.pair()?;
         heap.raw_pair_at(null, None, 0);
-        let vram = (h.vram_shadow_budget() > 0 && crate::host::admit_local_vram(bytes, true))
+        let want_vram = h.vram_shadow_budget() > 0 || table_ring_on();
+        let vram = (want_vram && crate::host::admit_local_vram(bytes, true))
             .then(|| h.default_uav_buffer(bytes))
             .flatten();
         // SAFETY: a live buffer.
@@ -439,26 +547,36 @@ impl Shared {
             dirty: false,
             data: data as usize,
             gpu,
+            ring: Vec::new(),
+            ring_next: 0,
+            ring_in_use: 0,
+            pending_copy: None,
+            retired_pairs: Vec::new(),
             null,
             pairs: HashMap::new(),
             generation: u64::MAX,
+            table_gen: u64::MAX,
             layout: Arc::default(),
         })
     }
 
-    /// Names every host copy there is now (`now`: their generation): view
-    /// pairs made for new copies, those of copies gone made null and given
-    /// back, the table rewritten. Only while no submission runs (the GPU
-    /// reads the table and the views).
-    fn rewrite(&mut self, heap: &HostHeap, now: u64) {
-        self.dirty = true;
+    /// Names every host copy there is now (`now_gen` / `now_table`): view pairs
+    /// made for new copies, those of copies gone made null and given back (or
+    /// deferred into `retired_pairs` when `flying` with `table_ring=1`), the
+    /// table rewritten.
+    fn rewrite(&mut self, heap: &HostHeap, now_gen: u64, now_table: u64, flying: bool) {
+        let use_ring = flying && table_ring_on() && self.vram.is_some() && self.ring_in_use < RING_SLOTS;
         let copies = crate::shadow::all();
         let live: HashSet<usize> = copies.iter().map(|c| Arc::as_ptr(c) as usize).collect();
         self.pairs.retain(|copy, &mut slot| {
             let keep = live.contains(copy);
             if !keep {
-                heap.raw_pair_at(slot, None, 0);
-                heap.free_pair(slot);
+                if use_ring {
+                    self.retired_pairs.push(slot);
+                } else {
+                    heap.raw_pair_at(slot, None, 0);
+                    heap.free_pair(slot);
+                }
             }
             keep
         });
@@ -483,17 +601,54 @@ impl Shared {
         }
         let ranges: Vec<(u64, u64)> = named.iter().map(|c| c.range()).collect();
         let (dwords, blocks, owner) = table(&ranges, &slots, self.null);
-        // SAFETY: the mapping has room for `CAPACITY` blocks, which `table`
-        // keeps to; no submission runs.
-        unsafe { std::ptr::copy_nonoverlapping(dwords.as_ptr(), self.data as *mut u32, dwords.len()) };
-        tracing::debug!(copies = ranges.len(), blocks = blocks.len() - 1, "title memory page table");
+        let wrote_ring = if use_ring {
+            let bytes = (LEVEL1 + (CAPACITY + 1) * BLOCK * 2) as u64 * 4;
+            let slot = self.ring_next;
+            let ok = if slot < self.ring.len() {
+                true
+            } else if let Some(h) = crate::host::host()
+                && let Some((buf, ptr)) = h.upload_buffer(bytes)
+            {
+                crate::host::name(&buf, || format!("title memory page table ring {slot}"));
+                self.ring.push((buf, ptr as usize));
+                true
+            } else {
+                false
+            };
+            if ok && slot < self.ring.len() {
+                let dst = self.ring[slot].1 as *mut u32;
+                // SAFETY: ring upload buffer has room for `CAPACITY` blocks; this
+                // slot is not read by any in-flight GPU submission (`ring_in_use < RING_SLOTS`).
+                unsafe { std::ptr::copy_nonoverlapping(dwords.as_ptr(), dst, dwords.len()) };
+                self.pending_copy = Some(slot);
+                self.ring_next = (slot + 1) % RING_SLOTS;
+                self.ring_in_use += 1;
+                TABLE_RING_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !wrote_ring {
+            self.dirty = true;
+            if self.vram.is_some() {
+                self.pending_copy = Some(usize::MAX);
+            }
+            // SAFETY: the mapping has room for `CAPACITY` blocks, which `table`
+            // keeps to; no submission runs (or GPU settled before this path).
+            unsafe { std::ptr::copy_nonoverlapping(dwords.as_ptr(), self.data as *mut u32, dwords.len()) };
+        }
+        tracing::debug!(copies = ranges.len(), blocks = blocks.len() - 1, ring = wrote_ring, "title memory page table");
         self.layout = Arc::new(Layout {
             bits: named.iter().map(|c| c.dirty_bit()).collect(),
             copies: named,
             blocks,
             owner,
         });
-        self.generation = now;
+        self.generation = now_gen;
+        self.table_gen = now_table;
         stats(|s| s.tables += 1);
     }
 }
@@ -508,17 +663,34 @@ fn layout(key: usize) -> Arc<Layout> {
         .unwrap_or_default()
 }
 
-/// Whether `prepare(key, ...)` would rewrite the page table upload buffer
-/// (cannot safely overwrite while an earlier flight is reading it on the GPU).
+/// Whether `prepare(key, ...)` would overwrite the in-use page table upload
+/// buffer (cannot safely overwrite while an earlier flight is reading it on the GPU).
 pub(crate) fn needs_rewrite(key: usize) -> bool {
-    let now = crate::shadow::generation();
+    let ring = table_ring_on();
+    let now_gen = crate::shadow::generation();
+    let now_table = crate::shadow::table_generation();
     with_heap(key, |heap| {
         let shared = shared();
         let host = std::ptr::from_ref(heap) as usize;
-        shared
-            .iter()
-            .find(|(k, s)| *k == key && s.host == host)
-            .is_some_and(|(_, s)| s.generation != now)
+        let Some((_, s)) = shared.iter().find(|(k, s)| *k == key && s.host == host) else {
+            return false;
+        };
+        if !ring {
+            return s.generation != now_gen;
+        }
+        if s.table_gen == now_table {
+            if s.generation != now_gen {
+                TABLE_RING_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return false;
+        }
+        if s.vram.is_some() {
+            if s.ring_in_use < RING_SLOTS {
+                return false;
+            }
+            TABLE_RING_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
     })
     .unwrap_or(false)
 }
@@ -528,13 +700,21 @@ pub(crate) fn needs_rewrite(key: usize) -> bool {
 /// brought up to date (`add` takes a copy's range, once per submission
 /// until a step writes title memory).
 pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
+    let ring = table_ring_on();
     let layout = with_heap(key, |heap| {
         let mut shared = shared();
         let host = std::ptr::from_ref(heap) as usize;
         let (_, s) = shared.iter_mut().find(|(k, s)| *k == key && s.host == host)?;
-        let now = crate::shadow::generation();
-        if s.generation != now {
-            s.rewrite(heap, now);
+        let now_gen = crate::shadow::generation();
+        let now_table = crate::shadow::table_generation();
+        if ring {
+            if s.table_gen != now_table {
+                s.rewrite(heap, now_gen, now_table, crate::host::late_flying());
+            } else if s.generation != now_gen {
+                s.generation = now_gen;
+            }
+        } else if s.generation != now_gen {
+            s.rewrite(heap, now_gen, now_table, false);
         }
         Some(s.layout.clone())
     })

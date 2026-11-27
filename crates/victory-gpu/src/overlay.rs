@@ -32,7 +32,7 @@ const SLOTS: [(&str, &[&str]); 9] = [
 const BOX_W: i32 = 420;
 const LINE_H: i32 = 18;
 const PAD: i32 = 8;
-const LINES: i32 = 28;
+const LINES: i32 = 30;
 const BOX_H: i32 = PAD * 2 + LINES * LINE_H;
 
 const WHITE: u32 = 0x00E8_E8E8;
@@ -45,8 +45,14 @@ const BACK: u32 = 0x0018_1818;
 static VISIBLE: AtomicBool = AtomicBool::new(true);
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
 static STATUS: Mutex<String> = Mutex::new(String::new());
+static CPU_PANEL: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
 static FLASH: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 static PAINTER: Mutex<Option<Painter>> = Mutex::new(None);
+
+/// Updates the 5 s CPU submit/recording breakdown lines shown in the overlay.
+pub(crate) fn set_cpu_panel(prep: String, rec: String) {
+    *CPU_PANEL.lock().unwrap_or_else(|e| e.into_inner()) = (prep, rec);
+}
 
 /// Whether the box is drawn this frame.
 pub(crate) fn wanted() -> bool {
@@ -515,6 +521,19 @@ fn lines() -> Vec<Vec<(String, u32)>> {
                 color,
             ),
         ]);
+    }
+    {
+        let (prep, rec) = CPU_PANEL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !prep.is_empty() {
+            out.push(vec![("prep: ".into(), CYAN), (prep, WHITE)]);
+        } else {
+            out.push(vec![("prep: measuring (5 s)...".into(), GRAY)]);
+        }
+        if !rec.is_empty() {
+            out.push(vec![("rec: ".into(), CYAN), (rec, WHITE)]);
+        } else {
+            out.push(vec![("rec: measuring (5 s)...".into(), GRAY)]);
+        }
     }
     if crate::live::gpu_timing() {
         // The costliest GPU commands (kind + pipeline), from the last timing line.

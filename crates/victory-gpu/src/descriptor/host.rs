@@ -1648,6 +1648,55 @@ impl HostHeap {
             MIRROR_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some((view, Prepared::None, key));
         }
+        // Task G (`list_views=1`): reuse an already-created CPU staging buffer
+        // descriptor for `key` on this thread via `CopyDescriptorsSimple`,
+        // skipping `view_at`, `prepare`, `shadow::find`/`exact`, and
+        // `CreateShaderResourceView`/`CreateUnorderedAccessView`.
+        if tag == VIEW_TAG && key != 0 && !self.sampler && list_views_on() {
+            if let Some((src_cpu, cached)) = draw_view_cache_get(key) {
+                let _guard = self.slot_lock(index);
+                // SAFETY: the handle is a descriptor slot in title memory.
+                if unsafe { (handle as *const [u32; 3]).read_unaligned() } != [tag, i, generation] {
+                    drop(_guard);
+                    return self.mirror_ex(index, handle, for_draw);
+                }
+                if self.made_load(index) == key {
+                    let fast = self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire);
+                    return Some((cached.view, cached.prepared, if fast == key { key } else { 0 }));
+                }
+                self.made_fast_set(index, 0);
+                self.write_stride(index, cached.stride);
+                self.note_address(index, Some(&cached.view));
+                self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
+                if let Some(h) = host() {
+                    // SAFETY: `self.cpu(index)` is in our shader-visible heap;
+                    // `src_cpu` is in this thread's non-shader-visible staging heap.
+                    unsafe {
+                        h.device.CopyDescriptorsSimple(
+                            1,
+                            self.cpu(index),
+                            src_cpu,
+                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        );
+                    }
+                }
+                self.set_mark(index, cached.mark);
+                #[cfg(feature = "diagnostics")]
+                let skip_viewed = for_draw && crate::live::skip_draw_viewed();
+                #[cfg(not(feature = "diagnostics"))]
+                let skip_viewed = false;
+                if !skip_viewed {
+                    self.viewed.set_seen(index, cached.seen);
+                }
+                self.keep(index, cached.kept);
+                self.made_fast_set(index, key);
+                LIST_VIEWS_STATS[if for_draw { 0 } else { 2 }]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some((cached.view, cached.prepared, key));
+            }
+            LIST_VIEWS_STATS[if for_draw { 1 } else { 3 }]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         let timed = for_draw && crate::live::diag_timers();
         #[cfg(feature = "diagnostics")]
@@ -1783,6 +1832,46 @@ impl HostHeap {
         let t_make = timed.then(std::time::Instant::now);
         let (kept, mark) = if later || hold_neutral {
             (None, None)
+        } else if !self.sampler
+            && list_views_on()
+            && matches!(prepared, Prepared::Buffer(..))
+        {
+            // Create the buffer descriptor in this thread's non-shader-visible
+            // staging heap first, then copy it into the shader-visible slot so
+            // subsequent draws/tables reusing `key` hit `CopyDescriptorsSimple`.
+            if let Some((slot_idx, stage_cpu)) = draw_view_cache_alloc() {
+                let (k, m) = make_marked_prepared(&view, &prepared, stage_cpu);
+                if let Some(ref kept_inner) = k {
+                    if let Some(h) = host() {
+                        // SAFETY: `stage_cpu` is non-shader-visible, `self.cpu(index)` is valid.
+                        unsafe {
+                            h.device.CopyDescriptorsSimple(
+                                1,
+                                self.cpu(index),
+                                stage_cpu,
+                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                            );
+                        }
+                    }
+                    let stride = view_stride(&view) | view_kind(&view);
+                    let seen = seen_from_prepared(&view, &prepared, true);
+                    draw_view_cache_insert(
+                        key,
+                        CachedDrawView {
+                            slot: slot_idx,
+                            view: view.clone(),
+                            prepared: prepared.clone(),
+                            kept: kept_inner.clone(),
+                            mark: m,
+                            stride,
+                            seen,
+                        },
+                    );
+                }
+                (k, m)
+            } else {
+                make_marked_prepared(&view, &prepared, self.cpu(index))
+            }
         } else {
             make_marked_prepared(&view, &prepared, self.cpu(index))
         };
@@ -1934,6 +2023,7 @@ impl HostHeap {
         if slots.is_empty() {
             return;
         }
+        EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         for index in slots {
             let _guard = self.slot_lock(index);
             self.made_fast_set(index, 0);
@@ -2284,6 +2374,154 @@ static MIRROR_SHORT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 pub(crate) fn take_mirror_short_hits() -> u64 {
     MIRROR_SHORT_HITS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Task G (`list_views=1`, default OFF): per-thread CPU staging descriptor
+/// cache (`CopyDescriptorsSimple`) for buffer views + `readable_seen` reuse.
+pub(crate) fn list_views_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::list_views()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS").is_some_and(|v| v == "1"))
+    }
+}
+
+static EVICT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `[0]` draw cache hits, `[1]` draw cache misses,
+/// `[2]` sync cache hits, `[3]` sync cache misses,
+/// `[4]` draw `readable_seen` skips on `mirror_for_draw`.
+static LIST_VIEWS_STATS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub(crate) fn note_list_views_readable_skip() {
+    LIST_VIEWS_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_list_views_stats() -> [u64; 5] {
+    std::array::from_fn(|i| LIST_VIEWS_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+#[derive(Clone)]
+struct CachedDrawView {
+    slot: u32,
+    view: View,
+    prepared: Prepared,
+    kept: Kept,
+    mark: Option<(u32, u32)>,
+    stride: u32,
+    seen: Option<crate::bindless::Seen>,
+}
+
+struct DrawViewCache {
+    stamp: (u16, u64, u64),
+    _heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    next: u32,
+    map: std::collections::HashMap<u64, CachedDrawView>,
+}
+
+impl DrawViewCache {
+    const SLOTS: u32 = 8192;
+
+    fn current_stamp() -> (u16, u64, u64) {
+        (
+            frame_stamp(),
+            EVICT_GEN.load(std::sync::atomic::Ordering::Acquire),
+            crate::shadow::table_generation(),
+        )
+    }
+
+    fn new() -> Option<Self> {
+        let h = host()?;
+        // SAFETY: plain non-shader-visible CPU descriptor heap creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = h
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Self::SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .ok()?;
+            let step = h
+                .device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some(Self {
+                stamp: Self::current_stamp(),
+                _heap: heap,
+                start,
+                step,
+                next: 0,
+                map: std::collections::HashMap::with_capacity(512),
+            })
+        }
+    }
+
+    #[inline]
+    fn cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.start + (slot as usize) * self.step,
+        }
+    }
+
+    fn ensure_fresh(&mut self) {
+        let now = Self::current_stamp();
+        if self.stamp != now {
+            self.map.clear();
+            self.next = 0;
+            self.stamp = now;
+        }
+    }
+}
+
+thread_local! {
+    static DRAW_VIEW_CACHE: std::cell::RefCell<Option<DrawViewCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn draw_view_cache_get(key: u64) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, CachedDrawView)> {
+    DRAW_VIEW_CACHE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let cache = borrow.as_mut()?;
+        cache.ensure_fresh();
+        let entry = cache.map.get(&key)?;
+        Some((cache.cpu(entry.slot), entry.clone()))
+    })
+}
+
+fn draw_view_cache_alloc() -> Option<(u32, D3D12_CPU_DESCRIPTOR_HANDLE)> {
+    DRAW_VIEW_CACHE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if borrow.is_none() {
+            *borrow = DrawViewCache::new();
+        }
+        let cache = borrow.as_mut()?;
+        cache.ensure_fresh();
+        if cache.next >= DrawViewCache::SLOTS {
+            cache.map.clear();
+            cache.next = 0;
+        }
+        let slot = cache.next;
+        cache.next += 1;
+        Some((slot, cache.cpu(slot)))
+    })
+}
+
+fn draw_view_cache_insert(key: u64, entry: CachedDrawView) {
+    DRAW_VIEW_CACHE.with(|cell| {
+        if let Some(cache) = cell.borrow_mut().as_mut() {
+            cache.map.insert(key, entry);
+        }
+    });
 }
 
 #[derive(Clone)]

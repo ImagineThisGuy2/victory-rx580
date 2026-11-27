@@ -157,6 +157,27 @@ const RECORD_OP_NAMES: [&str; RECORD_OPS] = [
 ];
 static RECORD_OP_CALLS: [AtomicU64; RECORD_OPS] = [const { AtomicU64::new(0) }; RECORD_OPS];
 static RECORD_OP_NS: [AtomicU64; RECORD_OPS] = [const { AtomicU64::new(0) }; RECORD_OPS];
+static RECORD_OP_MAX_NS: [AtomicU64; RECORD_OPS] = [const { AtomicU64::new(0) }; RECORD_OPS];
+/// Per-op call-duration histogram buckets:
+/// `[0]` <1us, `[1]` 1-10us, `[2]` 10-50us, `[3]` 50-200us, `[4]` >=200us.
+const REC_HIST_BUCKETS: usize = 5;
+static RECORD_OP_HIST: [[AtomicU64; REC_HIST_BUCKETS]; RECORD_OPS] =
+    [const { [const { AtomicU64::new(0) }; REC_HIST_BUCKETS] }; RECORD_OPS];
+
+#[inline]
+fn hist_bucket(ns: u64) -> usize {
+    if ns < 1_000 {
+        0
+    } else if ns < 10_000 {
+        1
+    } else if ns < 50_000 {
+        2
+    } else if ns < 200_000 {
+        3
+    } else {
+        4
+    }
+}
 
 /// Notes one command-list recording call of kind `op` that began at `started`.
 pub(crate) fn recorded_op(op: RecordOp, started: std::time::Instant) {
@@ -166,6 +187,8 @@ pub(crate) fn recorded_op(op: RecordOp, started: std::time::Instant) {
     let idx = op as usize;
     RECORD_OP_CALLS[idx].fetch_add(1, Relaxed);
     RECORD_OP_NS[idx].fetch_add(ns, Relaxed);
+    RECORD_OP_MAX_NS[idx].fetch_max(ns, Relaxed);
+    RECORD_OP_HIST[idx][hist_bucket(ns)].fetch_add(1, Relaxed);
 }
 
 /// Takes `(calls, nanoseconds)` of command-list recording since the last call.
@@ -176,19 +199,99 @@ pub(crate) fn take_recording() -> (u64, u64) {
     )
 }
 
-/// Takes non-zero `(name, calls, ns)` recording ops since the last call, sorted
-/// by descending total time.
-pub(crate) fn take_recording_ops() -> Vec<(&'static str, u64, u64)> {
+/// Detailed per-op recording statistics including latency histogram buckets
+/// (`<1us`, `1-10us`, `10-50us`, `50-200us`, `>=200us`) and max call latency.
+pub(crate) struct RecordOpStat {
+    pub(crate) name: &'static str,
+    pub(crate) calls: u64,
+    pub(crate) ns: u64,
+    pub(crate) max_ns: u64,
+    pub(crate) hist: [u64; REC_HIST_BUCKETS],
+}
+
+/// Takes non-zero recording ops since the last call, sorted by descending total time.
+pub(crate) fn take_recording_ops() -> Vec<RecordOpStat> {
     let mut out = Vec::with_capacity(RECORD_OPS);
     for i in 0..RECORD_OPS {
         let calls = RECORD_OP_CALLS[i].swap(0, Relaxed);
         let ns = RECORD_OP_NS[i].swap(0, Relaxed);
+        let max_ns = RECORD_OP_MAX_NS[i].swap(0, Relaxed);
+        let hist = std::array::from_fn(|b| RECORD_OP_HIST[i][b].swap(0, Relaxed));
         if calls > 0 {
-            out.push((RECORD_OP_NAMES[i], calls, ns));
+            out.push(RecordOpStat {
+                name: RECORD_OP_NAMES[i],
+                calls,
+                ns,
+                max_ns,
+                hist,
+            });
         }
     }
-    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out.sort_by(|a, b| b.ns.cmp(&a.ns));
     out
+}
+
+/// Per-step CPU breakdown of `submit_busy` (`submit_ops:` 5 s log line & overlay).
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub(crate) enum SubmitStep {
+    SyncHeaps = 0,
+    LateCheck = 1,
+    SettleCopyBack = 2,
+    Housekeep = 3,
+    Uploads = 4,
+    DeferredBuild = 5,
+    BatchFlush = 6,
+    Prelude = 7,
+    D3dSubmit = 8,
+}
+const SUBMIT_STEPS: usize = 9;
+const SUBMIT_STEP_NAMES: [&str; SUBMIT_STEPS] = [
+    "sync_heaps",
+    "late_check",
+    "settle_cb",
+    "housekeep",
+    "uploads",
+    "deferred",
+    "batch_flush",
+    "prelude",
+    "d3d_submit",
+];
+static SUBMIT_STEP_CALLS: [AtomicU64; SUBMIT_STEPS] = [const { AtomicU64::new(0) }; SUBMIT_STEPS];
+static SUBMIT_STEP_US: [AtomicU64; SUBMIT_STEPS] = [const { AtomicU64::new(0) }; SUBMIT_STEPS];
+
+/// Records elapsed microseconds for one `submit_busy` sub-step.
+#[inline]
+pub(crate) fn submit_step(step: SubmitStep, started: std::time::Instant) {
+    submit_step_us(step, started.elapsed().as_micros() as u64);
+}
+
+/// Records `us` microseconds directly for one `submit_busy` sub-step.
+#[inline]
+pub(crate) fn submit_step_us(step: SubmitStep, us: u64) {
+    let idx = step as usize;
+    SUBMIT_STEP_CALLS[idx].fetch_add(1, Relaxed);
+    SUBMIT_STEP_US[idx].fetch_add(us, Relaxed);
+}
+
+/// Current cumulative `BatchFlush` microseconds (monotonic counter used to
+/// subtract mid-`run_deferred` flushes from `DeferredBuild` so steps do not double-count).
+#[inline]
+pub(crate) fn batch_flush_us_now() -> u64 {
+    SUBMIT_STEP_US[SubmitStep::BatchFlush as usize].load(Relaxed)
+}
+
+/// Takes `(name, calls, us)` for all `submit_busy` steps since the last call,
+/// preserving a stable index order `[sync_heaps, late_check, settle_cb, housekeep,
+/// uploads, deferred, batch_flush, prelude, d3d_submit]`.
+pub(crate) fn take_submit_steps() -> [(&'static str, u64, u64); SUBMIT_STEPS] {
+    std::array::from_fn(|i| {
+        (
+            SUBMIT_STEP_NAMES[i],
+            SUBMIT_STEP_CALLS[i].swap(0, Relaxed),
+            SUBMIT_STEP_US[i].swap(0, Relaxed),
+        )
+    })
 }
 
 /// Sub-step timing breakdown for indirect/draw recording (`indirect_ops:` line).
