@@ -1479,6 +1479,8 @@ impl HostHeap {
                                 .map(|a| a.load(std::sync::atomic::Ordering::Acquire));
                             if tag != VIEW_TAG {
                                 if m.is_none_or(|v| v != 0) {
+                                    #[cfg(feature = "diagnostics")]
+                                    crate::copystat::note_stale_kind(0, 1);
                                     stale.push(slot);
                                 }
                             } else {
@@ -1495,7 +1497,14 @@ impl HostHeap {
                                     m.load(std::sync::atomic::Ordering::Acquire)
                                         != (u64::from(generation) << 32 | u64::from(view))
                                 }
-                                Some(m) => m.load(std::sync::atomic::Ordering::Acquire) != 0,
+                                Some(m) => {
+                                    let dead = m.load(std::sync::atomic::Ordering::Acquire) != 0;
+                                    #[cfg(feature = "diagnostics")]
+                                    if dead {
+                                        crate::copystat::note_stale_kind(1, 1);
+                                    }
+                                    dead
+                                }
                                 None => true,
                             };
                             if need {
@@ -1549,15 +1558,45 @@ impl HostHeap {
                 t_scan.elapsed().as_micros() as u64,
             );
             crate::copystat::sync_sub_counts(false, 0, stale.len() as u64);
+            if stale.len() >= 8 {
+                let mut uniq = std::collections::HashSet::with_capacity(stale.len());
+                let mut dups = 0u64;
+                for &slot in &stale {
+                    let at = (start + u64::from(slot) * 32) as *const [u32; 3];
+                    // SAFETY: descriptor slot in title memory.
+                    let [tag, id, g] = unsafe { at.read_unaligned() };
+                    if tag == VIEW_TAG {
+                        let k = u64::from(g) << 32 | u64::from(id);
+                        if !uniq.insert(k) {
+                            dups += 1;
+                        }
+                    }
+                }
+                if dups > 0 {
+                    crate::copystat::note_stale_kind(7, dups);
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         let t_mirror = std::time::Instant::now();
         let short_mode = super::mirror_fast_mode() & 2 != 0 && !self.sampler;
+        let use_pool = sync_pool_on();
         if stale.len() >= 64 {
             if short_mode {
                 let chunks: Vec<&[u32]> = stale.chunks(64).collect();
-                crate::texture::in_parallel(chunks.len(), |c| {
-                    self.mirror_batch_short(chunks[c], start, 32);
+                if use_pool {
+                    crate::texture::in_parallel_pooled(chunks.len(), 1, |c| {
+                        self.mirror_batch_short(chunks[c], start, 32);
+                    });
+                } else {
+                    crate::texture::in_parallel(chunks.len(), |c| {
+                        self.mirror_batch_short(chunks[c], start, 32);
+                    });
+                }
+            } else if use_pool {
+                crate::texture::in_parallel_pooled(stale.len(), 32, |k| {
+                    let i = stale[k];
+                    self.mirror(i, start + u64::from(i) * 32, false);
                 });
             } else {
                 crate::texture::in_parallel(stale.len(), |k| {
@@ -1718,7 +1757,13 @@ impl HostHeap {
         let timed = for_draw && crate::live::diag_timers();
         #[cfg(feature = "diagnostics")]
         let t_va = timed.then(std::time::Instant::now);
+        #[cfg(feature = "diagnostics")]
+        let t_va_sync = (!for_draw).then(std::time::Instant::now);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = t_va_sync {
+            crate::copystat::add_stale_sub_ns(0, t.elapsed().as_nanos() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(t) = t_va {
             MIRROR_SUB_NS[0].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1758,8 +1803,26 @@ impl HostHeap {
         // until read (`later = true`), but if a host texture for that memory
         // ALREADY exists in VRAM, bind it immediately so rewritten heap slots
         // never flash pitch-black for 1-2 frames.
+        #[cfg(feature = "diagnostics")]
+        let t_hp_sync = (!for_draw).then(std::time::Instant::now);
         let already_made = !for_draw && is_placed_texture(&view) && has_made_placed_texture(&view);
         let later = !for_draw && is_placed_texture(&view) && !already_made;
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = t_hp_sync {
+            crate::copystat::add_stale_sub_ns(1, t.elapsed().as_nanos() as u64);
+            let kind = if later {
+                2 // placed_later
+            } else if already_made {
+                3 // placed_made
+            } else if is_texture(&view) {
+                4 // committed tex
+            } else if matches!(view, View::Constant(..)) {
+                5 // buf_const
+            } else {
+                6 // buf_other
+            };
+            crate::copystat::note_stale_kind(kind, 1);
+        }
         if already_made {
             SHOW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1769,11 +1832,17 @@ impl HostHeap {
         // arena alloc/free, no double slot lock).
         #[cfg(feature = "diagnostics")]
         let t_prep = timed.then(std::time::Instant::now);
+        #[cfg(feature = "diagnostics")]
+        let t_prep_sync = (!for_draw).then(std::time::Instant::now);
         let prepared = if !later {
             prepare(&view, for_draw)
         } else {
             Prepared::None
         };
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = t_prep_sync {
+            crate::copystat::add_stale_sub_ns(2, t.elapsed().as_nanos() as u64);
+        }
         if let Prepared::Texture(_, copy) = &prepared {
             if already_made {
                 if stamp_rebound_on() {
@@ -1847,6 +1916,8 @@ impl HostHeap {
         self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "diagnostics")]
         let t_make = timed.then(std::time::Instant::now);
+        #[cfg(feature = "diagnostics")]
+        let t_make_sync = (!for_draw).then(std::time::Instant::now);
         let (kept, mark) = if later || hold_neutral {
             (None, None)
         } else if !self.sampler
@@ -1908,9 +1979,15 @@ impl HostHeap {
         if let Some(t) = t_make {
             MIRROR_SUB_NS[2].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = t_make_sync {
+            crate::copystat::add_stale_sub_ns(3, t.elapsed().as_nanos() as u64);
+        }
         let kept_ok = kept.is_some();
         #[cfg(feature = "diagnostics")]
         let t_viewed = timed.then(std::time::Instant::now);
+        #[cfg(feature = "diagnostics")]
+        let t_viewed_sync = (!for_draw).then(std::time::Instant::now);
         if !self.sampler {
             #[cfg(feature = "diagnostics")]
             let skip_viewed =
@@ -1928,14 +2005,24 @@ impl HostHeap {
         if let Some(t) = t_viewed {
             MIRROR_SUB_NS[3].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = t_viewed_sync {
+            crate::copystat::add_stale_sub_ns(4, t.elapsed().as_nanos() as u64);
+        }
         let kept_res = kept.flatten();
         let has_kept = kept_res.is_some();
         #[cfg(feature = "diagnostics")]
         let t_keep = timed.then(std::time::Instant::now);
+        #[cfg(feature = "diagnostics")]
+        let t_keep_sync = (!for_draw).then(std::time::Instant::now);
         self.keep(index, kept_res);
         #[cfg(feature = "diagnostics")]
         if let Some(t) = t_keep {
             MIRROR_SUB_NS[4].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = t_keep_sync {
+            crate::copystat::add_stale_sub_ns(5, t.elapsed().as_nanos() as u64);
         }
         let published = if !later && !hold_neutral && (self.sampler || !is_texture(&view) || has_kept)
         {
@@ -2404,6 +2491,18 @@ pub(crate) fn list_views_on() -> bool {
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS").is_some_and(|v| v == "1"))
+    }
+}
+
+pub(crate) fn sync_pool_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::sync_pool()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_POOL").is_some_and(|v| v == "1"))
     }
 }
 

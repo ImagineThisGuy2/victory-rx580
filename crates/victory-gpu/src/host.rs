@@ -339,6 +339,148 @@ static GPU_ROOT_CBV_STATS: [std::sync::atomic::AtomicU64; 2] =
 static GPU_BUF_COPY_STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+// ---------------------------------------------------------------------------
+// Task I: 1-frame submit-thread millisecond timeline (`timeline=1` one-shot).
+// Zero overhead when off (single `TIMELINE_STATE` relaxed atomic check).
+#[cfg(feature = "diagnostics")]
+mod timeline {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// 0 = idle, 1 = armed (starts on next present), 2 = recording current frame.
+    static STATE: AtomicU8 = AtomicU8::new(0);
+
+    struct Entry {
+        start_us: u64,
+        dur_us: u64,
+        kind: &'static str,
+        detail: String,
+    }
+
+    struct Buf {
+        t0: Instant,
+        frame_start: u64,
+        entries: Vec<Entry>,
+    }
+
+    static BUF: Mutex<Option<Buf>> = Mutex::new(None);
+
+    pub(crate) fn arm() {
+        STATE.store(1, Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn active() -> bool {
+        STATE.load(Relaxed) == 2
+    }
+
+    pub(crate) fn event(kind: &'static str, started: Instant, detail: String) {
+        if STATE.load(Relaxed) != 2 {
+            return;
+        }
+        let now = Instant::now();
+        let mut g = BUF.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = g.as_mut() else { return };
+        if b.entries.len() >= 512 {
+            return;
+        }
+        let start_us = started.saturating_duration_since(b.t0).as_micros() as u64;
+        let dur_us = now.saturating_duration_since(started).as_micros() as u64;
+        b.entries.push(Entry { start_us, dur_us, kind, detail });
+    }
+
+    pub(crate) fn mark(kind: &'static str, detail: String) {
+        if STATE.load(Relaxed) != 2 {
+            return;
+        }
+        let now = Instant::now();
+        let mut g = BUF.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = g.as_mut() else { return };
+        if b.entries.len() >= 512 {
+            return;
+        }
+        let start_us = now.saturating_duration_since(b.t0).as_micros() as u64;
+        b.entries.push(Entry { start_us, dur_us: 0, kind, detail });
+    }
+
+    pub(crate) fn on_present(frame: u64, started: Instant) {
+        let st = STATE.load(Relaxed);
+        if st == 0 {
+            return;
+        }
+        if st == 1 {
+            let mut g = BUF.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(Buf {
+                t0: Instant::now(),
+                frame_start: frame,
+                entries: Vec::with_capacity(256),
+            });
+            STATE.store(2, Relaxed);
+            tracing::info!("timeline: started capture after frame {frame}");
+            return;
+        }
+        // st == 2 -> finish capture and dump ordered timeline.
+        event("present", started, format!("frame={frame}"));
+        STATE.store(0, Relaxed);
+        let captured = BUF.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(b) = captured else { return };
+        let total_ms = b.t0.elapsed().as_secs_f64() * 1000.0;
+        let (mut idle_us, mut gpu_us, mut work_us, mut pres_us) = (0u64, 0u64, 0u64, 0u64);
+        for e in &b.entries {
+            match e.kind {
+                "idle_wait" => idle_us += e.dur_us,
+                "gpu_wait" => gpu_us += e.dur_us,
+                "present" => pres_us += e.dur_us,
+                "piece" => {}
+                _ => work_us += e.dur_us,
+            }
+        }
+        tracing::info!(
+            "timeline (frame {} -> {}, total {total_ms:.1}ms, {} events): \
+             work {:.1}ms | gpu_wait {:.1}ms | idle_wait_piece {:.1}ms | present {:.1}ms",
+            b.frame_start,
+            frame,
+            b.entries.len(),
+            work_us as f64 / 1000.0,
+            gpu_us as f64 / 1000.0,
+            idle_us as f64 / 1000.0,
+            pres_us as f64 / 1000.0,
+        );
+        for e in &b.entries {
+            if e.dur_us >= 100 || e.kind == "piece" || e.kind == "present" || e.kind == "gpu_wait" {
+                tracing::info!(
+                    "  tl [+{:6.1}ms {:5.1}ms] {:<11} {}",
+                    e.start_us as f64 / 1000.0,
+                    e.dur_us as f64 / 1000.0,
+                    e.kind,
+                    e.detail,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn arm_timeline() {
+    timeline::arm();
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn timeline_event(kind: &'static str, started: Instant, detail: String) {
+    timeline::event(kind, started, detail);
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn timeline_mark(kind: &'static str, detail: String) {
+    timeline::mark(kind, detail);
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn timeline_on_present(frame: u64, started: Instant) {
+    timeline::on_present(frame, started);
+}
+
 const LATE_MAX_LISTS: usize = 256;
 
 const LATE_WHY_SYNC: usize = 0;
@@ -2834,6 +2976,15 @@ impl Host {
             }
             let wait_us = wait_at.elapsed().as_micros() as u64;
             #[cfg(feature = "diagnostics")]
+            if timeline::active() {
+                let why_name = LATE_WHY_NAMES[why.min(LATE_WHY_N - 1)];
+                timeline::event(
+                    "gpu_wait",
+                    wait_at,
+                    format!("{why_name}@{addr:#x}+{len:#x} fl={flight_count}"),
+                );
+            }
+            #[cfg(feature = "diagnostics")]
             let settle_cpu_t0 = Instant::now();
             LATE_WHY_US[why.min(LATE_WHY_N - 1)].fetch_add(wait_us, Ordering::Relaxed);
             SUBMISSION_US[1].fetch_add(wait_us, Ordering::Relaxed);
@@ -2953,7 +3104,12 @@ impl Host {
             self.log_messages();
             crate::texture::recycle();
             #[cfg(feature = "diagnostics")]
-            crate::copystat::submit_step(crate::copystat::SubmitStep::SettleCopyBack, settle_cpu_t0);
+            {
+                crate::copystat::submit_step(crate::copystat::SubmitStep::SettleCopyBack, settle_cpu_t0);
+                if timeline::active() {
+                    timeline::event("settle_cb", settle_cpu_t0, format!("fl={flight_count}"));
+                }
+            }
         }
         // Replay bottom-of-pipe writes and queue fence signals in exact original order,
         // and recycle every flight's host lists & upload lists.
@@ -3058,6 +3214,9 @@ impl Host {
             {
                 drop(syncing);
                 crate::copystat::submit_step(crate::copystat::SubmitStep::SyncHeaps, sync_t0);
+                if timeline::active() {
+                    timeline::event("sync_heaps", sync_t0, format!("heaps={}", heaps.len()));
+                }
             }
         }
 
@@ -3067,7 +3226,13 @@ impl Host {
             let chk_t0 = Instant::now();
             let blocked = late_blocked(&seg_refs, &heaps, &textures);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::submit_step(crate::copystat::SubmitStep::LateCheck, chk_t0);
+            {
+                crate::copystat::submit_step(crate::copystat::SubmitStep::LateCheck, chk_t0);
+                if timeline::active() {
+                    let why = blocked.map_or("ok", |(w, _, _)| LATE_WHY_NAMES[w.min(LATE_WHY_N - 1)]);
+                    timeline::event("late_check", chk_t0, why.to_string());
+                }
+            }
             if let Some((why, addr, len)) = blocked {
                 self.settle_late_locked(&mut submitted, &mut work, why, addr, len);
             }
@@ -3080,7 +3245,12 @@ impl Host {
             crate::shadow::let_go_idle();
             crate::shadow::flush_forgotten();
             #[cfg(feature = "diagnostics")]
-            crate::copystat::submit_step(crate::copystat::SubmitStep::Housekeep, hk_t0);
+            {
+                crate::copystat::submit_step(crate::copystat::SubmitStep::Housekeep, hk_t0);
+                if timeline::active() {
+                    timeline::event("housekeep", hk_t0, String::new());
+                }
+            }
         }
 
         #[cfg(feature = "diagnostics")]
@@ -3094,6 +3264,13 @@ impl Host {
         {
             drop(uploading);
             crate::copystat::submit_step(crate::copystat::SubmitStep::Uploads, up_t0);
+            if timeline::active() {
+                timeline::event(
+                    "uploads",
+                    up_t0,
+                    if uploads.is_some() { "yes".into() } else { "none".into() },
+                );
+            }
         }
 
         let mut lists: Vec<Option<ID3D12CommandList>> =
@@ -3104,6 +3281,8 @@ impl Host {
         let mut new_shadows: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)> = Vec::new();
         let mut new_writes: Vec<(usize, crate::queue::Written, usize)> = Vec::new();
         let has_async = {
+            #[cfg(feature = "diagnostics")]
+            let tl_def_t0 = Instant::now();
             let runs: Vec<&HostList> = uploads
                 .as_ref()
                 .map(|u| u.list())
@@ -3152,9 +3331,19 @@ impl Host {
                 preludes.push(prelude);
                 lists.push(list.list.cast().ok());
             }
+            #[cfg(feature = "diagnostics")]
+            if timeline::active() {
+                timeline::event("deferred", tl_def_t0, format!("runs={}", runs.len()));
+            }
             runs.iter().any(|l| l.has_async_steps())
         };
+        #[cfg(feature = "diagnostics")]
+        let t_fl_final = Instant::now();
         batch.flush();
+        #[cfg(feature = "diagnostics")]
+        if timeline::active() {
+            timeline::event("batch_flush", t_fl_final, String::new());
+        }
         #[cfg(feature = "diagnostics")]
         let sub_t0 = Instant::now();
         if vram_shadow_enabled() {
@@ -3214,7 +3403,12 @@ impl Host {
             line.lists >= LATE_MAX_LISTS
         };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::submit_step(crate::copystat::SubmitStep::D3dSubmit, sub_t0);
+        {
+            crate::copystat::submit_step(crate::copystat::SubmitStep::D3dSubmit, sub_t0);
+            if timeline::active() {
+                timeline::event("d3d_submit", sub_t0, format!("t={target}"));
+            }
+        }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         if hit_most {
             self.settle_late_locked(&mut submitted, &mut work, LATE_WHY_MOST, 0, 0);
@@ -3363,7 +3557,13 @@ impl Host {
             }
             runs.iter().any(|l| l.has_async_steps())
         };
+        #[cfg(feature = "diagnostics")]
+        let t_fl_final = Instant::now();
         batch.flush();
+        #[cfg(feature = "diagnostics")]
+        if timeline::active() {
+            timeline::event("batch_flush", t_fl_final, String::new());
+        }
         #[cfg(feature = "diagnostics")]
         let sub_t0 = Instant::now();
         if vram_shadow_enabled() {
@@ -3401,7 +3601,12 @@ impl Host {
             }
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::submit_step(crate::copystat::SubmitStep::D3dSubmit, sub_t0);
+        {
+            crate::copystat::submit_step(crate::copystat::SubmitStep::D3dSubmit, sub_t0);
+            if timeline::active() {
+                timeline::event("d3d_submit", sub_t0, format!("t={target}"));
+            }
+        }
         drop(seg_refs);
         self.card_sent();
         drop(submitted);
@@ -6802,6 +7007,20 @@ impl Meter {
                             parts.join(" | ")
                         );
                     }
+                    let (idle_us, idle_calls, wakes) = crate::copystat::take_async_idle();
+                    if idle_calls > 0 {
+                        tracing::info!(
+                            "async_idle: {:.1}ms/f ({:.0}x, wakes sub={:.0} sig={:.0} wait={:.0} fence={:.0} pres={:.0} tmr={:.0})",
+                            idle_us as f64 / 1000.0 / copy_frames,
+                            idle_calls as f64 / copy_frames,
+                            wakes[0] as f64 / copy_frames,
+                            wakes[1] as f64 / copy_frames,
+                            wakes[2] as f64 / copy_frames,
+                            wakes[3] as f64 / copy_frames,
+                            wakes[4] as f64 / copy_frames,
+                            wakes[5] as f64 / copy_frames,
+                        );
+                    }
                 }
                 let rec_ops = crate::copystat::take_recording_ops();
                 if !rec_ops.is_empty() {
@@ -6901,6 +7120,49 @@ impl Meter {
                         sync_aux[0] as f64 / copy_frames,
                         sync_aux[1] as f64 / copy_frames,
                         sync_aux[2] as f64 / copy_frames,
+                    );
+                }
+                let (fm_ops, fm_aux) = crate::copystat::take_flush_mesh_ops();
+                if !fm_ops.is_empty() {
+                    let parts: Vec<String> = fm_ops
+                        .iter()
+                        .map(|&(name, calls, ns)| {
+                            format!(
+                                "{name} {:.1}ms ({:.0}x)",
+                                ns as f64 / 1e6 / copy_frames,
+                                calls as f64 / copy_frames,
+                            )
+                        })
+                        .collect();
+                    tracing::info!(
+                        "flush_mesh_ops (fl={:.0}/f it={:.0}/f runs={:.0}/f ud={:.0}/f reuse={:.0}/f): {}",
+                        fm_aux[0] as f64 / copy_frames,
+                        fm_aux[1] as f64 / copy_frames,
+                        fm_aux[2] as f64 / copy_frames,
+                        fm_aux[3] as f64 / copy_frames,
+                        fm_aux[4] as f64 / copy_frames,
+                        parts.join(" | "),
+                    );
+                }
+                let (st_k, st_ns) = crate::copystat::take_stale_diag();
+                if st_k.iter().any(|&v| v > 0) || st_ns.iter().any(|&v| v > 0) {
+                    tracing::info!(
+                        "mirror_stale_diag: kinds[non_tag={:.0} dead={:.0} pl_later={:.0} pl_made={:.0} tex={:.0} cbv={:.0} buf={:.0} dup_key={:.0}] \
+                         sub_ms[view_at={:.1} has_pl={:.1} prep={:.1} make={:.1} viewed={:.1} keep={:.1}]",
+                        st_k[0] as f64 / copy_frames,
+                        st_k[1] as f64 / copy_frames,
+                        st_k[2] as f64 / copy_frames,
+                        st_k[3] as f64 / copy_frames,
+                        st_k[4] as f64 / copy_frames,
+                        st_k[5] as f64 / copy_frames,
+                        st_k[6] as f64 / copy_frames,
+                        st_k[7] as f64 / copy_frames,
+                        st_ns[0] as f64 / 1e6 / copy_frames,
+                        st_ns[1] as f64 / 1e6 / copy_frames,
+                        st_ns[2] as f64 / 1e6 / copy_frames,
+                        st_ns[3] as f64 / 1e6 / copy_frames,
+                        st_ns[4] as f64 / 1e6 / copy_frames,
+                        st_ns[5] as f64 / 1e6 / copy_frames,
                     );
                 }
                 // Feed concise CPU prep & recording breakdown rows to the in-game overlay.
@@ -8640,6 +8902,33 @@ mod present_plane_tests {
         let (sy, aux) = crate::copystat::take_sync_subs();
         assert_eq!(sy[0], ("take_pages", 333));
         assert_eq!(aux, [1, 12, 400]);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn taski_pooled_parallel_and_flush_mesh_stale_counters() {
+        let sum = std::sync::atomic::AtomicUsize::new(0);
+        crate::texture::in_parallel_pooled(257, 16, |i| {
+            sum.fetch_add(i + 1, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 257 * 258 / 2);
+
+        let _ = crate::copystat::take_flush_mesh_ops();
+        crate::copystat::flush_mesh_step_ns(crate::copystat::FlushMeshStep::P2UserData, 500_000);
+        crate::copystat::flush_mesh_aux(0, 1);
+        crate::copystat::flush_mesh_aux(1, 176);
+        let (fm, aux) = crate::copystat::take_flush_mesh_ops();
+        assert_eq!(fm[0].0, "p2_ud");
+        assert_eq!(fm[0].2, 500_000);
+        assert_eq!(aux[0], 1);
+        assert_eq!(aux[1], 176);
+
+        let _ = crate::copystat::take_stale_diag();
+        crate::copystat::note_stale_kind(6, 12);
+        crate::copystat::add_stale_sub_ns(4, 99_000);
+        let (k, ns) = crate::copystat::take_stale_diag();
+        assert_eq!(k[6], 12);
+        assert_eq!(ns[4], 99_000);
     }
 }
 

@@ -570,6 +570,135 @@ pub(crate) fn in_parallel(n: usize, f: impl Fn(usize) + Sync) {
     });
 }
 
+/// Task I (`sync_pool=1`, default OFF): runs `f(0..n)` in `chunk`-sized slices
+/// on a persistent 2..=4-thread pool (zero per-call OS thread spawn/join and
+/// 32x fewer atomic steals). Caller participates as a worker.
+pub(crate) fn in_parallel_pooled<F: Fn(usize) + Sync>(n: usize, chunk: usize, f: F) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let chunk = chunk.max(1);
+    if n <= chunk {
+        (0..n).for_each(f);
+        return;
+    }
+    struct Job {
+        epoch: u64,
+        n: usize,
+        chunk: usize,
+        next: *const AtomicUsize,
+        done: *const AtomicUsize,
+        func: *const (),
+        trampoline: fn(*const (), usize),
+    }
+    // SAFETY: `Job` pointers target caller stack variables kept live until all
+    // worker threads finish and increment `done` before this function returns.
+    unsafe impl Send for Job {}
+
+    struct Pool {
+        state: std::sync::Mutex<Job>,
+        cv: std::sync::Condvar,
+        done_cv: std::sync::Condvar,
+        threads: usize,
+    }
+
+    fn trampoline<F: Fn(usize) + Sync>(ptr: *const (), i: usize) {
+        // SAFETY: `ptr` points to the live closure `F` on the caller's stack.
+        unsafe { (&*ptr.cast::<F>())(i) };
+    }
+
+    static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    static POOL_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    let pool = POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(3, |c| c.get() / 2)
+            .clamp(2, 4);
+        Pool {
+            state: std::sync::Mutex::new(Job {
+                epoch: 0,
+                n: 0,
+                chunk: 1,
+                next: std::ptr::null(),
+                done: std::ptr::null(),
+                func: std::ptr::null(),
+                trampoline: trampoline::<fn(usize)>,
+            }),
+            cv: std::sync::Condvar::new(),
+            done_cv: std::sync::Condvar::new(),
+            threads,
+        }
+    });
+    static SPAWNED: std::sync::Once = std::sync::Once::new();
+    SPAWNED.call_once(|| {
+        for idx in 0..pool.threads {
+            let _ = std::thread::Builder::new()
+                .name(format!("victory-sync-{idx}"))
+                .spawn(move || {
+                    let mut seen = 0u64;
+                    loop {
+                        let (n, chunk, next_p, done_p, func_p, tramp) = {
+                            let mut g = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while g.epoch == seen {
+                                g = pool.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen = g.epoch;
+                            (g.n, g.chunk, g.next, g.done, g.func, g.trampoline)
+                        };
+                        // SAFETY: caller blocks on `done_cv` until all workers finish.
+                        let next = unsafe { &*next_p };
+                        loop {
+                            let start = next.fetch_add(chunk, Ordering::Relaxed);
+                            if start >= n {
+                                break;
+                            }
+                            let end = (start + chunk).min(n);
+                            for i in start..end {
+                                tramp(func_p, i);
+                            }
+                        }
+                        // SAFETY: `done_p` stays valid until `done_cv` wakes caller.
+                        let prev = unsafe { &*done_p }.fetch_add(1, Ordering::AcqRel);
+                        if prev + 1 >= pool.threads {
+                            let _g = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                            pool.done_cv.notify_one();
+                        }
+                    }
+                });
+        }
+    });
+
+    let Ok(_serial) = POOL_SERIAL.try_lock() else {
+        (0..n).for_each(f);
+        return;
+    };
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    {
+        let mut g = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.n = n;
+        g.chunk = chunk;
+        g.next = &next;
+        g.done = &done;
+        g.func = (&raw const f).cast();
+        g.trampoline = trampoline::<F>;
+        g.epoch = g.epoch.wrapping_add(1);
+        pool.cv.notify_all();
+    }
+    loop {
+        let start = next.fetch_add(chunk, Ordering::Relaxed);
+        if start >= n {
+            break;
+        }
+        let end = (start + chunk).min(n);
+        for i in start..end {
+            f(i);
+        }
+    }
+    let mut g = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+    while done.load(Ordering::Acquire) < pool.threads {
+        g = pool.done_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// [`Staging::refresh`] of each of `work`, those whose memory may have
 /// changed on several threads at once (reading title memory and detiling
 /// cost ~6 ms of frame a MB on one thread in a new shot, run evict5).

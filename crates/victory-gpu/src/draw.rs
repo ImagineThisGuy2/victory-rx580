@@ -3101,13 +3101,20 @@ impl State {
             let Ok(index_bytes) = u32::try_from(regions.index_bytes) else {
                 return None;
             };
-            let cap = if async_mesh_on() {
+            let mut cap = if async_mesh_on() {
                 batch_max.max(64) as usize
             } else if ei_flat_sort_mode() > 0 {
                 batch_max.max(512) as usize
             } else {
                 batch_max.max(256) as usize
             };
+            #[cfg(feature = "diagnostics")]
+            {
+                let hard_cap = crate::live::mesh_batch_cap();
+                if hard_cap > 0 {
+                    cap = cap.min(hard_cap as usize);
+                }
+            }
             if self.mesh_batch.len() >= cap
                 || self.mesh_batch.first().is_some_and(|it| it.data.is_some())
             {
@@ -3637,6 +3644,8 @@ impl State {
         let mut sort_runs_before = 0u64;
         let mut sort_counts = SortReorderCounts::default();
         if sort_mode > 0 {
+            #[cfg(feature = "diagnostics")]
+            let t_sort = std::time::Instant::now();
             // Count how many runs the unsorted batch would have produced, using
             // the exact same merge criteria as the run builder below.
             let mut last_idx: Option<usize> = None;
@@ -3734,6 +3743,8 @@ impl State {
                 .into_iter()
                 .map(|i| slots[i].take().expect("valid batch permutation"))
                 .collect();
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Sort, t_sort);
         }
 
         // Count consecutive same-(pipeline, heaps, state) runs for diagnostics.
@@ -3748,6 +3759,8 @@ impl State {
             }
         }
 
+        #[cfg(feature = "diagnostics")]
+        let t_build = std::time::Instant::now();
         let mut runs: Vec<MergeRun> = Vec::new();
         let mut recs64_breaks = 0u64;
         for item in batch {
@@ -3901,6 +3914,13 @@ impl State {
             run.draws_off = (run.total_records * cs_stride).next_multiple_of(256);
             run.commands_len = u64::from(run.draws_off + run.total_records * gfx_stride);
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::BuildRuns, t_build);
+            crate::copystat::flush_mesh_aux(0, 1);
+            crate::copystat::flush_mesh_aux(1, total_calls);
+            crate::copystat::flush_mesh_aux(2, merged_eis);
+        }
         if want_flat {
             EI_FLAT_RUN_BOX[0].fetch_add(flat_runs, Ordering::Relaxed);
             EI_FLAT_RUN_BOX[1].fetch_add(flat_recs, Ordering::Relaxed);
@@ -3971,7 +3991,10 @@ impl State {
                     c.map(|c| (d, c))
                 });
             #[cfg(feature = "diagnostics")]
-            crate::copystat::indirect_step(crate::copystat::IndirectStep::MeshScratch, t0);
+            {
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::MeshScratch, t0);
+                crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Scratch, t0);
+            }
 
             let pair = match first_try {
                 Some(pair) => Some(pair),
@@ -3987,7 +4010,10 @@ impl State {
                                 .map(|c| (d, c))
                         });
                     #[cfg(feature = "diagnostics")]
-                    crate::copystat::indirect_step(crate::copystat::IndirectStep::MeshScratch, t1);
+                    {
+                        crate::copystat::indirect_step(crate::copystat::IndirectStep::MeshScratch, t1);
+                        crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Scratch, t1);
+                    }
                     retry
                 }
                 None => None,
@@ -4769,9 +4795,15 @@ impl State {
             }
         }
         // SAFETY: an open list and live buffers kept on `list`.
+        #[cfg(feature = "diagnostics")]
+        let t_bar0 = std::time::Instant::now();
         unsafe { l.ResourceBarrier(&init_barriers) };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Barriers, t_bar0);
 
         // Phase 1: one `ConvertMerge` or `ConvertFlat` dispatch per MergeRun.
+        #[cfg(feature = "diagnostics")]
+        let t_p1_meta = std::time::Instant::now();
         let has_flat = runs.iter().any(|r| r.use_flat);
         let cmd_read_state = if has_flat {
             argument
@@ -4913,10 +4945,14 @@ impl State {
                 last_convert_kind = 1;
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P1Meta, t_p1_meta);
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
 
         // Barrier A: unique command buffers UAV -> INDIRECT_ARGUMENT (+ SRV for `t3` when flat).
+        #[cfg(feature = "diagnostics")]
+        let t_bar_a = std::time::Instant::now();
         let cmd_to_arg: Vec<_> = cmd_idx
             .iter()
             .filter_map(|&i| {
@@ -4928,6 +4964,8 @@ impl State {
             .collect();
         // SAFETY: an open list and live buffers.
         unsafe { l.ResourceBarrier(&cmd_to_arg) };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Barriers, t_bar_a);
         #[cfg(feature = "diagnostics")]
         crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP1, t_p1);
 
@@ -4971,10 +5009,16 @@ impl State {
                     false,
                     true,
                 );
+                #[cfg(feature = "diagnostics")]
+                let bind_ns = t_p2b.elapsed().as_nanos() as u64;
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::flush_mesh_step_ns(crate::copystat::FlushMeshStep::P2Bind, bind_ns);
                 std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
 
                 let mut rebound = false;
                 if bound && run.cs_ud_dwords > 0 {
+                    #[cfg(feature = "diagnostics")]
+                    let t_ud = std::time::Instant::now();
                     let cs_base_words = (run.total_records * 4) as usize;
                     let mut rec_at = 0usize;
                     let mut prev_resolved: Option<Option<Vec<u32>>> = None;
@@ -4982,8 +5026,12 @@ impl State {
                         let same_prev =
                             i > 0 && (run.all_same_roots || run.items[i].graphics == run.items[i - 1].graphics);
                         let resolved = if same_prev {
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::flush_mesh_aux(4, 1);
                             prev_resolved.clone().flatten()
                         } else {
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::flush_mesh_aux(3, 1);
                             std::mem::swap(&mut self.graphics, &mut run.items[i].graphics);
                             let (r, did_rebind) = self.resolve_stage_user_data(
                                 list,
@@ -5022,6 +5070,8 @@ impl State {
                             rec_at += 1;
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P2UserData, t_ud);
                 }
                 if bound && rebound {
                     std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
@@ -5078,10 +5128,16 @@ impl State {
                         );
                     }
                     #[cfg(feature = "diagnostics")]
-                    crate::copystat::indirect_step(
-                        crate::copystat::IndirectStep::BatchP2Exec,
-                        t_p2e,
-                    );
+                    {
+                        crate::copystat::indirect_step(
+                            crate::copystat::IndirectStep::BatchP2Exec,
+                            t_p2e,
+                        );
+                        crate::copystat::flush_mesh_step(
+                            crate::copystat::FlushMeshStep::P2Exec,
+                            t_p2e,
+                        );
+                    }
                     ran[idx] = true;
                 }
                 continue;
@@ -5175,22 +5231,32 @@ impl State {
                         );
                     }
                     #[cfg(feature = "diagnostics")]
-                    crate::copystat::indirect_step(
-                        crate::copystat::IndirectStep::BatchP2Exec,
-                        t_p2e,
-                    );
+                    {
+                        crate::copystat::indirect_step(
+                            crate::copystat::IndirectStep::BatchP2Exec,
+                            t_p2e,
+                        );
+                        crate::copystat::flush_mesh_step(
+                            crate::copystat::FlushMeshStep::P2Exec,
+                            t_p2e,
+                        );
+                    }
                     ran[idx] = true;
                 }
             }
         }
 
         // Barrier B: unique data buffers UAV -> READ.
+        #[cfg(feature = "diagnostics")]
+        let t_bar_mid = std::time::Instant::now();
         let data_to_read: Vec<_> = data_idx
             .iter()
             .filter_map(|&i| runs[i].data.as_ref().map(|d| transition(&d.buffer, uav, read)))
             .collect();
         // SAFETY: an open list and live buffers.
         unsafe { l.ResourceBarrier(&data_to_read) };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Barriers, t_bar_mid);
 
         // Phase 3: one graphics draw `ExecuteIndirect` per MergeRun, with `t0`-`t2`
         // and `IASetIndexBuffer` bound once for the run (`BaseVertexLocation` shifts `t0`).
@@ -5225,9 +5291,13 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 let t_p3p = std::time::Instant::now();
                 let prepared = self.prepare_flat_draw(list, p, flat);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P3Prep, t_p3p);
                 std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
 
                 if prepared && run.gfx_ud_dwords > 0 && p.stages.len() > 1 {
+                    #[cfg(feature = "diagnostics")]
+                    let t_ud3 = std::time::Instant::now();
                     let gfx_base_words = (run.total_records * (4 + run.cs_ud_dwords)) as usize;
                     let mut rec_at = 0usize;
                     let mut prev_resolved: Option<Option<Vec<u32>>> = None;
@@ -5235,8 +5305,12 @@ impl State {
                         let same_prev =
                             i > 0 && (run.all_same_roots || run.items[i].graphics == run.items[i - 1].graphics);
                         let resolved = if same_prev {
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::flush_mesh_aux(4, 1);
                             prev_resolved.clone().flatten()
                         } else {
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::flush_mesh_aux(3, 1);
                             std::mem::swap(&mut self.graphics, &mut run.items[i].graphics);
                             let (r, _) = self.resolve_stage_user_data(
                                 list,
@@ -5274,6 +5348,8 @@ impl State {
                             rec_at += 1;
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P3UserData, t_ud3);
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Prep, t_p3p);
@@ -5320,10 +5396,16 @@ impl State {
                         );
                     }
                     #[cfg(feature = "diagnostics")]
-                    crate::copystat::indirect_step(
-                        crate::copystat::IndirectStep::BatchP3Exec,
-                        t_p3e,
-                    );
+                    {
+                        crate::copystat::indirect_step(
+                            crate::copystat::IndirectStep::BatchP3Exec,
+                            t_p3e,
+                        );
+                        crate::copystat::flush_mesh_step(
+                            crate::copystat::FlushMeshStep::P3Exec,
+                            t_p3e,
+                        );
+                    }
                 }
                 continue;
             }
@@ -5434,10 +5516,16 @@ impl State {
                         );
                     }
                     #[cfg(feature = "diagnostics")]
-                    crate::copystat::indirect_step(
-                        crate::copystat::IndirectStep::BatchP3Exec,
-                        t_p3e,
-                    );
+                    {
+                        crate::copystat::indirect_step(
+                            crate::copystat::IndirectStep::BatchP3Exec,
+                            t_p3e,
+                        );
+                        crate::copystat::flush_mesh_step(
+                            crate::copystat::FlushMeshStep::P3Exec,
+                            t_p3e,
+                        );
+                    }
                 }
             }
         }

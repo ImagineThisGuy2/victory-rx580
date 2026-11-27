@@ -344,10 +344,28 @@ fn async_worker_loop() {
     loop {
         let (target, why) = {
             let mut s = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
+            let mut waited_at: Option<std::time::Instant> = None;
             loop {
                 if s.wake != s.done {
                     s.busy = true;
+                    if let Some(t0) = waited_at {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            let us = t0.elapsed().as_micros() as u64;
+                            crate::copystat::note_async_idle(us, s.why as usize);
+                            crate::host::timeline_event(
+                                "idle_wait",
+                                t0,
+                                format!("wake={:?}", s.why),
+                            );
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
+                        let _ = t0;
+                    }
                     break (s.wake, s.why);
+                }
+                if waited_at.is_none() {
+                    waited_at = Some(std::time::Instant::now());
                 }
                 s = ASYNC_WAKE.wait(s).unwrap_or_else(|e| e.into_inner());
             }
@@ -442,6 +460,8 @@ fn async_worker_loop() {
                         if !waited.is_empty() {
                             crate::descriptor::note_wait_met_round();
                         }
+                        #[cfg(feature = "diagnostics")]
+                        crate::host::timeline_mark("piece", format!("segs={seg_count} waited={}", waited.len()));
                         host.execute_segments(segments, true);
                         let mut a = account();
                         a.pump += check_elapsed;
@@ -469,8 +489,12 @@ fn async_worker_loop() {
                         if unknown > 0 {
                             account().unknown += unknown;
                         }
+                        #[cfg(feature = "diagnostics")]
+                        let t_pres = std::time::Instant::now();
                         host.settle_flight();
                         run_present(host, present.frame, &present.planes);
+                        #[cfg(feature = "diagnostics")]
+                        crate::host::timeline_on_present(present.frame, t_pres);
                         let mut s = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
                         s.presents_queued = s.presents_queued.saturating_sub(1);
                         ASYNC_DONE.notify_all();

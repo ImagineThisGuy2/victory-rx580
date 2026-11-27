@@ -444,6 +444,123 @@ pub(crate) fn take_sync_subs() -> ([(&'static str, u64); SYNC_SUBS], [u64; 3]) {
     )
 }
 
+/// Task I: async submit worker idle-wait time (waiting for recording threads /
+/// title queues to deliver a ready piece) and wake counts by reason.
+static ASYNC_IDLE_US: AtomicU64 = AtomicU64::new(0);
+static ASYNC_IDLE_CALLS: AtomicU64 = AtomicU64::new(0);
+/// `[0]` Submission, `[1]` Signal, `[2]` Wait, `[3]` Fence, `[4]` Present, `[5]` Timer.
+static ASYNC_WAKES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+#[inline]
+pub(crate) fn note_async_idle(us: u64, why_idx: usize) {
+    ASYNC_IDLE_US.fetch_add(us, Relaxed);
+    ASYNC_IDLE_CALLS.fetch_add(1, Relaxed);
+    ASYNC_WAKES[why_idx.min(5)].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn take_async_idle() -> (u64, u64, [u64; 6]) {
+    (
+        ASYNC_IDLE_US.swap(0, Relaxed),
+        ASYNC_IDLE_CALLS.swap(0, Relaxed),
+        std::array::from_fn(|i| ASYNC_WAKES[i].swap(0, Relaxed)),
+    )
+}
+
+/// Task I: sub-step breakdown of `flush_mesh_batch_merged` (`flush_mesh_ops:` line).
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub(crate) enum FlushMeshStep {
+    Sort = 0,
+    BuildRuns = 1,
+    Scratch = 2,
+    P1Meta = 3,
+    P2Bind = 4,
+    P2UserData = 5,
+    P2Exec = 6,
+    P3Prep = 7,
+    P3UserData = 8,
+    P3Exec = 9,
+    Barriers = 10,
+}
+const FLUSH_MESH_STEPS: usize = 11;
+const FLUSH_MESH_NAMES: [&str; FLUSH_MESH_STEPS] = [
+    "sort",
+    "build_runs",
+    "scratch",
+    "p1_meta",
+    "p2_bind",
+    "p2_ud",
+    "p2_exec",
+    "p3_prep",
+    "p3_ud",
+    "p3_exec",
+    "barriers",
+];
+static FM_NS: [AtomicU64; FLUSH_MESH_STEPS] = [const { AtomicU64::new(0) }; FLUSH_MESH_STEPS];
+static FM_CALLS: [AtomicU64; FLUSH_MESH_STEPS] = [const { AtomicU64::new(0) }; FLUSH_MESH_STEPS];
+/// `[0]` flushes, `[1]` total items, `[2]` total runs, `[3]` ud resolves, `[4]` ud reused.
+static FM_AUX: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+#[inline]
+pub(crate) fn flush_mesh_step(step: FlushMeshStep, started: std::time::Instant) {
+    let idx = step as usize;
+    FM_CALLS[idx].fetch_add(1, Relaxed);
+    FM_NS[idx].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+}
+
+#[inline]
+pub(crate) fn flush_mesh_step_ns(step: FlushMeshStep, ns: u64) {
+    let idx = step as usize;
+    FM_CALLS[idx].fetch_add(1, Relaxed);
+    FM_NS[idx].fetch_add(ns, Relaxed);
+}
+
+#[inline]
+pub(crate) fn flush_mesh_aux(idx: usize, delta: u64) {
+    FM_AUX[idx].fetch_add(delta, Relaxed);
+}
+
+pub(crate) fn take_flush_mesh_ops() -> (Vec<(&'static str, u64, u64)>, [u64; 5]) {
+    let mut out = Vec::with_capacity(FLUSH_MESH_STEPS);
+    for i in 0..FLUSH_MESH_STEPS {
+        let calls = FM_CALLS[i].swap(0, Relaxed);
+        let ns = FM_NS[i].swap(0, Relaxed);
+        if calls > 0 || ns > 0 {
+            out.push((FLUSH_MESH_NAMES[i], calls, ns));
+        }
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2));
+    let aux = std::array::from_fn(|i| FM_AUX[i].swap(0, Relaxed));
+    (out, aux)
+}
+
+/// Task I: classification + sub-timing of `mirror_stale` (`for_draw = false`) slots.
+/// Kinds: `[0]` non_tag, `[1]` dead_gen, `[2]` placed_later, `[3]` placed_made,
+/// `[4]` tex, `[5]` buf_const, `[6]` buf_other, `[7]` same_key_dup, `[8]` same_slot_prev_frame.
+const STALE_KINDS: usize = 9;
+static STALE_KIND_COUNTS: [AtomicU64; STALE_KINDS] = [const { AtomicU64::new(0) }; STALE_KINDS];
+/// Sub-steps of `mirror_ex(for_draw=false)` in ns:
+/// `[0]` view_at, `[1]` has_placed, `[2]` prepare, `[3]` make, `[4]` viewed, `[5]` keep.
+const STALE_SUBS: usize = 6;
+static STALE_SUB_NS: [AtomicU64; STALE_SUBS] = [const { AtomicU64::new(0) }; STALE_SUBS];
+
+#[inline]
+pub(crate) fn note_stale_kind(kind: usize, n: u64) {
+    STALE_KIND_COUNTS[kind.min(STALE_KINDS - 1)].fetch_add(n, Relaxed);
+}
+
+#[inline]
+pub(crate) fn add_stale_sub_ns(sub: usize, ns: u64) {
+    STALE_SUB_NS[sub.min(STALE_SUBS - 1)].fetch_add(ns, Relaxed);
+}
+
+pub(crate) fn take_stale_diag() -> ([u64; STALE_KINDS], [u64; STALE_SUBS]) {
+    (
+        std::array::from_fn(|i| STALE_KIND_COUNTS[i].swap(0, Relaxed)),
+        std::array::from_fn(|i| STALE_SUB_NS[i].swap(0, Relaxed)),
+    )
+}
+
 /// Sub-step timing breakdown for indirect/draw recording (`indirect_ops:` line).
 #[repr(usize)]
 #[derive(Clone, Copy)]

@@ -150,6 +150,11 @@ static GPU_BUF_COPY: AtomicBool = AtomicBool::new(false);
 /// Task H: throttle `evict_unused()` to every 16 frames while VRAM < 82% of budget
 /// (`evict_throttle`: 0 off default, 1 on).
 static EVICT_THROTTLE: AtomicBool = AtomicBool::new(false);
+/// Task I: persistent 4-thread work-stealing pool for `sync_heaps` (`mirror_stale`)
+/// instead of per-call OS thread spawn/join (`sync_pool`: 0 off default, 1 on).
+static SYNC_POOL: AtomicBool = AtomicBool::new(false);
+/// Task I: optional hard cap on merged `mesh_batch` size (`mesh_batch_cap`: 0 off default, 1..=512).
+static MESH_BATCH_CAP: AtomicU32 = AtomicU32::new(0);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -384,6 +389,14 @@ pub(crate) fn init() {
         let evict_throttle = std::env::var("VICTORY_EVICT_THROTTLE")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         EVICT_THROTTLE.store(evict_throttle, Relaxed);
+        let sync_pool = std::env::var("VICTORY_SYNC_POOL")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        SYNC_POOL.store(sync_pool, Relaxed);
+        let mesh_batch_cap = std::env::var("VICTORY_MESH_BATCH_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok().filter(|&n| n <= 512))
+            .unwrap_or(0);
+        MESH_BATCH_CAP.store(mesh_batch_cap, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -755,6 +768,16 @@ pub(crate) fn gpu_buf_copy() -> bool {
 pub(crate) fn evict_throttle() -> bool {
     init();
     EVICT_THROTTLE.load(Relaxed)
+}
+
+pub(crate) fn sync_pool() -> bool {
+    init();
+    SYNC_POOL.load(Relaxed)
+}
+
+pub(crate) fn mesh_batch_cap() -> u32 {
+    init();
+    MESH_BATCH_CAP.load(Relaxed)
 }
 
 pub(crate) fn async_mesh() -> bool {
@@ -1483,6 +1506,30 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid evict_throttle ignored");
                 }
             }
+            "sync_pool" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = SYNC_POOL.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: sync_pool={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid sync_pool ignored");
+                }
+            }
+            "mesh_batch_cap" => {
+                let parsed = match val.trim().to_ascii_lowercase().as_str() {
+                    "0" | "off" | "false" | "no" => Some(0),
+                    s => s.parse::<u32>().ok().filter(|&n| n <= 512),
+                };
+                if let Some(next) = parsed {
+                    let prev = MESH_BATCH_CAP.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: mesh_batch_cap={next} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid mesh_batch_cap ignored");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -1570,6 +1617,14 @@ fn apply_text(text: &str) -> bool {
                     tracing::info!("live: shot=1 armed for next present");
                 }
             }
+            "timeline" => {
+                if parse_bool(val) == Some(true) {
+                    #[cfg(windows)]
+                    crate::host::arm_timeline();
+                    saw_shot = true;
+                    tracing::info!("live: timeline=1 armed for next full frame");
+                }
+            }
             _ => {}
         }
     }
@@ -1580,16 +1635,21 @@ fn clear_shot_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        let is_shot = trimmed
-            .split_once('=')
-            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("shot"));
-        if is_shot {
+        let key = trimmed.split_once('=').map(|(k, _)| k.trim());
+        let reset_name = if key.is_some_and(|k| k.eq_ignore_ascii_case("shot")) {
+            Some("shot")
+        } else if key.is_some_and(|k| k.eq_ignore_ascii_case("timeline")) {
+            Some("timeline")
+        } else {
+            None
+        };
+        if let Some(name) = reset_name {
             if line.ends_with("\r\n") {
-                out.push_str("shot=0\r\n");
+                out.push_str(&format!("{name}=0\r\n"));
             } else if line.ends_with('\n') {
-                out.push_str("shot=0\n");
+                out.push_str(&format!("{name}=0\n"));
             } else {
-                out.push_str("shot=0");
+                out.push_str(&format!("{name}=0"));
             }
         } else {
             out.push_str(line);
@@ -1981,5 +2041,15 @@ mod tests {
         assert!(sync_needed() && gpu_root_cbv() && gpu_buf_copy() && evict_throttle());
         apply_text("sync_needed=0\ngpu_root_cbv=0\ngpu_buf_copy=0\nevict_throttle=0\n");
         assert!(!sync_needed() && !gpu_root_cbv() && !gpu_buf_copy() && !evict_throttle());
+    }
+
+    #[test]
+    fn taski_switches_default_off_and_toggle_live() {
+        assert!(!sync_pool() && mesh_batch_cap() == 0);
+        apply_text("sync_pool=1\nmesh_batch_cap=32\n");
+        assert!(sync_pool() && mesh_batch_cap() == 32);
+        apply_text("sync_pool=0\nmesh_batch_cap=0\n");
+        assert!(!sync_pool() && mesh_batch_cap() == 0);
+        assert_eq!(clear_shot_line("timeline=1\nshot=1\n"), "timeline=0\nshot=0\n");
     }
 }
