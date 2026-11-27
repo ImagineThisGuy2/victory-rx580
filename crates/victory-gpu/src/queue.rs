@@ -367,11 +367,33 @@ fn async_worker_loop() {
                             "held work runs without its waits after {VALVE:?} (safety valve)"
                         );
                     }
-                    h.take_ready(&read, &fence, &|batch| batch.iter().all(|r| r.done()))
+                    if crate::host::late_wait() && crate::host::late_flying() {
+                        let pred_read = |addr: u64, bytes: u8| -> Option<u64> {
+                            if let Some(v) = crate::host::late_predicted_value(addr, bytes) {
+                                return Some(v);
+                            }
+                            read(addr, bytes)
+                        };
+                        h.take_ready(&pred_read, &fence, &|batch| batch.iter().all(|r| r.done()))
+                    } else {
+                        h.take_ready(&read, &fence, &|batch| batch.iter().all(|r| r.done()))
+                    }
                 };
                 let check_elapsed = step_start.elapsed();
                 match step {
                     crate::hold::ReadyStep::None => {
+                        if crate::host::late_flying() {
+                            let blocked = held().blocked(&read);
+                            if !blocked.is_empty() {
+                                let first_addr = blocked
+                                    .iter()
+                                    .flat_map(|(_, _, _, waits)| waits.iter())
+                                    .next()
+                                    .map_or(0, |w| w.address as usize);
+                                host.settle_late_for_value(first_addr);
+                                continue;
+                            }
+                        }
                         let draining = ASYNC_MU.lock().unwrap_or_else(|e| e.into_inner()).drainers > 0;
                         if draining
                             && let Some(pending) = held().first_pending_thin(
@@ -772,6 +794,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         } else {
             drain_async(Why::Wait);
             if let Some(host) = crate::host::host() {
+                host.settle_late_for_fence(fence as usize);
                 host.settle_flight();
             }
             if crate::fence::value(fence) < value {

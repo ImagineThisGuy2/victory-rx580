@@ -259,6 +259,327 @@ static ONE_FLIGHT_STATS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+// ---------------------------------------------------------------------------
+// Phase 2B: Multi-flight GPU pipelining (`late_wait=1`, default OFF).
+// Keeps multiple submissions in flight on the GPU, predicts bottom-of-pipe
+// `ValueWait`s so dependent compute/graphics pieces launch without stalling,
+// and settles flights together only on real CPU-visible hazards.
+
+pub(crate) fn late_wait() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::late_wait()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_WAIT").is_some_and(|v| v == "1"))
+    }
+}
+
+const LATE_MAX_LISTS: usize = 256;
+
+const LATE_WHY_SYNC: usize = 0;
+const LATE_WHY_VALUE: usize = 1;
+const LATE_WHY_STALE: usize = 2;
+const LATE_WHY_READ: usize = 3;
+const LATE_WHY_RUN: usize = 4;
+const LATE_WHY_MOST: usize = 5;
+const LATE_WHY_FENCE: usize = 6;
+const LATE_WHY_SNAP: usize = 7;
+const LATE_WHY_TABLE: usize = 8;
+const LATE_WHY_DONE: usize = 9;
+const LATE_WHY_N: usize = 10;
+
+const LATE_WHY_NAMES: [&str; LATE_WHY_N] = [
+    "sync", "val", "stale", "read", "run", "most", "fence", "snap", "table", "done",
+];
+
+/// `[0]` flights sent, `[1]` settles, `[2]` flights settled,
+/// `[3]` ValueWaits met ahead, `[4]` signals deferred.
+static LATE_STATS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static LATE_WHY_COUNT: [std::sync::atomic::AtomicU64; LATE_WHY_N] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; LATE_WHY_N];
+static LATE_WHY_US: [std::sync::atomic::AtomicU64; LATE_WHY_N] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; LATE_WHY_N];
+#[cfg(feature = "diagnostics")]
+static LATE_BLOCKERS: Mutex<Option<std::collections::HashMap<(usize, usize, usize), (u64, u64)>>> =
+    Mutex::new(None);
+
+struct LateFlight {
+    uploads: Option<crate::bindless::Uploads>,
+    segments: Vec<std::sync::Arc<HostList>>,
+    batch: Batch,
+    heaps: Vec<std::sync::Arc<crate::bindless::Viewed>>,
+}
+
+enum LateItem {
+    Flight(LateFlight),
+    Write(usize, crate::queue::Written, usize),
+    Signal(usize, u64),
+}
+
+struct LateLine {
+    items: Vec<LateItem>,
+    /// Sorted, merged title-memory ranges `[from, to)` that in-flight shaders may write.
+    written: Vec<(usize, usize)>,
+    /// `(shadow_ptr, from, to, marked)` for every in-flight `Step::GpuWrite`.
+    written_shadows: Vec<(usize, usize, usize, bool)>,
+    lists: usize,
+    target: u64,
+}
+
+static LATE_LINE: Mutex<LateLine> = Mutex::new(LateLine {
+    items: Vec::new(),
+    written: Vec::new(),
+    written_shadows: Vec::new(),
+    lists: 0,
+    target: 0,
+});
+static LATE_WATCH_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+static LATE_WATCH_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LATE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn late_flying() -> bool {
+    LATE_ACTIVE.load(Ordering::Acquire)
+}
+
+fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    if from >= to {
+        return false;
+    }
+    let at = ranges.partition_point(|r| r.1 <= from);
+    ranges.get(at).is_some_and(|r| r.0 < to)
+}
+
+fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for &(from, to) in ranges.iter() {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    *ranges = out;
+}
+
+/// Predicts the memory value at `[address, address + bytes)` after all currently
+/// in-flight `late_wait` submissions finish their bottom-of-pipe writes.
+/// Returns `Some(val)` if an in-flight `Written::Value(val)` unambiguously writes
+/// that exact word (and no later overlapping non-value write supersedes it).
+pub(crate) fn late_predicted_value(address: u64, bytes: u8) -> Option<u64> {
+    if !LATE_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let addr = address as usize;
+    let width = usize::from(bytes.min(8));
+    let end = addr.saturating_add(width);
+    let line = LATE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+    if line.items.is_empty() {
+        return None;
+    }
+    for item in line.items.iter().rev() {
+        if let LateItem::Write(at, what, n) = item {
+            if *at >= end || addr >= at.saturating_add(*n) {
+                continue;
+            }
+            return match what {
+                crate::queue::Written::Value(v) if *at == addr && *n >= width => {
+                    LATE_STATS[3].fetch_add(1, Ordering::Relaxed);
+                    Some(*v)
+                }
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn ensure_late_watcher() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory late watch".into())
+            .spawn(late_watcher_loop);
+        LATE_WATCH_STARTED.store(true, Ordering::Release);
+    });
+}
+
+/// Watches the host fence for in-flight `late_wait` submissions: if the GPU
+/// finishes all flights and no newer flight was pushed, settles them with
+/// `LATE_WHY_DONE` so any title thread polling a bottom-of-pipe write or fence
+/// wakes up immediately without deadlock.
+fn late_watcher_loop() {
+    // SAFETY: plain auto-reset event for this thread.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return;
+    };
+    let mut seen = 0u64;
+    loop {
+        let target = {
+            let mut line = LATE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if !line.items.is_empty() && line.target > seen {
+                    break line.target;
+                }
+                line = LATE_WATCH_WAKE.wait(line).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if let Some(h) = host() {
+            // SAFETY: host fence and this thread's event.
+            unsafe {
+                if h.fence.SetEventOnCompletion(target, event).is_ok() {
+                    WaitForSingleObject(event, INFINITE);
+                }
+            }
+            seen = target;
+            let still_same = {
+                let line = LATE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+                !line.items.is_empty() && line.target == target
+            };
+            if still_same {
+                h.settle_late_if_target(target);
+            }
+        }
+    }
+}
+
+/// Checks whether preparing `runs` (plus `heaps` & `textures`) while flights are
+/// in `LATE_LINE` has a real CPU-visible hazard that requires settling first.
+fn late_blocked(
+    runs: &[&HostList],
+    heaps: &[std::sync::Arc<crate::bindless::Viewed>],
+    textures: &[(
+        std::sync::Arc<crate::texture::Staging>,
+        std::sync::Arc<crate::resource::HostTexture>,
+    )],
+) -> Option<(usize, usize, usize)> {
+    let (written, written_shadows) = {
+        let line = LATE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+        if line.items.is_empty() {
+            return None;
+        }
+        (line.written.clone(), line.written_shadows.clone())
+    };
+    for list in runs {
+        for step in &list.deferred().copies {
+            match step {
+                Step::Run(_) => return Some((LATE_WHY_RUN, 0, 0)),
+                &Step::Copy(dst, src, len) => {
+                    if touches(&written, src, src.saturating_add(len)) {
+                        return Some((LATE_WHY_READ, src, len));
+                    }
+                    if touches(&written, dst, dst.saturating_add(len)) {
+                        return Some((LATE_WHY_READ, dst, len));
+                    }
+                }
+                &Step::Fill(_, src, len) => {
+                    if touches(&written, src, src.saturating_add(len)) {
+                        return Some((LATE_WHY_READ, src, len));
+                    }
+                }
+                Step::Texture(staging, _) => {
+                    if staging.maybe_changed() {
+                        let (addr, len) = staging.memory_range();
+                        if touches(&written, addr, addr.saturating_add(len)) {
+                            return Some((LATE_WHY_READ, addr, len));
+                        }
+                    }
+                }
+                &Step::Memory(heap) => {
+                    if crate::memory::needs_rewrite(heap) {
+                        return Some((LATE_WHY_TABLE, heap, 0));
+                    }
+                }
+                Step::GpuWrite(shadow, addr, len, marked, _) => {
+                    if !*marked && !written_shadows.is_empty() {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let end = addr.saturating_add(*len);
+                        let overlaps = written_shadows
+                            .iter()
+                            .any(|&(wk, wa, wb, _)| wk == key && *addr < wb && wa < end);
+                        if overlaps && !shadow.snapshot_covers(*addr, *len) {
+                            return Some((LATE_WHY_SNAP, *addr, *len));
+                        }
+                    }
+                }
+                Step::Refresh(shadow, addr, len) => {
+                    if !written_shadows.is_empty() && !shadow.clean() {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let end = addr.saturating_add(*len);
+                        for &(wk, wa, wb, _) in &written_shadows {
+                            if wk == key && *addr < wb && wa < end {
+                                let (oa, ob) = ((*addr).max(wa), end.min(wb));
+                                if shadow.has_dirty_pages_in(oa, ob) {
+                                    return Some((LATE_WHY_STALE, oa, ob - oa));
+                                }
+                            }
+                        }
+                    }
+                }
+                Step::Heap(_) | Step::Host(_) => {}
+            }
+        }
+    }
+    if !written.is_empty() {
+        for (staging, copy) in textures {
+            if !copy.host_written.load(Ordering::Relaxed) && staging.maybe_changed() {
+                let (addr, len) = staging.memory_range();
+                if touches(&written, addr, addr.saturating_add(len)) {
+                    return Some((LATE_WHY_READ, addr, len));
+                }
+            }
+        }
+        if crate::bindless::any_dirty_texture_in(heaps, &written) {
+            return Some((LATE_WHY_READ, 0, 0));
+        }
+    }
+    if !written_shadows.is_empty() {
+        // Check dirty bindless / title-memory hulls against in-flight shader writes.
+        let mut stale_hit: Option<(usize, usize, usize)> = None;
+        let check_shadow = |shadow: &std::sync::Arc<crate::shadow::Shadow>,
+                            addr: usize,
+                            len: usize,
+                            hit: &mut Option<(usize, usize, usize)>| {
+            if hit.is_some() || shadow.clean() {
+                return;
+            }
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let end = addr.saturating_add(len);
+            for &(wk, wa, wb, _) in &written_shadows {
+                if wk == key && addr < wb && wa < end {
+                    let (oa, ob) = (addr.max(wa), end.min(wb));
+                    if shadow.has_dirty_pages_in(oa, ob) {
+                        *hit = Some((LATE_WHY_STALE, oa, ob - oa));
+                        return;
+                    }
+                }
+            }
+        };
+        for viewed in heaps {
+            crate::bindless::refresh(viewed, |s, a, l| check_shadow(s, a, l, &mut stale_hit));
+            if stale_hit.is_some() {
+                return stale_hit;
+            }
+        }
+        for list in runs {
+            for step in &list.deferred().copies {
+                if let &Step::Memory(heap) = step {
+                    crate::memory::prepare(heap, |s, a, l| check_shadow(s, a, l, &mut stale_hit));
+                    if stale_hit.is_some() {
+                        return stale_hit;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 struct Flight {
     target: u64,
     sent: Instant,
@@ -2259,8 +2580,11 @@ impl Host {
         clock.sent.notify_one();
     }
 
-    /// Whether a `one_flight` submission is currently pending or landing.
+    /// Whether a `one_flight` or `late_wait` submission is currently pending or landing.
     pub(crate) fn has_flight(&self) -> bool {
+        if late_flying() {
+            return true;
+        }
         if !LAND_STARTED.load(Ordering::Acquire) {
             return false;
         }
@@ -2268,9 +2592,17 @@ impl Host {
         s.pending.is_some() || s.landing
     }
 
-    /// Waits until any in-flight `one_flight` submission has finished on the GPU
-    /// and settled (copy-back + bottom-of-pipe writes + list recycle).
+    /// Waits until any in-flight `one_flight` or `late_wait` submission has
+    /// finished on the GPU and settled (copy-back + bottom-of-pipe writes +
+    /// list recycle).
     pub(crate) fn settle_flight(&self) {
+        if late_flying() {
+            self.settle_late(LATE_WHY_SYNC, 0, 0);
+        }
+        self.settle_one_flight();
+    }
+
+    fn settle_one_flight(&self) {
         if !LAND_STARTED.load(Ordering::Acquire) {
             return;
         }
@@ -2287,10 +2619,251 @@ impl Host {
         }
     }
 
-    /// If a `one_flight` submission is currently in flight or landing, attaches
-    /// `(fence, value)` to be signalled right after it settles; returns `false`
-    /// if no flight is active (caller should signal immediately).
+    /// Settles all in-flight `late_wait` submissions because a queue is blocked
+    /// on a `ValueWait` at `addr` not satisfied by any in-flight bottom-of-pipe write.
+    pub(crate) fn settle_late_for_value(&self, addr: usize) {
+        self.settle_late(LATE_WHY_VALUE, addr, 0);
+    }
+
+    /// Settles all in-flight `late_wait` submissions because a queue/title
+    /// fence wait requires earlier GPU work to finish.
+    pub(crate) fn settle_late_for_fence(&self, fence: usize) {
+        self.settle_late(LATE_WHY_FENCE, fence, 0);
+    }
+
+    /// Settles all in-flight `late_wait` submissions with reason `why`.
+    pub(crate) fn settle_late(&self, why: usize, addr: usize, len: usize) {
+        if !late_flying() {
+            return;
+        }
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = WorkGuard::enter();
+        self.settle_late_locked(&mut submitted, &mut work, why, addr, len);
+    }
+
+    /// Called by `"victory late watch"` when GPU finished `target` with no newer
+    /// flight pushed: settles under `self.submitted` only if `target` is still current.
+    fn settle_late_if_target(&self, target: u64) {
+        let settled = {
+            let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let should = {
+                let line = LATE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+                !line.items.is_empty() && line.target == target
+            };
+            if should {
+                let mut work = WorkGuard::enter();
+                self.settle_late_locked(&mut submitted, &mut work, LATE_WHY_DONE, 0, 0);
+                true
+            } else {
+                false
+            }
+        };
+        if settled {
+            crate::queue::on_flight_landed();
+        }
+    }
+
+    fn settle_late_locked(
+        &self,
+        submitted: &mut u64,
+        work: &mut WorkGuard,
+        why: usize,
+        addr: usize,
+        len: usize,
+    ) {
+        let (items, target) = {
+            let mut line = LATE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+            if line.items.is_empty() {
+                LATE_ACTIVE.store(false, Ordering::Release);
+                return;
+            }
+            let items = std::mem::take(&mut line.items);
+            line.written.clear();
+            line.written_shadows.clear();
+            line.lists = 0;
+            let target = line.target;
+            LATE_ACTIVE.store(false, Ordering::Release);
+            (items, target)
+        };
+        let flights: Vec<&LateFlight> = items
+            .iter()
+            .filter_map(|i| match i {
+                LateItem::Flight(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        let flight_count = flights.len() as u64;
+        LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
+        LATE_STATS[2].fetch_add(flight_count, Ordering::Relaxed);
+        LATE_WHY_COUNT[why.min(LATE_WHY_N - 1)].fetch_add(1, Ordering::Relaxed);
+        if !flights.is_empty() {
+            let wait_at = Instant::now();
+            // SAFETY: host fence and event owned by `self` under `self.submitted`.
+            unsafe {
+                match self.fence.SetEventOnCompletion(target, self.event) {
+                    Ok(()) => {
+                        work.pause();
+                        WaitForSingleObject(self.event, INFINITE);
+                        stood(wait_at);
+                        work.resume();
+                    }
+                    Err(e) => tracing::warn!(error = %e, "late_wait fence wait failed"),
+                }
+            }
+            let wait_us = wait_at.elapsed().as_micros() as u64;
+            LATE_WHY_US[why.min(LATE_WHY_N - 1)].fetch_add(wait_us, Ordering::Relaxed);
+            SUBMISSION_US[1].fetch_add(wait_us, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if wait_us > 0 {
+                let mut b = LATE_BLOCKERS.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = b
+                    .get_or_insert_with(Default::default)
+                    .entry((why, addr, len))
+                    .or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += wait_us;
+            }
+            let all_runs: Vec<&HostList> = flights
+                .iter()
+                .flat_map(|f| {
+                    f.uploads
+                        .as_ref()
+                        .map(|u| u.list())
+                        .into_iter()
+                        .chain(f.segments.iter().map(|s| &**s))
+                })
+                .collect();
+            // SAFETY: plain device-removed query.
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                fail(format_args!(
+                    "host GPU device removed after {flight_count} late_wait flights of {} lists{}{}",
+                    all_runs.len(),
+                    self.removal_data(&all_runs),
+                    last_notes(&all_runs),
+                ));
+            }
+            if vram_shadow_enabled() {
+                self.readback_vram_for_runs(&all_runs, submitted);
+            }
+            // Deduplicated copy-back across all settled flights (once per marked
+            // page / declared range, with exact `pending` refcount decrement).
+            let copying = Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let faults = crate::copystat::page_faults();
+            let mut back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool, u32)> =
+                Vec::new();
+            let mut index: std::collections::HashMap<(usize, usize, usize), usize> =
+                std::collections::HashMap::new();
+            let missed: Vec<bool> = all_runs
+                .iter()
+                .map(|list| list.deferred().missed.iter().any(|check| check()))
+                .collect();
+            crate::memory::note_submission(missed.contains(&true));
+            let withholding = crate::memory::withholding();
+            for (list, &missed) in all_runs.iter().zip(&missed) {
+                let deferred = list.deferred();
+                let missed = missed || withholding && !deferred.missed.is_empty();
+                for step in &deferred.copies {
+                    if let Step::GpuWrite(shadow, address, len, _, memory) = step {
+                        let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
+                        let goes_back = !(missed && *memory);
+                        match index.get(&key) {
+                            Some(&i) => {
+                                back[i].3 &= goes_back;
+                                back[i].4 += 1;
+                            }
+                            None => {
+                                index.insert(key, back.len());
+                                back.push((shadow.clone(), *address, *len, goes_back, 1));
+                            }
+                        }
+                    }
+                }
+            }
+            let held: Vec<(usize, usize, usize)> = back
+                .iter()
+                .filter(|b| !b.3)
+                .map(|(s, a, n, ..)| (std::sync::Arc::as_ptr(s) as usize, *a, *n))
+                .collect();
+            for b in back.iter_mut().filter(|b| b.3) {
+                let copy = std::sync::Arc::as_ptr(&b.0) as usize;
+                b.3 = !held
+                    .iter()
+                    .any(|&(c, a, n)| c == copy && a < b.1 + b.2 && b.1 < a + n);
+            }
+            let withheld: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = back
+                .iter()
+                .filter(|b| !b.3)
+                .map(|(s, a, n, ..)| (s.clone(), *a, *n))
+                .collect();
+            crate::shadow::copy_back_marks(&withheld, withholding);
+            let read = crate::shadow::take_reads();
+            if !read.is_empty() {
+                crate::descriptor::make_read(&read);
+            }
+            crate::descriptor::flush_shown();
+            for (shadow, address, len, goes_back, count) in &back {
+                if *goes_back {
+                    let written = shadow.copy_back_count(*address, *len, *count);
+                    COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                } else {
+                    shadow.keep_writes_count(*address, *len, *count);
+                    crate::memory::note_withheld(*len as u64);
+                    crate::memory::drop_withheld(*address, *len);
+                }
+            }
+            for list in &all_runs {
+                for work_fn in &list.deferred().after {
+                    work_fn();
+                }
+            }
+            COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(
+                crate::copystat::C::FaultsBack,
+                crate::copystat::page_faults().saturating_sub(faults),
+            );
+            release_retired();
+            release_later(Box::new((back, withheld)));
+            self.log_messages();
+            crate::texture::recycle();
+        }
+        // Replay bottom-of-pipe writes and queue fence signals in exact original order,
+        // and recycle every flight's host lists & upload lists.
+        let mut keep_batches = Vec::new();
+        for item in items {
+            match item {
+                LateItem::Flight(flight) => {
+                    drop(flight.uploads);
+                    flight.segments.into_iter().for_each(crate::list::recycle);
+                    keep_batches.push((flight.batch, flight.heaps));
+                }
+                LateItem::Write(at, what, bytes) => {
+                    what.write(at as *mut u8, bytes);
+                }
+                LateItem::Signal(f, value) => {
+                    crate::fence::set(f as crate::object::This, value);
+                    crate::fence::let_go(f as crate::object::This);
+                }
+            }
+        }
+        if !keep_batches.is_empty() {
+            release_later(Box::new(keep_batches));
+        }
+    }
+
+    /// If a `late_wait` or `one_flight` submission is currently in flight or
+    /// landing, attaches `(fence, value)` to be signalled right after it settles;
+    /// returns `false` if no flight is active (caller should signal immediately).
     pub(crate) fn attach_signal(&self, fence: usize, value: u64) -> bool {
+        if LATE_ACTIVE.load(Ordering::Acquire) {
+            let mut line = LATE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+            if !line.items.is_empty() {
+                line.items.push(LateItem::Signal(fence, value));
+                LATE_STATS[4].fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
         if !LAND_STARTED.load(Ordering::Acquire) {
             return false;
         }
@@ -2303,16 +2876,195 @@ impl Host {
         }
     }
 
+    fn execute_segments_late(&self, segments: Vec<std::sync::Arc<HostList>>) {
+        // Drain any leftover `one_flight` submission from before live toggle.
+        self.settle_one_flight();
+        ensure_late_watcher();
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = WorkGuard::enter();
+        let started = Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let faults = crate::copystat::page_faults();
+        #[cfg(feature = "diagnostics")]
+        crate::live::poll();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::Submissions, 1);
+
+        #[cfg(feature = "diagnostics")]
+        let syncing = crate::watch::Timed(Instant::now(), crate::copystat::C::SyncHeapsUs);
+        crate::descriptor::sync_heaps_for_submission();
+        #[cfg(feature = "diagnostics")]
+        drop(syncing);
+
+        let seg_refs: Vec<&HostList> = segments.iter().map(|s| &**s).collect();
+        let heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = seg_refs
+            .iter()
+            .flat_map(|l| {
+                l.deferred()
+                    .copies
+                    .iter()
+                    .filter_map(|s| match s {
+                        Step::Heap(v) => Some(v.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let textures: Vec<_> = seg_refs
+            .iter()
+            .flat_map(|l| {
+                l.deferred()
+                    .copies
+                    .iter()
+                    .filter_map(|s| match s {
+                        Step::Texture(staging, copy) => Some((staging.clone(), copy.clone())),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        // Settle prior flights ONLY if this submission has a real CPU-visible hazard.
+        if late_flying()
+            && let Some((why, addr, len)) = late_blocked(&seg_refs, &heaps, &textures)
+        {
+            self.settle_late_locked(&mut submitted, &mut work, why, addr, len);
+        }
+        // Only run eviction / idle-shadow release / read-mark flush when GPU is settled.
+        if !late_flying() {
+            crate::resource::evict_unused();
+            crate::shadow::let_go_idle();
+            crate::shadow::flush_forgotten();
+        }
+
+        #[cfg(feature = "diagnostics")]
+        let uploading = crate::watch::Timed(Instant::now(), crate::copystat::C::UploadsUs);
+        let uploads = (!heaps.is_empty() || !textures.is_empty())
+            .then(|| crate::bindless::uploads(&heaps, &textures))
+            .flatten();
+        #[cfg(feature = "diagnostics")]
+        drop(uploading);
+
+        let mut lists: Vec<Option<ID3D12CommandList>> =
+            Vec::with_capacity(2 * (segments.len() + 1));
+        let mut preludes: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(segments.len() + 1);
+        let mut batch = Batch::default();
+        let mut new_written: Vec<(usize, usize)> = Vec::new();
+        let mut new_shadows: Vec<(usize, usize, usize, bool)> = Vec::new();
+        let mut new_writes: Vec<(usize, crate::queue::Written, usize)> = Vec::new();
+        let has_async = {
+            let runs: Vec<&HostList> = uploads
+                .as_ref()
+                .map(|u| u.list())
+                .into_iter()
+                .chain(seg_refs.iter().copied())
+                .collect();
+            for list in &runs {
+                list.run_deferred(&mut batch);
+                {
+                    let d = list.deferred();
+                    for step in &d.copies {
+                        if let Step::GpuWrite(shadow, address, len, marked, _) = step {
+                            let end = address.saturating_add(*len);
+                            new_written.push((*address, end));
+                            new_shadows.push((
+                                std::sync::Arc::as_ptr(shadow) as usize,
+                                *address,
+                                end,
+                                *marked,
+                            ));
+                        }
+                    }
+                    new_writes.extend(d.writes.iter().copied());
+                }
+                #[cfg(feature = "diagnostics")]
+                let _timed = crate::watch::Timed(Instant::now(), crate::copystat::C::PreludeUs);
+                let prelude = list.prelude();
+                if let Some(p) = &prelude {
+                    lists.push(Some(p.clone()));
+                }
+                preludes.push(prelude);
+                lists.push(list.list.cast().ok());
+            }
+            runs.iter().any(|l| l.has_async_steps())
+        };
+        batch.flush();
+        if vram_shadow_enabled() {
+            let vram_uploads = crate::shadow::take_vram_uploads();
+            self.upload_vram_copies(&vram_uploads, &mut submitted);
+        }
+        let prepared = Instant::now();
+        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::FaultsPrep,
+            crate::copystat::page_faults().saturating_sub(faults),
+        );
+        *submitted += 1;
+        let target = *submitted;
+        #[cfg(feature = "diagnostics")]
+        crate::resource::life::note(0, crate::resource::life::SUBMITTED, target, 0);
+        // SAFETY: closed lists; `LateFlight` keeps `segments` and `uploads` alive until settled.
+        unsafe {
+            if has_async {
+                let runs: Vec<&HostList> = uploads
+                    .as_ref()
+                    .map(|u| u.list())
+                    .into_iter()
+                    .chain(seg_refs.iter().copied())
+                    .collect();
+                self.submit_runs_with_async_mesh(&runs, &preludes);
+            } else {
+                self.queue.ExecuteCommandLists(&lists);
+            }
+            if let Err(e) = self.queue.Signal(&self.fence, target) {
+                tracing::warn!(error = %e, "late_wait signal failed");
+            }
+        }
+        drop(seg_refs);
+        self.card_sent();
+
+        let seg_len = segments.len();
+        let hit_most = {
+            let mut line = LATE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+            join_ranges(&mut line.written, new_written);
+            line.written_shadows.extend(new_shadows);
+            line.lists += seg_len;
+            line.target = target;
+            line.items.push(LateItem::Flight(LateFlight {
+                uploads,
+                segments,
+                batch,
+                heaps,
+            }));
+            line.items
+                .extend(new_writes.into_iter().map(|(at, what, bytes)| LateItem::Write(at, what, bytes)));
+            LATE_ACTIVE.store(true, Ordering::Release);
+            LATE_WATCH_WAKE.notify_one();
+            line.lists >= LATE_MAX_LISTS
+        };
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        if hit_most {
+            self.settle_late_locked(&mut submitted, &mut work, LATE_WHY_MOST, 0, 0);
+        }
+    }
+
     /// Executes `segments` and recycles them when done. With `allow_flight` and
-    /// `one_flight()`, prewarms non-overlapping refreshes while the previous
-    /// flight finishes on the GPU, settles the previous flight, submits this
-    /// flight without `WaitForSingleObject`, and returns immediately so `"victory land"`
-    /// runs copy-back + recycle once the GPU reaches the fence.
+    /// `late_wait()`, pipelines multiple submissions on the GPU and settles
+    /// together on real CPU-visible hazards. Otherwise with `one_flight()`,
+    /// prewarms non-overlapping refreshes while the previous flight finishes.
     pub(crate) fn execute_segments(&self, segments: Vec<std::sync::Arc<HostList>>, allow_flight: bool) {
         #[cfg(feature = "diagnostics")]
         let sync_only = timing() || crate::capture::listed(crate::queue::presented() + 1);
         #[cfg(not(feature = "diagnostics"))]
         let sync_only = false;
+        if allow_flight && late_wait() && !sync_only {
+            self.execute_segments_late(segments);
+            return;
+        }
+        if late_flying() {
+            self.settle_late(LATE_WHY_SYNC, 0, 0);
+        }
         if !allow_flight || !one_flight() || sync_only {
             let refs: Vec<&HostList> = segments.iter().map(|s| &**s).collect();
             self.execute(&refs);
@@ -5778,6 +6530,70 @@ impl Meter {
                             tf_lf[3] as f64 / 1e3 / f,
                         );
                     }
+                    let lw_on = crate::live::late_wait();
+                    let lw_s: [u64; 5] =
+                        std::array::from_fn(|i| LATE_STATS[i].swap(0, Ordering::Relaxed));
+                    let lw_c: [u64; LATE_WHY_N] =
+                        std::array::from_fn(|i| LATE_WHY_COUNT[i].swap(0, Ordering::Relaxed));
+                    let lw_u: [u64; LATE_WHY_N] =
+                        std::array::from_fn(|i| LATE_WHY_US[i].swap(0, Ordering::Relaxed));
+                    let blockers = LATE_BLOCKERS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .unwrap_or_default();
+                    if lw_on || lw_s[0] > 0 || lw_s[1] > 0 {
+                        let total_wait_ms: f64 = lw_u.iter().sum::<u64>() as f64 / 1e3 / f;
+                        let avg_fl = if lw_s[1] > 0 {
+                            lw_s[2] as f64 / lw_s[1] as f64
+                        } else {
+                            0.0
+                        };
+                        let reasons: Vec<String> = (0..LATE_WHY_N)
+                            .filter(|&i| lw_c[i] > 0 || lw_u[i] > 0)
+                            .map(|i| {
+                                format!(
+                                    "{} {:.1}ms/{:.1}x",
+                                    LATE_WHY_NAMES[i],
+                                    lw_u[i] as f64 / 1e3 / f,
+                                    lw_c[i] as f64 / f
+                                )
+                            })
+                            .collect();
+                        let mut top: Vec<((usize, usize, usize), (u64, u64))> =
+                            blockers.into_iter().collect();
+                        top.sort_unstable_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
+                        let top_str: Vec<String> = top
+                            .into_iter()
+                            .take(3)
+                            .map(|((why, addr, len), (n, us))| {
+                                format!(
+                                    "{}@{:#x}+{:#x} {:.1}ms/{:.1}x",
+                                    LATE_WHY_NAMES[why.min(LATE_WHY_N - 1)],
+                                    addr,
+                                    len,
+                                    us as f64 / 1e3 / f,
+                                    n as f64 / f
+                                )
+                            })
+                            .collect();
+                        tracing::info!(
+                            "late_wait (on={}): flights {:.1}/f, settles {:.1}/f ({:.1} fl/settle), waits_met_ahead {:.1}/f, sigs_deferred {:.1}/f | wait_ms {:.1} ({}) | top_blockers: {}",
+                            u8::from(lw_on),
+                            lw_s[0] as f64 / f,
+                            lw_s[1] as f64 / f,
+                            avg_fl,
+                            lw_s[3] as f64 / f,
+                            lw_s[4] as f64 / f,
+                            total_wait_ms,
+                            reasons.join(", "),
+                            if top_str.is_empty() {
+                                "none".to_string()
+                            } else {
+                                top_str.join(", ")
+                            },
+                        );
+                    }
                 }
                 {
                     let f = copy_frames.max(1.0);
@@ -7149,6 +7965,36 @@ mod present_plane_tests {
             host.present(&[(&scene, state)], 3).is_some(),
             "single-plane presentation after compositor initialization failed"
         );
+    }
+
+    #[test]
+    fn late_wait_range_merge_and_value_prediction() {
+        let mut r = Vec::new();
+        join_ranges(&mut r, [(100, 200), (50, 120), (300, 400), (200, 250)]);
+        assert_eq!(r, vec![(50, 250), (300, 400)]);
+        assert!(touches(&r, 40, 51));
+        assert!(!touches(&r, 250, 300));
+        assert!(touches(&r, 299, 301));
+
+        // Verify `late_predicted_value` sees the latest in-flight `Written::Value`
+        // and returns `None` if superseded by a non-value write (e.g. timestamp).
+        {
+            let mut line = LATE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+            line.items.push(LateItem::Write(0x1000, crate::queue::Written::Value(42), 8));
+            line.items.push(LateItem::Write(0x1000, crate::queue::Written::Value(99), 8));
+            line.items.push(LateItem::Write(0x2000, crate::queue::Written::Value(7), 8));
+            line.items.push(LateItem::Write(0x2000, crate::queue::Written::GpuTimestamp, 8));
+            LATE_ACTIVE.store(true, Ordering::Release);
+        }
+        assert_eq!(late_predicted_value(0x1000, 8), Some(99));
+        assert_eq!(late_predicted_value(0x1000, 4), Some(99));
+        assert_eq!(late_predicted_value(0x2000, 8), None);
+        assert_eq!(late_predicted_value(0x3000, 8), None);
+        {
+            let mut line = LATE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+            line.items.clear();
+            LATE_ACTIVE.store(false, Ordering::Release);
+        }
     }
 }
 

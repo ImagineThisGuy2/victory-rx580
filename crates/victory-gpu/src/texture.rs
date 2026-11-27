@@ -595,6 +595,11 @@ impl Staging {
         self.tracked.as_ref().is_none_or(|t| !t.clean())
     }
 
+    /// Title memory byte range `(start, len)` read by this texture staging.
+    pub(crate) fn memory_range(&self) -> (usize, usize) {
+        (self.memory as usize, self.layout.size as usize)
+    }
+
     /// A staging buffer with the texture memory detiled into it if it
     /// changed since the last time (and is mapped at all), and the
     /// subresources that changed (only those are detiled and to be copied).

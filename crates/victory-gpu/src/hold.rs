@@ -40,14 +40,13 @@ const GREATER_EQUAL: u32 = 7;
 const ALWAYS: u32 = 8;
 
 impl ValueWait {
-    /// Whether it holds with `read` giving the memory's value: `None` for a
-    /// comparison we do not know (counted by the caller, taken as holding)
-    /// and for memory that cannot be read (taken as not holding).
-    pub(crate) fn holds(&self, read: &dyn Fn(u64, u8) -> Option<u64>) -> Option<bool> {
+    /// Evaluates the wait against an already-known raw value (e.g. from an
+    /// in-flight bottom-of-pipe write): `None` for an unknown comparison.
+    pub(crate) fn holds_for(&self, raw_value: u64) -> Option<bool> {
         if !(NEVER..=ALWAYS).contains(&self.comparison) {
             return None;
         }
-        let value = read(self.address, self.bytes)? & self.mask;
+        let value = raw_value & self.mask;
         let reference = self.reference;
         Some(match self.comparison {
             NEVER => false,
@@ -59,6 +58,17 @@ impl ValueWait {
             GREATER_EQUAL => value >= reference,
             _ => true,
         })
+    }
+
+    /// Whether it holds with `read` giving the memory's value: `None` for a
+    /// comparison we do not know (counted by the caller, taken as holding)
+    /// and for memory that cannot be read (taken as not holding).
+    pub(crate) fn holds(&self, read: &dyn Fn(u64, u8) -> Option<u64>) -> Option<bool> {
+        if !(NEVER..=ALWAYS).contains(&self.comparison) {
+            return None;
+        }
+        let raw = read(self.address, self.bytes)?;
+        self.holds_for(raw)
     }
 }
 

@@ -1447,6 +1447,30 @@ impl Tracked {
             .contains(&page)
     }
 
+    /// Whether any tracked page in byte range `[from, to)` changed since it was
+    /// taken (or any part of `[from, to)` is untracked). Used by `late_wait` to
+    /// decide if refreshing a range overlapping an in-flight shader write must
+    /// settle first.
+    pub(crate) fn has_dirty_in(&self, from: usize, to: usize) -> bool {
+        let (from, to) = (from.max(self.start), to.min(self.end));
+        if from >= to {
+            return false;
+        }
+        if self.untracked.iter().any(|&(a, b)| a < to && from < b) {
+            return true;
+        }
+        if self.clean() {
+            return false;
+        }
+        self.changed
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .range(from / PAGE..to.div_ceil(PAGE))
+            .next()
+            .is_some()
+    }
+
     /// The caller made pages (page numbers) of its copy equal to title
     /// memory itself (what shaders wrote went back): taken and guarded.
     pub(crate) fn taken(&self, pages: &[usize]) {

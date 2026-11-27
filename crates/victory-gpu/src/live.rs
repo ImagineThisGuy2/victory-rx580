@@ -125,6 +125,10 @@ static HOT_REST_MS: AtomicU64 = AtomicU64::new(0);
 static COPY_DIFF: AtomicBool = AtomicBool::new(false);
 /// Task F: parallel compare + batched guard open/re-guard in `copy_back_marks` (`land_fast`: 0 off default, 1 on).
 static LAND_FAST: AtomicBool = AtomicBool::new(false);
+/// Task F Phase 2B: multi-flight GPU pipelining (`late_wait`: 0 off default, 1 on).
+/// Keeps multiple submissions in flight on the GPU, predicts bottom-of-pipe `ValueWait`s,
+/// and settles together only on real CPU-visible hazards, logging per-reason wait ms.
+static LATE_WAIT: AtomicBool = AtomicBool::new(false);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -335,6 +339,9 @@ pub(crate) fn init() {
         let land_fast = std::env::var("VICTORY_LAND_FAST")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         LAND_FAST.store(land_fast, Relaxed);
+        let late_wait = std::env::var("VICTORY_LATE_WAIT")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        LATE_WAIT.store(late_wait, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -666,6 +673,11 @@ pub(crate) fn copy_diff() -> bool {
 pub(crate) fn land_fast() -> bool {
     init();
     LAND_FAST.load(Relaxed)
+}
+
+pub(crate) fn late_wait() -> bool {
+    init();
+    LATE_WAIT.load(Relaxed)
 }
 
 pub(crate) fn async_mesh() -> bool {
@@ -1314,6 +1326,16 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid land_fast ignored");
                 }
             }
+            "late_wait" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = LATE_WAIT.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: late_wait={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid late_wait ignored");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -1787,12 +1809,12 @@ mod tests {
 
     #[test]
     fn taskf_switches_default_off_and_toggle_live() {
-        assert!(!watch_fast() && hot_rest_ms() == 0 && !copy_diff() && !land_fast());
-        apply_text("watch_fast=1\nhot_rest_ms=100\ncopy_diff=1\nland_fast=1\n");
-        assert!(watch_fast() && hot_rest_ms() == 100 && copy_diff() && land_fast());
+        assert!(!watch_fast() && hot_rest_ms() == 0 && !copy_diff() && !land_fast() && !late_wait());
+        apply_text("watch_fast=1\nhot_rest_ms=100\ncopy_diff=1\nland_fast=1\nlate_wait=1\n");
+        assert!(watch_fast() && hot_rest_ms() == 100 && copy_diff() && land_fast() && late_wait());
         apply_text("hot_rest_ms=on\n");
         assert_eq!(hot_rest_ms(), 50);
-        apply_text("watch_fast=0\nhot_rest_ms=0\ncopy_diff=0\nland_fast=0\n");
-        assert!(!watch_fast() && hot_rest_ms() == 0 && !copy_diff() && !land_fast());
+        apply_text("watch_fast=0\nhot_rest_ms=0\ncopy_diff=0\nland_fast=0\nlate_wait=0\n");
+        assert!(!watch_fast() && hot_rest_ms() == 0 && !copy_diff() && !land_fast() && !late_wait());
     }
 }

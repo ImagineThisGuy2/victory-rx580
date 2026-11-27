@@ -268,7 +268,9 @@ pub(crate) fn uploads(
     heaps: &[Arc<Viewed>],
     textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
 ) -> Option<Uploads> {
-    crate::texture::recycle();
+    if !crate::host::late_flying() {
+        crate::texture::recycle();
+    }
     let list = match UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()).0.take() {
         // Closed by the last submission, which has run.
         Some(list) => {
@@ -414,6 +416,51 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, 
             }
         }
     }
+}
+
+/// Whether any dirty heap-viewed texture whose staging would be uploaded reads
+/// title memory overlapping `ranges` (sorted disjoint `[from, to)`). Used by
+/// `late_wait` to settle before uploading a texture a flight's shaders write.
+pub(crate) fn any_dirty_texture_in(heaps: &[Arc<Viewed>], ranges: &[(usize, usize)]) -> bool {
+    if ranges.is_empty() || heaps.is_empty() {
+        return false;
+    }
+    let touches = |from: usize, to: usize| {
+        if from >= to {
+            return false;
+        }
+        let at = ranges.partition_point(|r| r.1 <= from);
+        ranges.get(at).is_some_and(|r| r.0 < to)
+    };
+    let mut seen = std::collections::HashSet::new();
+    for viewed in heaps {
+        for shard in &viewed.shards {
+            let inner = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (&r, (_, weak)) in &inner.textures {
+                if !seen.insert(r) {
+                    continue;
+                }
+                let Some(texture) = weak.upgrade() else {
+                    continue;
+                };
+                if !texture.used_recently()
+                    || texture.host_written.load(Relaxed)
+                    || texture.staging_clean()
+                {
+                    continue;
+                }
+                if let Some(staging) = crate::texture::staging_for_copy(r as This, &texture)
+                    && staging.maybe_changed()
+                {
+                    let (addr, len) = staging.memory_range();
+                    if touches(addr, addr.saturating_add(len)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Draws and dispatches run with heap-indexing shaders, those of them

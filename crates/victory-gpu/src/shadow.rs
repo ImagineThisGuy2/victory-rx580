@@ -202,8 +202,10 @@ pub(crate) struct Shadow {
     /// the runtime's, copied whole each time).
     tracked: Option<crate::watch::Tracked>,
     /// Ranges shaders of a submission not yet copied back may be writing:
-    /// title memory there is older than the copy.
-    pending: Mutex<std::collections::HashSet<(usize, usize)>>,
+    /// title memory there is older than the copy. Refcounted so overlapping
+    /// identical ranges across multiple in-flight submissions (`late_wait=1`)
+    /// stay pending until all flights settle.
+    pending: Mutex<std::collections::HashMap<(usize, usize), u32>>,
     /// The copy's bytes before the submission ran where its shaders write:
     /// what the GPU wrote differs. Disjoint segments (offset, bytes) in
     /// order, and the 64 KiB pieces (by title address) already compared.
@@ -516,10 +518,12 @@ impl Shadow {
     /// a title write there before the copy-back keeps the page's bytes from
     /// before it ([`crate::watch::Tracked::arm`]).
     pub(crate) fn writing(&self, address: usize, len: usize, marked: bool) {
-        self.pending
+        *self
+            .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((address, address + len));
+            .entry((address, address + len))
+            .or_insert(0) += 1;
         if marked && let Some(t) = &self.tracked {
             t.arm(address, address + len);
             return;
@@ -570,17 +574,25 @@ impl Shadow {
     /// records (a fence list read as -1, title+0x4e9b54a). Returns the bytes
     /// written.
     pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
-        self.copy_back_or_not(address, len, true)
+        self.copy_back_or_not(address, len, true, 1)
+    }
+
+    pub(crate) fn copy_back_count(&self, address: usize, len: usize, count: u32) -> usize {
+        self.copy_back_or_not(address, len, true, count)
     }
 
     /// After the submission ran: what its shaders wrote in the range stays
     /// in the copy and does not go into title memory (they computed it
     /// from memory with no copy, `crate::memory`).
     pub(crate) fn keep_writes(&self, address: usize, len: usize) {
-        self.copy_back_or_not(address, len, false);
+        self.copy_back_or_not(address, len, false, 1);
     }
 
-    fn copy_back_or_not(&self, address: usize, len: usize, back: bool) -> usize {
+    pub(crate) fn keep_writes_count(&self, address: usize, len: usize, count: u32) {
+        self.copy_back_or_not(address, len, false, count);
+    }
+
+    fn copy_back_or_not(&self, address: usize, len: usize, back: bool, count: u32) -> usize {
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let (segments, compared) = &mut *snapshot;
         let mut written = 0;
@@ -681,10 +693,19 @@ impl Shadow {
                 }
             }
         }
-        // Every submitted step that declared the range is done with it (one
-        // submission runs at a time), and the snapshot with the last range.
+        // Every submitted step that declared the range is done with it (or
+        // decrement refcount across multi-flight batches), and the snapshot
+        // clears with the last range.
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.remove(&(address, address + len));
+        if let std::collections::hash_map::Entry::Occupied(mut e) =
+            pending.entry((address, address + len))
+        {
+            if *e.get() <= count {
+                e.remove();
+            } else {
+                *e.get_mut() -= count;
+            }
+        }
         if pending.is_empty() {
             compared.clear();
             for (_, bytes) in segments.drain(..) {
@@ -767,6 +788,35 @@ impl Shadow {
         self.tracked.as_ref().and_then(crate::watch::Tracked::bit)
     }
 
+    /// Whether the title wrote any page of `[from, to)` since the copy took it
+    /// (true if untracked). Used by `late_wait` to check refresh hazards against
+    /// in-flight shader writes.
+    pub(crate) fn has_dirty_pages_in(&self, from: usize, to: usize) -> bool {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return false;
+        }
+        match &self.tracked {
+            Some(t) => t.has_dirty_in(from, to),
+            None => true,
+        }
+    }
+
+    /// Whether an existing pre-GPU snapshot already covers `[address, address + len)`.
+    pub(crate) fn snapshot_covers(&self, address: usize, len: usize) -> bool {
+        let (from, to) = self.inside(address, len);
+        if from >= to {
+            return true;
+        }
+        let before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let segments = &before.0;
+        let first = segments.partition_point(|(at, bytes)| at + bytes.len() < from);
+        segments
+            .get(first)
+            .is_some_and(|(at, bytes)| *at <= from && to <= at + bytes.len())
+    }
+
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
@@ -783,7 +833,7 @@ impl Shadow {
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
+            .keys()
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();

@@ -508,6 +508,21 @@ fn layout(key: usize) -> Arc<Layout> {
         .unwrap_or_default()
 }
 
+/// Whether `prepare(key, ...)` would rewrite the page table upload buffer
+/// (cannot safely overwrite while an earlier flight is reading it on the GPU).
+pub(crate) fn needs_rewrite(key: usize) -> bool {
+    let now = crate::shadow::generation();
+    with_heap(key, |heap| {
+        let shared = shared();
+        let host = std::ptr::from_ref(heap) as usize;
+        shared
+            .iter()
+            .find(|(k, s)| *k == key && s.host == host)
+            .is_some_and(|(_, s)| s.generation != now)
+    })
+    .unwrap_or(false)
+}
+
 /// At submission, for a list using title memory with view heap `key`
 /// bound: the heap's page table names every host copy there is, each
 /// brought up to date (`add` takes a copy's range, once per submission
