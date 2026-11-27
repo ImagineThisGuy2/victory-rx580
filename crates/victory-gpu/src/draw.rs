@@ -897,7 +897,7 @@ fn ei_flat_sort_mode() -> u32 {
 /// Per-present overlay counters for `ei_flat_sort`: `[runs_before, runs_after]`.
 static EI_FLAT_SORT_BOX: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Per-5s log counters for `ei_flat_sort`.
-static EI_FLAT_SORT_LOG: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static EI_FLAT_SORT_LOG: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct EiFlatSortLog {
@@ -911,6 +911,12 @@ pub(crate) struct EiFlatSortLog {
     pub(crate) kept_depth_ro_eq: u64,
     pub(crate) kept_stencil: u64,
     pub(crate) kept_uav: u64,
+    pub(crate) kept_uav_root: u64,
+    pub(crate) kept_uav_heap: u64,
+    pub(crate) kept_uav_mem: u64,
+    pub(crate) kept_uav_used: u64,
+    pub(crate) kept_uav_rov: u64,
+    pub(crate) allowed_view_marks: u64,
     pub(crate) kept_query: u64,
     pub(crate) kept_rt: u64,
     pub(crate) kept_notflat: u64,
@@ -941,6 +947,12 @@ pub(crate) fn take_ei_flat_sort_log() -> EiFlatSortLog {
         kept_rt: take(11),
         kept_notflat: take(12),
         recs64_breaks: take(13),
+        kept_uav_root: take(14),
+        kept_uav_heap: take(15),
+        kept_uav_mem: take(16),
+        kept_uav_used: take(17),
+        kept_uav_rov: take(18),
+        allowed_view_marks: take(19),
     }
 }
 
@@ -950,6 +962,7 @@ struct SortItemMeta {
     heaps: [usize; 2],
     flat_ready: bool,
     sort_block: u8,
+    uav_reason: u8,
     rt_sig: (u32, i32),
     query_epoch: u64,
 }
@@ -962,6 +975,12 @@ struct SortReorderCounts {
     kept_depth_ro_eq: u64,
     kept_stencil: u64,
     kept_uav: u64,
+    kept_uav_root: u64,
+    kept_uav_heap: u64,
+    kept_uav_mem: u64,
+    kept_uav_used: u64,
+    kept_uav_rov: u64,
+    allowed_view_marks: u64,
     kept_query: u64,
     kept_rt: u64,
     kept_notflat: u64,
@@ -981,7 +1000,8 @@ fn reorder_batch_indices<T>(
 ) -> (Vec<usize>, SortReorderCounts) {
     use crate::pipeline::host::{
         SORT_BLOCK_BLEND, SORT_BLOCK_DEPTH, SORT_BLOCK_DEPTH_EQ_RO, SORT_BLOCK_DEPTH_LE,
-        SORT_BLOCK_STENCIL, SORT_BLOCK_UAV,
+        SORT_BLOCK_STENCIL, SORT_BLOCK_UAV, UAV_REASON_HEAP, UAV_REASON_MEM, UAV_REASON_ROOT,
+        UAV_REASON_ROV, UAV_REASON_USED, UAV_REASON_VIEW_MARKS,
     };
     let active_mask = if mode >= 2 {
         SORT_BLOCK_BLEND | SORT_BLOCK_DEPTH | SORT_BLOCK_STENCIL | SORT_BLOCK_UAV
@@ -1048,6 +1068,21 @@ fn reorder_batch_indices<T>(
                 counts.kept_blend += 1;
             } else if blocked & SORT_BLOCK_UAV != 0 {
                 counts.kept_uav += 1;
+                if m.uav_reason & UAV_REASON_ROOT != 0 {
+                    counts.kept_uav_root += 1;
+                }
+                if m.uav_reason & UAV_REASON_HEAP != 0 {
+                    counts.kept_uav_heap += 1;
+                }
+                if m.uav_reason & UAV_REASON_MEM != 0 {
+                    counts.kept_uav_mem += 1;
+                }
+                if m.uav_reason & UAV_REASON_USED != 0 {
+                    counts.kept_uav_used += 1;
+                }
+                if m.uav_reason & UAV_REASON_ROV != 0 {
+                    counts.kept_uav_rov += 1;
+                }
             } else if blocked & SORT_BLOCK_STENCIL != 0 {
                 counts.kept_stencil += 1;
             } else if blocked & SORT_BLOCK_DEPTH != 0 {
@@ -1058,6 +1093,9 @@ fn reorder_batch_indices<T>(
                 counts.kept_depth_ro_eq += 1;
             }
             continue;
+        }
+        if m.uav_reason & UAV_REASON_VIEW_MARKS != 0 {
+            counts.allowed_view_marks += 1;
         }
         if !seg.is_empty() {
             if m.query_epoch != seg_query {
@@ -3548,6 +3586,7 @@ impl State {
                             heaps: it.heaps,
                             flat_ready: false,
                             sort_block: 0,
+                            uav_reason: 0,
                             rt_sig: (0, 0),
                             query_epoch: it.query_epoch,
                         };
@@ -3561,6 +3600,7 @@ impl State {
                         heaps: it.heaps,
                         flat_ready,
                         sort_block: p.sort_block,
+                        uav_reason: p.uav_reason,
                         rt_sig: p.rt_sig,
                         query_epoch: it.query_epoch,
                     }
@@ -3767,6 +3807,12 @@ impl State {
             EI_FLAT_SORT_LOG[11].fetch_add(sort_counts.kept_rt, Ordering::Relaxed);
             EI_FLAT_SORT_LOG[12].fetch_add(sort_counts.kept_notflat, Ordering::Relaxed);
             EI_FLAT_SORT_LOG[13].fetch_add(recs64_breaks, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[14].fetch_add(sort_counts.kept_uav_root, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[15].fetch_add(sort_counts.kept_uav_heap, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[16].fetch_add(sort_counts.kept_uav_mem, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[17].fetch_add(sort_counts.kept_uav_used, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[18].fetch_add(sort_counts.kept_uav_rov, Ordering::Relaxed);
+            EI_FLAT_SORT_LOG[19].fetch_add(sort_counts.allowed_view_marks, Ordering::Relaxed);
         }
         if want_ms_vs {
             MS_VS_BOX[0].fetch_add(vs_calls, Ordering::Relaxed);
@@ -7878,6 +7924,7 @@ mod ei_flat_sort_tests {
     use super::*;
     use crate::pipeline::host::{
         SORT_BLOCK_BLEND, SORT_BLOCK_DEPTH_EQ_RO, SORT_BLOCK_DEPTH_LE, SORT_BLOCK_UAV,
+        UAV_REASON_HEAP, UAV_REASON_USED, UAV_REASON_VIEW_MARKS,
     };
 
     #[derive(Clone, Copy)]
@@ -7886,13 +7933,22 @@ mod ei_flat_sort_tests {
         state: u32,
     }
 
-    fn item(pipe: usize, block: u8, q: u64, rt: (u32, i32), flat: bool, st: u32) -> TestItem {
+    fn item_uav(
+        pipe: usize,
+        block: u8,
+        uav_reason: u8,
+        q: u64,
+        rt: (u32, i32),
+        flat: bool,
+        st: u32,
+    ) -> TestItem {
         TestItem {
             meta: SortItemMeta {
                 pipeline: pipe,
                 heaps: [1, 2],
                 flat_ready: flat,
                 sort_block: block,
+                uav_reason,
                 rt_sig: rt,
                 query_epoch: q,
             },
@@ -7900,35 +7956,44 @@ mod ei_flat_sort_tests {
         }
     }
 
+    fn item(pipe: usize, block: u8, q: u64, rt: (u32, i32), flat: bool, st: u32) -> TestItem {
+        item_uav(pipe, block, 0, q, rt, flat, st)
+    }
+
     #[test]
     fn reorder_merges_interleaved_and_respects_fences() {
         let rt0 = (3, 40);
         let rt1 = (1, 40);
 
-        // 1. Pure interleaved opaque [A0, B1, A2, B3] -> [A0, A2, B1, B3].
+        // 1. Pure interleaved opaque [A0, B1, A2, B3] -> [A0, A2, B1, B3],
+        //    including shaders with `UAV_REASON_VIEW_MARKS` only (`mark_view_read`).
         let items = [
-            item(10, 0, 0, rt0, true, 0),
-            item(20, 0, 0, rt0, true, 0),
-            item(10, 0, 0, rt0, true, 0),
+            item_uav(10, 0, UAV_REASON_VIEW_MARKS, 0, rt0, true, 0),
+            item_uav(20, 0, UAV_REASON_VIEW_MARKS, 0, rt0, true, 0),
+            item_uav(10, 0, UAV_REASON_VIEW_MARKS, 0, rt0, true, 0),
             item(20, 0, 0, rt0, true, 0),
         ];
         let (ord, c) = reorder_batch_indices(&items, |x| x.meta, |a, b| a.state == b.state, 1, true);
         assert_eq!(ord, vec![0, 2, 1, 3]);
-        assert_eq!(c, SortReorderCounts::default());
+        assert_eq!(c.allowed_view_marks, 3);
+        assert_eq!(c.kept_uav, 0);
 
-        // 2. Blend and UAV stay in place as full ordering fences.
+        // 2. Blend and real UAV stay in place as full ordering fences and report UAV reason split.
         let items = [
             item(10, 0, 0, rt0, true, 0),
             item(20, 0, 0, rt0, true, 0),
             item(10, 0, 0, rt0, true, 0),
             item(30, SORT_BLOCK_BLEND, 0, rt0, true, 0),
             item(20, 0, 0, rt0, true, 0),
-            item(10, SORT_BLOCK_UAV, 0, rt0, true, 0),
+            item_uav(10, SORT_BLOCK_UAV, UAV_REASON_HEAP | UAV_REASON_USED, 0, rt0, true, 0),
             item(20, 0, 0, rt0, true, 0),
         ];
         let (ord, c) = reorder_batch_indices(&items, |x| x.meta, |a, b| a.state == b.state, 1, true);
         assert_eq!(ord, vec![0, 2, 1, 3, 4, 5, 6]);
-        assert_eq!((c.kept_blend, c.kept_uav), (1, 1));
+        assert_eq!(
+            (c.kept_blend, c.kept_uav, c.kept_uav_heap, c.kept_uav_used, c.kept_uav_root),
+            (1, 1, 1, 1, 0)
+        );
 
         // 3. Query epoch and RT signature act as segment fences; notflat stays in place.
         let items = [

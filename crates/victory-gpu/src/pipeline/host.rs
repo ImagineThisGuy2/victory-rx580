@@ -944,6 +944,19 @@ pub(crate) const SORT_BLOCK_DEPTH_LE: u8 = 1 << 4;
 /// blocked in strict mode (`ei_flat_sort=1`), allowed in relaxed mode (`ei_flat_sort=2`).
 pub(crate) const SORT_BLOCK_DEPTH_EQ_RO: u8 = 1 << 5;
 
+/// Reason bitmask for `HostPipeline::uav_reason` (`ei_flat_sort` diagnostics).
+pub(crate) const UAV_REASON_ROOT: u8 = 1 << 0;
+pub(crate) const UAV_REASON_HEAP: u8 = 1 << 1;
+pub(crate) const UAV_REASON_MEM: u8 = 1 << 2;
+pub(crate) const UAV_REASON_USED: u8 = 1 << 3;
+pub(crate) const UAV_REASON_ROV: u8 = 1 << 4;
+/// Pure read/write tracking instrumentation (`view_marks`, e.g. `mark_view_read`
+/// atomic-OR into our internal bitmap). NOT a reordering blocker on its own.
+pub(crate) const UAV_REASON_VIEW_MARKS: u8 = 1 << 5;
+/// Subset of `UAV_REASON_*` representing real title UAV / ROV / memory writes.
+pub(crate) const UAV_BLOCK_MASK: u8 =
+    UAV_REASON_ROOT | UAV_REASON_HEAP | UAV_REASON_MEM | UAV_REASON_USED | UAV_REASON_ROV;
+
 /// Classifies a graphics pipeline's order-independence blockers for `ei_flat_sort`.
 /// Returns `0` iff the pipeline is strictly order-independent (opaque, depth-enabled
 /// with strict `LESS`/`GREATER` + depth-write, safe stencil, no UAV/ROV side effects).
@@ -1032,6 +1045,8 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh_marks: Option<(u32, u32)>,
     /// (rx580-main-fps, `ei_flat_sort`) Order-independence blocker flags (`SORT_BLOCK_*`).
     pub(crate) sort_block: u8,
+    /// (rx580-main-fps, `ei_flat_sort`) UAV/ROV/instrumentation reason mask (`UAV_REASON_*`).
+    pub(crate) uav_reason: u8,
     /// (rx580-main-fps, `ei_flat_sort`) `(NumRenderTargets, DSVFormat)` signature.
     pub(crate) rt_sig: (u32, i32),
 }
@@ -1395,28 +1410,36 @@ impl HostPipeline {
                 marks,
                 mesh_marks,
                 sort_block: SORT_BLOCK_UAV,
+                uav_reason: UAV_REASON_ROOT,
                 rt_sig: (0, 0),
             });
         }
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
-        let has_uav_or_rov = bound.iter().any(|s| {
+        let mut uav_reason = 0u8;
+        for s in &bound {
             if !s.root_uavs.is_empty() {
-                return true;
+                uav_reason |= UAV_REASON_ROOT;
             }
             let t = s.translated();
-            if t.host.heap_writes
-                || t.host.memory_writes
-                || t.host.view_marks
-                || t.used
-                    .iter()
-                    .any(|u| u.kind == victory_shader::ResourceType::Uav)
+            if t.host.heap_writes {
+                uav_reason |= UAV_REASON_HEAP;
+            }
+            if t.host.memory_writes {
+                uav_reason |= UAV_REASON_MEM;
+            }
+            if t.used
+                .iter()
+                .any(|u| u.kind == victory_shader::ResourceType::Uav)
             {
-                return true;
+                uav_reason |= UAV_REASON_USED;
+            }
+            if t.host.view_marks {
+                uav_reason |= UAV_REASON_VIEW_MARKS;
             }
             // SFI0 bit 0x0400 = D3D_SHADER_REQUIRES_ROVS.
-            victory_shader::Container::parse(&t.host.dxil)
+            let is_rov = victory_shader::Container::parse(&t.host.dxil)
                 .ok()
                 .and_then(|c| {
                     c.part(victory_shader::FourCC::SFI0)?
@@ -1425,8 +1448,15 @@ impl HostPipeline {
                         .try_into()
                         .ok()
                 })
-                .is_some_and(|b: [u8; 4]| u32::from_le_bytes(b) & 0x0000_0400 != 0)
-        });
+                .is_some_and(|b: [u8; 4]| u32::from_le_bytes(b) & 0x0000_0400 != 0);
+            if is_rov {
+                uav_reason |= UAV_REASON_ROV;
+            }
+        }
+        // Only real title UAV/ROV/memory writes block reordering; `view_marks`
+        // alone is our own commutative atomic-OR read-tracking instrumentation
+        // (`mark_view_read`), emitted on read-only bindless MS/PS shaders.
+        let has_uav_or_rov = (uav_reason & UAV_BLOCK_MASK) != 0;
         let sort_block = classify_sort_block(g, has_uav_or_rov);
         let rt_sig = (g.targets.NumRenderTargets, g.depth_format.0);
         let state = g.describe();
@@ -1584,6 +1614,7 @@ impl HostPipeline {
                 marks,
                 mesh_marks,
                 sort_block,
+                uav_reason,
                 rt_sig,
             });
         }
@@ -1618,6 +1649,7 @@ impl HostPipeline {
                 marks,
                 mesh_marks,
                 sort_block,
+                uav_reason,
                 rt_sig,
             });
         }
@@ -1707,6 +1739,7 @@ impl HostPipeline {
             marks,
             mesh_marks,
             sort_block,
+            uav_reason,
             rt_sig,
         })
     }

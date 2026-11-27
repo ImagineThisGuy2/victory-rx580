@@ -5540,7 +5540,9 @@ impl Meter {
                 if crate::live::ei_flat_sort() > 0 || fs.runs_before > 0 {
                     tracing::info!(
                         "ei_flat_sort (mode={}): runs {:.0} -> {:.0}/f ({:.2} recs/flat_EI), recs64 {:.0}/f | \
-                         kept: blend {:.0}, depth {:.0} (le {:.0}, ro_eq {:.0}), stencil {:.0}, uav {:.0}, query {:.0}, rt {:.0}, notflat {:.0}",
+                         kept: blend {:.0}, depth {:.0} (le {:.0}, ro_eq {:.0}), stencil {:.0}, \
+                         uav {:.0} (root {:.0}, heap {:.0}, mem {:.0}, used {:.0}, rov {:.0}), vm_ok {:.0}, \
+                         query {:.0}, rt {:.0}, notflat {:.0}",
                         crate::live::ei_flat_sort(),
                         fs.runs_before as f64 / copy_frames,
                         fs.runs_after as f64 / copy_frames,
@@ -5552,6 +5554,12 @@ impl Meter {
                         fs.kept_depth_ro_eq as f64 / copy_frames,
                         fs.kept_stencil as f64 / copy_frames,
                         fs.kept_uav as f64 / copy_frames,
+                        fs.kept_uav_root as f64 / copy_frames,
+                        fs.kept_uav_heap as f64 / copy_frames,
+                        fs.kept_uav_mem as f64 / copy_frames,
+                        fs.kept_uav_used as f64 / copy_frames,
+                        fs.kept_uav_rov as f64 / copy_frames,
+                        fs.allowed_view_marks as f64 / copy_frames,
                         fs.kept_query as f64 / copy_frames,
                         fs.kept_rt as f64 / copy_frames,
                         fs.kept_notflat as f64 / copy_frames,
