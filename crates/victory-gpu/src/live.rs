@@ -155,6 +155,10 @@ static EVICT_THROTTLE: AtomicBool = AtomicBool::new(false);
 static SYNC_POOL: AtomicBool = AtomicBool::new(false);
 /// Task I: optional hard cap on merged `mesh_batch` size (`mesh_batch_cap`: 0 off default, 1..=512).
 static MESH_BATCH_CAP: AtomicU32 = AtomicU32::new(0);
+/// Task I addendum: keep `prep_buf_cache` across non-overlapping unmaterialized
+/// `shadow::register`/`unregister` (`prep_generation()`) and use FIFO eviction
+/// instead of clear-all (`prep_cache_keep`: 0 off default, 1 on).
+static PREP_CACHE_KEEP: AtomicBool = AtomicBool::new(false);
 /// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
 static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
 /// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
@@ -397,6 +401,9 @@ pub(crate) fn init() {
             .and_then(|v| v.trim().parse::<u32>().ok().filter(|&n| n <= 512))
             .unwrap_or(0);
         MESH_BATCH_CAP.store(mesh_batch_cap, Relaxed);
+        let prep_cache_keep = std::env::var("VICTORY_PREP_CACHE_KEEP")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        PREP_CACHE_KEEP.store(prep_cache_keep, Relaxed);
         let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         ASYNC_MESH.store(async_mesh, Relaxed);
@@ -780,6 +787,12 @@ pub(crate) fn mesh_batch_cap() -> u32 {
     MESH_BATCH_CAP.load(Relaxed)
 }
 
+#[inline]
+pub(crate) fn prep_cache_keep() -> bool {
+    init();
+    PREP_CACHE_KEEP.load(Relaxed)
+}
+
 pub(crate) fn async_mesh() -> bool {
     init();
     ASYNC_MESH.load(Relaxed)
@@ -815,6 +828,7 @@ pub(crate) fn skip_draw_viewed() -> bool {
     SKIP_DRAW_VIEWED.load(Relaxed)
 }
 
+#[inline]
 pub(crate) fn diag_timers() -> bool {
     init();
     DIAG_TIMERS.load(Relaxed)
@@ -1530,6 +1544,16 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid mesh_batch_cap ignored");
                 }
             }
+            "prep_cache_keep" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = PREP_CACHE_KEEP.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: prep_cache_keep={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid prep_cache_keep ignored");
+                }
+            }
             "async_mesh" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = ASYNC_MESH.swap(next, Relaxed);
@@ -2045,11 +2069,11 @@ mod tests {
 
     #[test]
     fn taski_switches_default_off_and_toggle_live() {
-        assert!(!sync_pool() && mesh_batch_cap() == 0);
-        apply_text("sync_pool=1\nmesh_batch_cap=32\n");
-        assert!(sync_pool() && mesh_batch_cap() == 32);
-        apply_text("sync_pool=0\nmesh_batch_cap=0\n");
-        assert!(!sync_pool() && mesh_batch_cap() == 0);
+        assert!(!sync_pool() && mesh_batch_cap() == 0 && !prep_cache_keep());
+        apply_text("sync_pool=1\nmesh_batch_cap=32\nprep_cache_keep=1\n");
+        assert!(sync_pool() && mesh_batch_cap() == 32 && prep_cache_keep());
+        apply_text("sync_pool=0\nmesh_batch_cap=0\nprep_cache_keep=0\n");
+        assert!(!sync_pool() && mesh_batch_cap() == 0 && !prep_cache_keep());
         assert_eq!(clear_shot_line("timeline=1\nshot=1\n"), "timeline=0\nshot=0\n");
     }
 }

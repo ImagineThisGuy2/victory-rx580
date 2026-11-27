@@ -1452,15 +1452,15 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        let (t_all, batch_len) = (crate::live::diag_timers().then(std::time::Instant::now), self.mesh_batch.len());
         #[cfg(feature = "diagnostics")]
-        let t_fl = std::time::Instant::now();
+        let t_fl = (t_all.is_some() && batch_len > 0).then(std::time::Instant::now);
         self.flush_mesh_batch(list);
         #[cfg(feature = "diagnostics")]
-        let flush_ns = if batch_len > 0 { t_fl.elapsed().as_nanos() as u64 } else { 0 };
+        let flush_ns = t_fl.map_or(0, |t| t.elapsed().as_nanos() as u64);
         self.set_topology_raw(list, topology);
         #[cfg(feature = "diagnostics")]
-        {
+        if let Some(t_all) = t_all {
             let total_ns = t_all.elapsed().as_nanos() as u64;
             if flush_ns > 0 {
                 crate::copystat::state_sub_ns(crate::copystat::StateSub::FlushMesh, flush_ns);
@@ -1508,15 +1508,15 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        let (t_all, batch_len) = (crate::live::diag_timers().then(std::time::Instant::now), self.mesh_batch.len());
         #[cfg(feature = "diagnostics")]
         let mut flush_ns = 0u64;
         if !batch_state() {
             #[cfg(feature = "diagnostics")]
-            let t_fl = std::time::Instant::now();
+            let t_fl = (t_all.is_some() && batch_len > 0).then(std::time::Instant::now);
             self.flush_mesh_batch(list);
             #[cfg(feature = "diagnostics")]
-            if batch_len > 0 {
+            if let Some(t_fl) = t_fl {
                 flush_ns = t_fl.elapsed().as_nanos() as u64;
             }
         }
@@ -1524,7 +1524,7 @@ impl State {
         // SAFETY: an open list.
         unsafe { list.list.RSSetViewports(viewports) };
         #[cfg(feature = "diagnostics")]
-        {
+        if let Some(t_all) = t_all {
             let total_ns = t_all.elapsed().as_nanos() as u64;
             if flush_ns > 0 {
                 crate::copystat::state_sub_ns(crate::copystat::StateSub::FlushMesh, flush_ns);
@@ -1542,15 +1542,15 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        let (t_all, batch_len) = (crate::live::diag_timers().then(std::time::Instant::now), self.mesh_batch.len());
         #[cfg(feature = "diagnostics")]
         let mut flush_ns = 0u64;
         if !batch_state() {
             #[cfg(feature = "diagnostics")]
-            let t_fl = std::time::Instant::now();
+            let t_fl = (t_all.is_some() && batch_len > 0).then(std::time::Instant::now);
             self.flush_mesh_batch(list);
             #[cfg(feature = "diagnostics")]
-            if batch_len > 0 {
+            if let Some(t_fl) = t_fl {
                 flush_ns = t_fl.elapsed().as_nanos() as u64;
             }
         }
@@ -1558,7 +1558,7 @@ impl State {
         // SAFETY: an open list.
         unsafe { list.list.RSSetScissorRects(rects) };
         #[cfg(feature = "diagnostics")]
-        {
+        if let Some(t_all) = t_all {
             let total_ns = t_all.elapsed().as_nanos() as u64;
             if flush_ns > 0 {
                 crate::copystat::state_sub_ns(crate::copystat::StateSub::FlushMesh, flush_ns);
@@ -1576,15 +1576,15 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        let (t_all, batch_len) = (crate::live::diag_timers().then(std::time::Instant::now), self.mesh_batch.len());
         #[cfg(feature = "diagnostics")]
         let mut flush_ns = 0u64;
         if !batch_state() {
             #[cfg(feature = "diagnostics")]
-            let t_fl = std::time::Instant::now();
+            let t_fl = (t_all.is_some() && batch_len > 0).then(std::time::Instant::now);
             self.flush_mesh_batch(list);
             #[cfg(feature = "diagnostics")]
-            if batch_len > 0 {
+            if let Some(t_fl) = t_fl {
                 flush_ns = t_fl.elapsed().as_nanos() as u64;
             }
         }
@@ -1592,7 +1592,7 @@ impl State {
         // SAFETY: an open list.
         unsafe { list.list.OMSetBlendFactor(factor) };
         #[cfg(feature = "diagnostics")]
-        {
+        if let Some(t_all) = t_all {
             let total_ns = t_all.elapsed().as_nanos() as u64;
             if flush_ns > 0 {
                 crate::copystat::state_sub_ns(crate::copystat::StateSub::FlushMesh, flush_ns);
@@ -1610,15 +1610,15 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        let (t_all, batch_len) = (crate::live::diag_timers().then(std::time::Instant::now), self.mesh_batch.len());
         #[cfg(feature = "diagnostics")]
         let mut flush_ns = 0u64;
         if !batch_state() {
             #[cfg(feature = "diagnostics")]
-            let t_fl = std::time::Instant::now();
+            let t_fl = (t_all.is_some() && batch_len > 0).then(std::time::Instant::now);
             self.flush_mesh_batch(list);
             #[cfg(feature = "diagnostics")]
-            if batch_len > 0 {
+            if let Some(t_fl) = t_fl {
                 flush_ns = t_fl.elapsed().as_nanos() as u64;
             }
         }
@@ -1626,7 +1626,7 @@ impl State {
         // SAFETY: an open list.
         unsafe { list.list.OMSetStencilRef(reference) };
         #[cfg(feature = "diagnostics")]
-        {
+        if let Some(t_all) = t_all {
             let total_ns = t_all.elapsed().as_nanos() as u64;
             if flush_ns > 0 {
                 crate::copystat::state_sub_ns(crate::copystat::StateSub::FlushMesh, flush_ns);
@@ -1739,7 +1739,7 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         #[cfg(feature = "diagnostics")]
-        let t_all = std::time::Instant::now();
+        let t_all = crate::live::diag_timers().then(std::time::Instant::now);
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
@@ -1748,7 +1748,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        {
+        if let Some(t_all) = t_all {
             let total_ns = t_all.elapsed().as_nanos() as u64;
             crate::copystat::state_sub_ns(crate::copystat::StateSub::Heaps, total_ns);
             crate::copystat::note_rec_spike("heaps", total_ns / 1000, 0, 0);
@@ -3166,10 +3166,12 @@ impl State {
             self.flush_mesh_batch(list);
         }
         #[cfg(feature = "diagnostics")]
+        let diag = crate::live::diag_timers();
+        #[cfg(feature = "diagnostics")]
         let mut scratch_ns = 0u64;
         let pair = if self.mesh_batch.is_empty() {
             #[cfg(feature = "diagnostics")]
-            let t0 = std::time::Instant::now();
+            let t0 = diag.then(std::time::Instant::now);
             let res = list
                 .mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, true)
                 .and_then(|d| {
@@ -3177,13 +3179,13 @@ impl State {
                         .map(|c| (d, c))
                 });
             #[cfg(feature = "diagnostics")]
-            {
+            if let Some(t0) = t0 {
                 scratch_ns += t0.elapsed().as_nanos() as u64;
             }
             res
         } else {
             #[cfg(feature = "diagnostics")]
-            let t0 = std::time::Instant::now();
+            let t0 = diag.then(std::time::Instant::now);
             let first_try = list
                 .mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, false)
                 .and_then(|d| {
@@ -3191,7 +3193,7 @@ impl State {
                         .map(|c| (d, c))
                 });
             #[cfg(feature = "diagnostics")]
-            {
+            if let Some(t0) = t0 {
                 scratch_ns += t0.elapsed().as_nanos() as u64;
             }
             match first_try {
@@ -3201,7 +3203,7 @@ impl State {
                     // (timed under batch_p1..p3, NOT mesh_scratch).
                     self.flush_mesh_batch(list);
                     #[cfg(feature = "diagnostics")]
-                    let t1 = std::time::Instant::now();
+                    let t1 = diag.then(std::time::Instant::now);
                     let res = list
                         .mesh_scratch_batch(regions.bytes, ScratchPool::Data, batch_data_cap, true)
                         .and_then(|d| {
@@ -3209,7 +3211,7 @@ impl State {
                                 .map(|c| (d, c))
                         });
                     #[cfg(feature = "diagnostics")]
-                    {
+                    if let Some(t1) = t1 {
                         scratch_ns += t1.elapsed().as_nanos() as u64;
                     }
                     res
@@ -3217,11 +3219,13 @@ impl State {
             }
         };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::indirect_step_add(
-            crate::copystat::IndirectStep::MeshScratch,
-            1,
-            scratch_ns,
-        );
+        if diag {
+            crate::copystat::indirect_step_add(
+                crate::copystat::IndirectStep::MeshScratch,
+                1,
+                scratch_ns,
+            );
+        }
         let Some((data, commands)) = pair else {
             return None;
         };
@@ -3329,7 +3333,9 @@ impl State {
         }
         self.end_window(list);
         #[cfg(feature = "diagnostics")]
-        let t_p1 = std::time::Instant::now();
+        let diag = crate::live::diag_timers();
+        #[cfg(feature = "diagnostics")]
+        let t_p1 = diag.then(std::time::Instant::now);
         let mut batch = std::mem::take(&mut self.mesh_batch);
         MESH_BATCH_STATS[0].fetch_add(batch.len() as u64, Ordering::Relaxed);
         MESH_BATCH_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -3445,7 +3451,9 @@ impl State {
         // SAFETY: an open list and live buffers.
         unsafe { l.ResourceBarrier(&cmd_to_arg) };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP1, t_p1);
+        if let Some(t_p1) = t_p1 {
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP1, t_p1);
+        }
 
         // Save caller's current state while replaying batch items.
         let saved_pipeline = self.pipeline;
@@ -3465,13 +3473,15 @@ impl State {
             self.heaps = item.heaps;
             std::mem::swap(&mut self.graphics, &mut item.graphics);
             #[cfg(feature = "diagnostics")]
-            let t_p2b = std::time::Instant::now();
+            let t_p2b = diag.then(std::time::Instant::now);
             let bound = self.bind_as(list, p, &f.compute, &p.stages[..1], false, true);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Bind, t_p2b);
+            if let Some(t_p2b) = t_p2b {
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Bind, t_p2b);
+            }
             if bound {
                 #[cfg(feature = "diagnostics")]
-                let t_p2e = std::time::Instant::now();
+                let t_p2e = diag.then(std::time::Instant::now);
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| {
                     self.op_text(format!("indirect mesh {} as compute", item.records), false)
@@ -3488,7 +3498,9 @@ impl State {
                     );
                 }
                 #[cfg(feature = "diagnostics")]
-                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Exec, t_p2e);
+                if let Some(t_p2e) = t_p2e {
+                    crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Exec, t_p2e);
+                }
                 ran[idx] = true;
             }
             std::mem::swap(&mut self.graphics, &mut item.graphics);
@@ -3527,13 +3539,15 @@ impl State {
             self.heaps = item.heaps;
             std::mem::swap(&mut self.graphics, &mut item.graphics);
             #[cfg(feature = "diagnostics")]
-            let t_p3p = std::time::Instant::now();
+            let t_p3p = diag.then(std::time::Instant::now);
             let prepared = self.prepare_for(list, false, true);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Prep, t_p3p);
+            if let Some(t_p3p) = t_p3p {
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Prep, t_p3p);
+            }
             if prepared {
                 #[cfg(feature = "diagnostics")]
-                let t_p3e = std::time::Instant::now();
+                let t_p3e = diag.then(std::time::Instant::now);
                 // SAFETY: live scratch buffer.
                 let base = unsafe { d.buffer.GetGPUVirtualAddress() } + d.offset;
                 // SAFETY: an open list with the draw bound.
@@ -3570,7 +3584,9 @@ impl State {
                     );
                 }
                 #[cfg(feature = "diagnostics")]
-                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Exec, t_p3e);
+                if let Some(t_p3e) = t_p3e {
+                    crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Exec, t_p3e);
+                }
             }
             std::mem::swap(&mut self.graphics, &mut item.graphics);
         }
@@ -3641,11 +3657,13 @@ impl State {
             Some(out)
         };
 
+        #[cfg(feature = "diagnostics")]
+        let diag = crate::live::diag_timers();
         let mut sort_runs_before = 0u64;
         let mut sort_counts = SortReorderCounts::default();
         if sort_mode > 0 {
             #[cfg(feature = "diagnostics")]
-            let t_sort = std::time::Instant::now();
+            let t_sort = diag.then(std::time::Instant::now);
             // Count how many runs the unsorted batch would have produced, using
             // the exact same merge criteria as the run builder below.
             let mut last_idx: Option<usize> = None;
@@ -3744,7 +3762,9 @@ impl State {
                 .map(|i| slots[i].take().expect("valid batch permutation"))
                 .collect();
             #[cfg(feature = "diagnostics")]
-            crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Sort, t_sort);
+            if let Some(t_sort) = t_sort {
+                crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Sort, t_sort);
+            }
         }
 
         // Count consecutive same-(pipeline, heaps, state) runs for diagnostics.
@@ -3760,7 +3780,7 @@ impl State {
         }
 
         #[cfg(feature = "diagnostics")]
-        let t_build = std::time::Instant::now();
+        let t_build = diag.then(std::time::Instant::now);
         let mut runs: Vec<MergeRun> = Vec::new();
         let mut recs64_breaks = 0u64;
         for item in batch {
@@ -3915,7 +3935,7 @@ impl State {
             run.commands_len = u64::from(run.draws_off + run.total_records * gfx_stride);
         }
         #[cfg(feature = "diagnostics")]
-        {
+        if let Some(t_build) = t_build {
             crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::BuildRuns, t_build);
             crate::copystat::flush_mesh_aux(0, 1);
             crate::copystat::flush_mesh_aux(1, total_calls);
@@ -3975,11 +3995,13 @@ impl State {
     ) {
         // Allocate one Data + one Commands scratch region per MergeRun, flushing
         // earlier runs in a sub-batch if the pool chunk needs to wrap.
+        #[cfg(feature = "diagnostics")]
+        let diag = crate::live::diag_timers();
         let mut sub_runs: Vec<MergeRun> = Vec::with_capacity(runs.len());
         for mut run in runs {
             let allow_wrap = sub_runs.is_empty();
             #[cfg(feature = "diagnostics")]
-            let t0 = std::time::Instant::now();
+            let t0 = diag.then(std::time::Instant::now);
             let first_try = list
                 .mesh_scratch_batch(run.regions.bytes, ScratchPool::Data, 32 << 20, allow_wrap)
                 .and_then(|d| {
@@ -3991,7 +4013,7 @@ impl State {
                     c.map(|c| (d, c))
                 });
             #[cfg(feature = "diagnostics")]
-            {
+            if let Some(t0) = t0 {
                 crate::copystat::indirect_step(crate::copystat::IndirectStep::MeshScratch, t0);
                 crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Scratch, t0);
             }
@@ -4002,7 +4024,7 @@ impl State {
                     self.execute_merged_subbatch(list, convert_m, &mut sub_runs);
                     sub_runs.clear();
                     #[cfg(feature = "diagnostics")]
-                    let t1 = std::time::Instant::now();
+                    let t1 = diag.then(std::time::Instant::now);
                     let retry = list
                         .mesh_scratch_batch(run.regions.bytes, ScratchPool::Data, 32 << 20, true)
                         .and_then(|d| {
@@ -4010,7 +4032,7 @@ impl State {
                                 .map(|c| (d, c))
                         });
                     #[cfg(feature = "diagnostics")]
-                    {
+                    if let Some(t1) = t1 {
                         crate::copystat::indirect_step(crate::copystat::IndirectStep::MeshScratch, t1);
                         crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Scratch, t1);
                     }
@@ -4746,7 +4768,9 @@ impl State {
         runs: &mut [MergeRun],
     ) {
         #[cfg(feature = "diagnostics")]
-        let t_p1 = std::time::Instant::now();
+        let diag = crate::live::diag_timers();
+        #[cfg(feature = "diagnostics")]
+        let t_p1 = diag.then(std::time::Instant::now);
         let do_clamp = crate::indirect::clamp_enabled();
         let l = &list.list;
         let read =
@@ -4796,14 +4820,16 @@ impl State {
         }
         // SAFETY: an open list and live buffers kept on `list`.
         #[cfg(feature = "diagnostics")]
-        let t_bar0 = std::time::Instant::now();
+        let t_bar0 = diag.then(std::time::Instant::now);
         unsafe { l.ResourceBarrier(&init_barriers) };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Barriers, t_bar0);
+        if let Some(t_bar0) = t_bar0 {
+            crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Barriers, t_bar0);
+        }
 
         // Phase 1: one `ConvertMerge` or `ConvertFlat` dispatch per MergeRun.
         #[cfg(feature = "diagnostics")]
-        let t_p1_meta = std::time::Instant::now();
+        let t_p1_meta = diag.then(std::time::Instant::now);
         let has_flat = runs.iter().any(|r| r.use_flat);
         let cmd_read_state = if has_flat {
             argument
@@ -4946,13 +4972,15 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P1Meta, t_p1_meta);
+        if let Some(t_p1_meta) = t_p1_meta {
+            crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P1Meta, t_p1_meta);
+        }
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
 
         // Barrier A: unique command buffers UAV -> INDIRECT_ARGUMENT (+ SRV for `t3` when flat).
         #[cfg(feature = "diagnostics")]
-        let t_bar_a = std::time::Instant::now();
+        let t_bar_a = diag.then(std::time::Instant::now);
         let cmd_to_arg: Vec<_> = cmd_idx
             .iter()
             .filter_map(|&i| {
@@ -4965,9 +4993,13 @@ impl State {
         // SAFETY: an open list and live buffers.
         unsafe { l.ResourceBarrier(&cmd_to_arg) };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Barriers, t_bar_a);
+        if let Some(t_bar_a) = t_bar_a {
+            crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Barriers, t_bar_a);
+        }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP1, t_p1);
+        if let Some(t_p1) = t_p1 {
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP1, t_p1);
+        }
 
         let saved_pipeline = self.pipeline;
         let saved_heaps = self.heaps;
@@ -4997,7 +5029,7 @@ impl State {
                 self.heaps = run.heaps;
                 std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
                 #[cfg(feature = "diagnostics")]
-                let t_p2b = std::time::Instant::now();
+                let t_p2b = diag.then(std::time::Instant::now);
                 let bound = self.bind_as_with(
                     list,
                     &flat.root,
@@ -5010,15 +5042,18 @@ impl State {
                     true,
                 );
                 #[cfg(feature = "diagnostics")]
-                let bind_ns = t_p2b.elapsed().as_nanos() as u64;
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::flush_mesh_step_ns(crate::copystat::FlushMeshStep::P2Bind, bind_ns);
+                if let Some(t_p2b) = t_p2b {
+                    crate::copystat::flush_mesh_step_ns(
+                        crate::copystat::FlushMeshStep::P2Bind,
+                        t_p2b.elapsed().as_nanos() as u64,
+                    );
+                }
                 std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
 
                 let mut rebound = false;
                 if bound && run.cs_ud_dwords > 0 {
                     #[cfg(feature = "diagnostics")]
-                    let t_ud = std::time::Instant::now();
+                    let t_ud = diag.then(std::time::Instant::now);
                     let cs_base_words = (run.total_records * 4) as usize;
                     let mut rec_at = 0usize;
                     let mut prev_resolved: Option<Option<Vec<u32>>> = None;
@@ -5027,11 +5062,15 @@ impl State {
                             i > 0 && (run.all_same_roots || run.items[i].graphics == run.items[i - 1].graphics);
                         let resolved = if same_prev {
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::flush_mesh_aux(4, 1);
+                            if diag {
+                                crate::copystat::flush_mesh_aux(4, 1);
+                            }
                             prev_resolved.clone().flatten()
                         } else {
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::flush_mesh_aux(3, 1);
+                            if diag {
+                                crate::copystat::flush_mesh_aux(3, 1);
+                            }
                             std::mem::swap(&mut self.graphics, &mut run.items[i].graphics);
                             let (r, did_rebind) = self.resolve_stage_user_data(
                                 list,
@@ -5071,7 +5110,9 @@ impl State {
                         }
                     }
                     #[cfg(feature = "diagnostics")]
-                    crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P2UserData, t_ud);
+                    if let Some(t_ud) = t_ud {
+                        crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P2UserData, t_ud);
+                    }
                 }
                 if bound && rebound {
                     std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
@@ -5089,11 +5130,13 @@ impl State {
                     std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
                 }
                 #[cfg(feature = "diagnostics")]
-                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Bind, t_p2b);
+                if let Some(t_p2b) = t_p2b {
+                    crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Bind, t_p2b);
+                }
 
                 if bound {
                     #[cfg(feature = "diagnostics")]
-                    let t_p2e = std::time::Instant::now();
+                    let t_p2e = diag.then(std::time::Instant::now);
                     std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| {
@@ -5128,7 +5171,7 @@ impl State {
                         );
                     }
                     #[cfg(feature = "diagnostics")]
-                    {
+                    if let Some(t_p2e) = t_p2e {
                         crate::copystat::indirect_step(
                             crate::copystat::IndirectStep::BatchP2Exec,
                             t_p2e,
@@ -5148,7 +5191,7 @@ impl State {
             self.heaps = run.heaps;
             std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
             #[cfg(feature = "diagnostics")]
-            let t_p2b = std::time::Instant::now();
+            let t_p2b = diag.then(std::time::Instant::now);
             let cs_pso_ref = if run.use_ms_vs
                 && let Some((idx_cs, _)) = f.ms_vs_psos()
             {
@@ -5199,7 +5242,9 @@ impl State {
                 }
             }
             #[cfg(feature = "diagnostics")]
-            crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Bind, t_p2b);
+            if let Some(t_p2b) = t_p2b {
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Bind, t_p2b);
+            }
 
             if bound {
                 let sig = if !run.all_same_roots && run.cs_ud_dwords > 0 {
@@ -5209,7 +5254,7 @@ impl State {
                 };
                 if let Some(sig) = sig {
                     #[cfg(feature = "diagnostics")]
-                    let t_p2e = std::time::Instant::now();
+                    let t_p2e = diag.then(std::time::Instant::now);
                     std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| {
@@ -5231,7 +5276,7 @@ impl State {
                         );
                     }
                     #[cfg(feature = "diagnostics")]
-                    {
+                    if let Some(t_p2e) = t_p2e {
                         crate::copystat::indirect_step(
                             crate::copystat::IndirectStep::BatchP2Exec,
                             t_p2e,
@@ -5248,7 +5293,7 @@ impl State {
 
         // Barrier B: unique data buffers UAV -> READ.
         #[cfg(feature = "diagnostics")]
-        let t_bar_mid = std::time::Instant::now();
+        let t_bar_mid = diag.then(std::time::Instant::now);
         let data_to_read: Vec<_> = data_idx
             .iter()
             .filter_map(|&i| runs[i].data.as_ref().map(|d| transition(&d.buffer, uav, read)))
@@ -5256,7 +5301,9 @@ impl State {
         // SAFETY: an open list and live buffers.
         unsafe { l.ResourceBarrier(&data_to_read) };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Barriers, t_bar_mid);
+        if let Some(t_bar_mid) = t_bar_mid {
+            crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::Barriers, t_bar_mid);
+        }
 
         // Phase 3: one graphics draw `ExecuteIndirect` per MergeRun, with `t0`-`t2`
         // and `IASetIndexBuffer` bound once for the run (`BaseVertexLocation` shifts `t0`).
@@ -5289,15 +5336,17 @@ impl State {
                 self.heaps = run.heaps;
                 std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
                 #[cfg(feature = "diagnostics")]
-                let t_p3p = std::time::Instant::now();
+                let t_p3p = diag.then(std::time::Instant::now);
                 let prepared = self.prepare_flat_draw(list, p, flat);
                 #[cfg(feature = "diagnostics")]
-                crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P3Prep, t_p3p);
+                if let Some(t_p3p) = t_p3p {
+                    crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P3Prep, t_p3p);
+                }
                 std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
 
                 if prepared && run.gfx_ud_dwords > 0 && p.stages.len() > 1 {
                     #[cfg(feature = "diagnostics")]
-                    let t_ud3 = std::time::Instant::now();
+                    let t_ud3 = diag.then(std::time::Instant::now);
                     let gfx_base_words = (run.total_records * (4 + run.cs_ud_dwords)) as usize;
                     let mut rec_at = 0usize;
                     let mut prev_resolved: Option<Option<Vec<u32>>> = None;
@@ -5306,11 +5355,15 @@ impl State {
                             i > 0 && (run.all_same_roots || run.items[i].graphics == run.items[i - 1].graphics);
                         let resolved = if same_prev {
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::flush_mesh_aux(4, 1);
+                            if diag {
+                                crate::copystat::flush_mesh_aux(4, 1);
+                            }
                             prev_resolved.clone().flatten()
                         } else {
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::flush_mesh_aux(3, 1);
+                            if diag {
+                                crate::copystat::flush_mesh_aux(3, 1);
+                            }
                             std::mem::swap(&mut self.graphics, &mut run.items[i].graphics);
                             let (r, _) = self.resolve_stage_user_data(
                                 list,
@@ -5349,14 +5402,18 @@ impl State {
                         }
                     }
                     #[cfg(feature = "diagnostics")]
-                    crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P3UserData, t_ud3);
+                    if let Some(t_ud3) = t_ud3 {
+                        crate::copystat::flush_mesh_step(crate::copystat::FlushMeshStep::P3UserData, t_ud3);
+                    }
                 }
                 #[cfg(feature = "diagnostics")]
-                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Prep, t_p3p);
+                if let Some(t_p3p) = t_p3p {
+                    crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Prep, t_p3p);
+                }
 
                 if prepared {
                     #[cfg(feature = "diagnostics")]
-                    let t_p3e = std::time::Instant::now();
+                    let t_p3e = diag.then(std::time::Instant::now);
                     // SAFETY: live scratch buffers, `flat.graphics` + `flat.root` bound.
                     unsafe {
                         let base = d.buffer.GetGPUVirtualAddress() + d.offset;
@@ -5396,7 +5453,7 @@ impl State {
                         );
                     }
                     #[cfg(feature = "diagnostics")]
-                    {
+                    if let Some(t_p3e) = t_p3e {
                         crate::copystat::indirect_step(
                             crate::copystat::IndirectStep::BatchP3Exec,
                             t_p3e,
@@ -5415,7 +5472,7 @@ impl State {
             self.heaps = run.heaps;
             std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
             #[cfg(feature = "diagnostics")]
-            let t_p3p = std::time::Instant::now();
+            let t_p3p = diag.then(std::time::Instant::now);
             let ms_vs_pso = if run.use_ms_vs {
                 f.ms_vs_psos().map(|(_, vs)| vs)
             } else {
@@ -5467,7 +5524,9 @@ impl State {
                 }
             }
             #[cfg(feature = "diagnostics")]
-            crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Prep, t_p3p);
+            if let Some(t_p3p) = t_p3p {
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Prep, t_p3p);
+            }
 
             if prepared {
                 let sig = if !run.all_same_roots && run.gfx_ud_dwords > 0 {
@@ -5477,7 +5536,7 @@ impl State {
                 };
                 if let Some(sig) = sig {
                     #[cfg(feature = "diagnostics")]
-                    let t_p3e = std::time::Instant::now();
+                    let t_p3e = diag.then(std::time::Instant::now);
                     // SAFETY: live scratch buffer.
                     let base = unsafe { d.buffer.GetGPUVirtualAddress() } + d.offset;
                     // SAFETY: an open list with the draw bound.
@@ -5516,7 +5575,7 @@ impl State {
                         );
                     }
                     #[cfg(feature = "diagnostics")]
-                    {
+                    if let Some(t_p3e) = t_p3e {
                         crate::copystat::indirect_step(
                             crate::copystat::IndirectStep::BatchP3Exec,
                             t_p3e,
@@ -5745,13 +5804,17 @@ impl State {
         if let Some(key) = host.mirror_fast_key(index, handle) {
             let epoch = list.state_epoch();
             if self.readable_epoch == epoch && self.readable_seen.contains(&(key, kind_tag)) {
-                FAST_STATS[0].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
-                crate::copystat::indirect_step_add(crate::copystat::IndirectStep::TablesFast, 1, 0);
+                if crate::live::diag_timers() {
+                    FAST_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    crate::copystat::indirect_step_add(crate::copystat::IndirectStep::TablesFast, 1, 0);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                FAST_STATS[0].fetch_add(1, Ordering::Relaxed);
                 return;
             }
             #[cfg(feature = "diagnostics")]
-            let t0 = std::time::Instant::now();
+            let t0 = crate::live::diag_timers().then(std::time::Instant::now);
             if let Some(view) = crate::descriptor::view_at_key(key) {
                 let cacheable = readable(list, u, &view, true);
                 if cacheable {
@@ -5764,11 +5827,15 @@ impl State {
                 }
             }
             #[cfg(feature = "diagnostics")]
-            crate::copystat::indirect_step(crate::copystat::IndirectStep::ReadableSlow, t0);
+            if let Some(t0) = t0 {
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::ReadableSlow, t0);
+            }
             return;
         }
         #[cfg(feature = "diagnostics")]
-        let t0 = std::time::Instant::now();
+        let dt = crate::live::diag_timers();
+        #[cfg(feature = "diagnostics")]
+        let t0 = dt.then(std::time::Instant::now);
         if let Some((view, prepared, fast_key)) = host.mirror_for_draw(index, handle) {
             if fast_key != 0
                 && crate::descriptor::host::list_views_on()
@@ -5778,10 +5845,12 @@ impl State {
                 crate::descriptor::host::note_list_views_readable_skip();
             } else {
                 #[cfg(feature = "diagnostics")]
-                let tr = std::time::Instant::now();
+                let tr = dt.then(std::time::Instant::now);
                 let cacheable = readable_prepared(list, u, &view, &prepared, true);
                 #[cfg(feature = "diagnostics")]
-                crate::descriptor::host::add_mirror_readable_ns(tr.elapsed().as_nanos() as u64);
+                if let Some(tr) = tr {
+                    crate::descriptor::host::add_mirror_readable_ns(tr.elapsed().as_nanos() as u64);
+                }
                 if fast_key != 0 && cacheable {
                     let after = list.state_epoch();
                     if self.readable_epoch != after {
@@ -5793,7 +5862,9 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::indirect_step(crate::copystat::IndirectStep::MirrorSlow, t0);
+        if let Some(t0) = t0 {
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::MirrorSlow, t0);
+        }
     }
 
     /// The descriptors a shader reads through tables, made from the
@@ -6217,12 +6288,12 @@ impl State {
         first_instance: u32,
     ) {
         #[cfg(feature = "diagnostics")]
-        let (t_all, batch_len) = (std::time::Instant::now(), self.mesh_batch.len());
+        let (t_all, batch_len) = (crate::live::diag_timers().then(std::time::Instant::now), self.mesh_batch.len());
         #[cfg(feature = "diagnostics")]
-        let t_fl = std::time::Instant::now();
+        let t_fl = (t_all.is_some() && batch_len > 0).then(std::time::Instant::now);
         self.flush_mesh_batch(list);
         #[cfg(feature = "diagnostics")]
-        let flush_ns = if batch_len > 0 { t_fl.elapsed().as_nanos() as u64 } else { 0 };
+        let flush_ns = t_fl.map_or(0, |t| t.elapsed().as_nanos() as u64);
         #[cfg(feature = "diagnostics")]
         if flush_ns > 0 {
             crate::copystat::di_sub_ns(crate::copystat::DiSub::FlushMesh, flush_ns);
@@ -6235,16 +6306,18 @@ impl State {
             not_run("indexed rectangles");
         }
         #[cfg(feature = "diagnostics")]
-        let t_prep = std::time::Instant::now();
+        let t_prep = t_all.is_some().then(std::time::Instant::now);
         let ran = !rects && self.prepare(list, true);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::di_sub_ns(
-            crate::copystat::DiSub::Prepare,
-            t_prep.elapsed().as_nanos() as u64,
-        );
+        if let Some(t_prep) = t_prep {
+            crate::copystat::di_sub_ns(
+                crate::copystat::DiSub::Prepare,
+                t_prep.elapsed().as_nanos() as u64,
+            );
+        }
         if ran {
             #[cfg(feature = "diagnostics")]
-            let t_d3d = std::time::Instant::now();
+            let t_d3d = t_all.is_some().then(std::time::Instant::now);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
@@ -6253,10 +6326,12 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             #[cfg(feature = "diagnostics")]
-            crate::copystat::di_sub_ns(
-                crate::copystat::DiSub::D3dDraw,
-                t_d3d.elapsed().as_nanos() as u64,
-            );
+            if let Some(t_d3d) = t_d3d {
+                crate::copystat::di_sub_ns(
+                    crate::copystat::DiSub::D3dDraw,
+                    t_d3d.elapsed().as_nanos() as u64,
+                );
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -6265,12 +6340,14 @@ impl State {
             dropped(list, self.pipeline, "indexed");
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::note_rec_spike(
-            "draw_indexed",
-            t_all.elapsed().as_micros() as u64,
-            flush_ns / 1000,
-            batch_len,
-        );
+        if let Some(t_all) = t_all {
+            crate::copystat::note_rec_spike(
+                "draw_indexed",
+                t_all.elapsed().as_micros() as u64,
+                flush_ns / 1000,
+                batch_len,
+            );
+        }
     }
 }
 
@@ -6289,7 +6366,9 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         #[cfg(feature = "diagnostics")]
-        let t_setup = std::time::Instant::now();
+        let diag = crate::live::diag_timers();
+        #[cfg(feature = "diagnostics")]
+        let t_setup = diag.then(std::time::Instant::now);
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -6350,7 +6429,9 @@ impl State {
             s.refresh(list, *at, 4);
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::indirect_step(crate::copystat::IndirectStep::Setup, t_setup);
+        if let Some(t_setup) = t_setup {
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::Setup, t_setup);
+        }
         // Batched indirect mesh fallback (`mesh_batch > 0`): skips separate
         // `indirect::bound` + `done` barriers and combines clamp+convert into
         // the batched 3-phase flush.
@@ -6393,14 +6474,16 @@ impl State {
                     return false;
                 }
                 #[cfg(feature = "diagnostics")]
-                let t_c = std::time::Instant::now();
+                let t_c = diag.then(std::time::Instant::now);
                 crate::indirect::wait_direct(list);
                 #[cfg(feature = "diagnostics")]
-                crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                if let Some(t_c) = t_c {
+                    crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                }
                 args.gpu(arguments)
             } else {
                 #[cfg(feature = "diagnostics")]
-                let t_c = std::time::Instant::now();
+                let t_c = diag.then(std::time::Instant::now);
                 let Some(clamped) = crate::indirect::bound(list, args.gpu(arguments), (kind, stride, max)) else {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
@@ -6409,7 +6492,9 @@ impl State {
                 self.host_roots[1] = 0;
                 crate::indirect::done(list, &clamped);
                 #[cfg(feature = "diagnostics")]
-                crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                if let Some(t_c) = t_c {
+                    crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                }
                 // SAFETY: a live buffer.
                 unsafe { clamped.GetGPUVirtualAddress() }
             };
@@ -6435,10 +6520,12 @@ impl State {
                 return false;
             }
             #[cfg(feature = "diagnostics")]
-            let t_c = std::time::Instant::now();
+            let t_c = diag.then(std::time::Instant::now);
             crate::indirect::wait_direct(list);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+            if let Some(t_c) = t_c {
+                crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+            }
             (args.buffer.clone(), offset, false)
         } else {
             let list_ptr = std::ptr::from_ref(list) as usize;
@@ -6458,7 +6545,7 @@ impl State {
                 self.end_window(list);
                 let keep = indirect_keep_readable_on();
                 #[cfg(feature = "diagnostics")]
-                let t_c = std::time::Instant::now();
+                let t_c = diag.then(std::time::Instant::now);
                 let Some(clamped) = crate::indirect::bound_ex(list, args.gpu(arguments), (kind, stride, max), keep) else {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
@@ -6466,7 +6553,9 @@ impl State {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 #[cfg(feature = "diagnostics")]
-                crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                if let Some(t_c) = t_c {
+                    crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                }
                 if keep {
                     INDIRECT_BARRIERS_SAVED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -6521,7 +6610,7 @@ impl State {
                         args.refresh(list, arguments, u64::from(step) * u64::from(records));
                     }
                     #[cfg(feature = "diagnostics")]
-                    let t_c = std::time::Instant::now();
+                    let t_c = diag.then(std::time::Instant::now);
                     let Some(clamped) = crate::indirect::bound(list, args.gpu(arguments), (kind, step, records)) else {
                         why("not bounded (no clamp, or arguments not 4-byte aligned)");
                         return false;
@@ -6529,7 +6618,9 @@ impl State {
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
                     #[cfg(feature = "diagnostics")]
-                    crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                    if let Some(t_c) = t_c {
+                        crate::copystat::indirect_step(crate::copystat::IndirectStep::Clamp, t_c);
+                    }
                     FAST_STATS[2].fetch_add(1, Ordering::Relaxed);
                     self.window = Some(IndirectWindow {
                         list_ptr,
@@ -6546,7 +6637,7 @@ impl State {
             }
         };
         #[cfg(feature = "diagnostics")]
-        let t_ob = std::time::Instant::now();
+        let t_ob = diag.then(std::time::Instant::now);
         let ran = match kind {
             DRAW | INDEXED => {
                 (self.topology != RECTANGLES || self.completes_rectangles() || {
@@ -6565,7 +6656,9 @@ impl State {
             _ => false,
         };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::indirect_step(crate::copystat::IndirectStep::OtherBind, t_ob);
+        if let Some(t_ob) = t_ob {
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::OtherBind, t_ob);
+        }
         if !ran {
             if need_done {
                 crate::indirect::done(list, &exec_buf);
@@ -6580,7 +6673,7 @@ impl State {
             return false;
         }
         #[cfg(feature = "diagnostics")]
-        let t_oe = std::time::Instant::now();
+        let t_oe = diag.then(std::time::Instant::now);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -6616,7 +6709,9 @@ impl State {
             crate::indirect::done(list, &exec_buf);
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::indirect_step(crate::copystat::IndirectStep::OtherExec, t_oe);
+        if let Some(t_oe) = t_oe {
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::OtherExec, t_oe);
+        }
         if kind == DISPATCH && let Some(rgba) = gi_standin() && is_gi_final_gather(host_p) {
             self.gi_standin_clear(list, host_p, rgba);
         }

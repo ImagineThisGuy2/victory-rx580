@@ -7232,12 +7232,15 @@ impl Meter {
                     );
                 }
                 let (p_cnt, p_ns) = crate::descriptor::host::take_prepare_diag();
+                let pc_st = crate::descriptor::host::take_prep_cache_stats();
                 let f_st = crate::shadow::take_find_stats();
                 let e_st = crate::shadow::take_exact_stats();
+                let pc_keep = u8::from(crate::live::prep_cache_keep());
                 if p_cnt.iter().any(|&c| c > 0) || f_st.iter().any(|&c| c > 0) {
                     tracing::info!(
                         "prepare_diag: const={:.0}({:.1}ms) placed={:.0}({:.1}ms) tex={:.0}({:.1}ms) buf={:.0}({:.1}ms) \
-                         own={:.0} buf_cache[hit={:.0} miss={:.0}] find[tls={:.0} map={:.0} loose={:.0}] exact[hit={:.0} alloc={:.0}]",
+                         own={:.0} buf_cache[hit={:.0} miss={:.0}] prep_cache[keep={} gen_clr={:.1} full_clr={:.1} evict={:.0} all_hit={:.0} all_miss={:.0}] \
+                         find[tls={:.0} map={:.0} loose={:.0}] exact[hit={:.0} alloc={:.0}]",
                         p_cnt[0] as f64 / copy_frames,
                         p_ns[0] as f64 / 1e6 / copy_frames,
                         p_cnt[1] as f64 / copy_frames,
@@ -7249,11 +7252,25 @@ impl Meter {
                         p_cnt[4] as f64 / copy_frames,
                         p_cnt[5] as f64 / copy_frames,
                         p_cnt[6] as f64 / copy_frames,
+                        pc_keep,
+                        pc_st[0] as f64 / copy_frames,
+                        pc_st[1] as f64 / copy_frames,
+                        pc_st[2] as f64 / copy_frames,
+                        pc_st[3] as f64 / copy_frames,
+                        pc_st[4] as f64 / copy_frames,
                         f_st[0] as f64 / copy_frames,
                         f_st[1] as f64 / copy_frames,
                         f_st[2] as f64 / copy_frames,
                         e_st[0] as f64 / copy_frames,
                         e_st[1] as f64 / copy_frames,
+                    );
+                } else if pc_keep != 0 || pc_st[0] > 0 || pc_st[1] > 0 || pc_st[2] > 0 {
+                    tracing::info!(
+                        "prep_cache: keep={} gen_clr={:.1}/f full_clr={:.1}/f evict={:.0}/f",
+                        pc_keep,
+                        pc_st[0] as f64 / copy_frames,
+                        pc_st[1] as f64 / copy_frames,
+                        pc_st[2] as f64 / copy_frames,
                     );
                 }
                 let mirror_fast = crate::descriptor::host::take_mirror_fast();

@@ -1600,6 +1600,16 @@ static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// rewrites and `late_wait` GPU settles.
 static TABLE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Counts ONLY events that can invalidate an already-cached `(address, len, elem) -> Shadow`
+/// mapping in `descriptor::host::PREP_BUF_CACHE`:
+/// 1. `unregister` removing a buffer that had a materialized `Shadow`,
+/// 2. `let_go_idle` dropping a `LOOSE` window,
+/// 3. `register` inserting a new buffer whose range overlaps an existing materialized
+///    `BUFFERS` shadow or `LOOSE` window.
+/// Unmaterialized non-overlapping `register`/`unregister` (~2x/frame) and new shadow
+/// materializations do NOT bump this generation.
+static PREP_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The generation of `BUFFERS` + `LOOSE` (for `FIND_CACHE` and legacy callers).
 pub(crate) fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire)
@@ -1610,6 +1620,11 @@ pub(crate) fn table_generation() -> u64 {
     TABLE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The invalidation generation for `descriptor::host::PREP_BUF_CACHE` (`prep_cache_keep=1`).
+pub(crate) fn prep_generation() -> u64 {
+    PREP_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn changed() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
@@ -1618,16 +1633,40 @@ fn table_changed() {
     TABLE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+fn prep_changed() {
+    PREP_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers_write().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
+    let end = start.saturating_add(len);
+    let buf_overlap = {
+        let mut map = buffers_write();
+        let overlap = end > start
+            && map
+                .range(..(end, 0))
+                .rev()
+                .any(|(_, e)| e.shadow.is_some() && e.end > start);
+        map.insert(
+            (start, resource),
+            Entry {
+                end,
+                shadow: None,
+            },
+        );
+        overlap
+    };
     changed();
+    if buf_overlap
+        || (end > start
+            && LOOSE
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .any(|&(s, l)| s < end && s.saturating_add(l) > start))
+    {
+        prep_changed();
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -1636,6 +1675,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         changed();
         if removed.shadow.is_some() {
             table_changed();
+            prep_changed();
         }
     }
 }
@@ -1737,7 +1777,9 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     });
     if cached.is_some() {
         #[cfg(feature = "diagnostics")]
-        FIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if crate::live::diag_timers() {
+            FIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         return cached;
     }
     // Fast path under shared read lock (nearly every call during recording).
@@ -1779,7 +1821,9 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
                     });
                 }
                 #[cfg(feature = "diagnostics")]
-                FIND_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if crate::live::diag_timers() {
+                    FIND_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 return Some(shadow);
             }
             Some((k, _)) => (Some(*k), (0, 0)),
@@ -1788,7 +1832,9 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     };
     let Some(key) = key else {
         #[cfg(feature = "diagnostics")]
-        FIND_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if crate::live::diag_timers() {
+            FIND_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let shadow = loose(address, end)?;
         if cache_loose_on() {
             let safe_start = shadow.start.max(loose_bounds.0);
@@ -2329,20 +2375,24 @@ pub(crate) mod tests {
 
     /// Registering and unregistering a title buffer that never materialized a
     /// host `Shadow` bumps `generation()` (for `FIND_CACHE`) without bumping
-    /// `table_generation()` (so `memory::Shared` does not rewrite the page table).
+    /// `table_generation()` (so `memory::Shared` does not rewrite the page table)
+    /// or `prep_generation()` (so `prep_cache_keep=1` keeps `PREP_BUF_CACHE` warm).
     #[test]
     fn unmaterialized_buffer_does_not_bump_table_generation() {
         let g0 = generation();
         let t0 = table_generation();
+        let p0 = prep_generation();
         let fake_res = 0xDEAD_BEEF_1234usize;
         let fake_addr = 0x7FFF_1000_0000u64;
         register(fake_res, fake_addr, 0x1000);
         assert!(generation() > g0, "register bumps FIND_CACHE generation");
         assert_eq!(table_generation(), t0, "register without shadow must not bump table_generation");
+        assert_eq!(prep_generation(), p0, "non-overlapping register must not bump prep_generation");
         let g1 = generation();
         unregister(fake_res, fake_addr);
         assert!(generation() > g1, "unregister bumps FIND_CACHE generation");
         assert_eq!(table_generation(), t0, "unregister without shadow must not bump table_generation");
+        assert_eq!(prep_generation(), p0, "unregister without shadow must not bump prep_generation");
     }
 
     /// Pages shaders marked (`copy_back_marks`, `victory_shader::emit`
@@ -2578,6 +2628,7 @@ pub(crate) fn let_go_idle() {
     LIVE[3].fetch_sub(gone.len() as u64, Relaxed);
     changed();
     table_changed();
+    prep_changed();
     tracing::debug!(windows = gone.len(), bytes, "idle copies of loose title memory let go");
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| tracing::info!(windows = gone.len(), bytes, "idle copies of loose title memory let go (first time)"));

@@ -146,11 +146,13 @@ pub(crate) fn with_state_op(
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
     let Some(list) = host_list(this) else { return };
-    let started = std::time::Instant::now();
+    let started = crate::live::diag_timers().then(std::time::Instant::now);
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
-    crate::copystat::recorded_op(op, started);
+    if let Some(started) = started {
+        crate::copystat::recorded_op(op, started);
+    }
 }
 
 #[cfg(windows)]
@@ -781,7 +783,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         && !barriers.is_null()
     {
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::live::diag_timers().then(std::time::Instant::now);
         flush_mesh(this);
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
@@ -813,7 +815,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             unsafe { list.list.barriers(host) };
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::recorded_op(crate::copystat::RecordOp::Barrier, started);
+        if let Some(started) = started {
+            crate::copystat::recorded_op(crate::copystat::RecordOp::Barrier, started);
+        }
     }
     0
 }
@@ -865,7 +869,7 @@ extern "system" fn copy_buffer_region(
         && let Some(from) = buffer_range(src, src_offset, len)
     {
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::live::diag_timers().then(std::time::Instant::now);
         flush_mesh(this);
         let did_gpu = if crate::host::gpu_buf_copy_on()
             && len > 0
@@ -889,7 +893,9 @@ extern "system" fn copy_buffer_region(
             list.defer_copy(to, from, len as usize);
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::recorded_op(crate::copystat::RecordOp::Copy, started);
+        if let Some(started) = started {
+            crate::copystat::recorded_op(crate::copystat::RecordOp::Copy, started);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -1460,7 +1466,7 @@ extern "system" fn clear_rtv(
     #[cfg(windows)]
     {
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::live::diag_timers().then(std::time::Instant::now);
         flush_mesh(this);
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
         else {
@@ -1495,7 +1501,9 @@ extern "system" fn clear_rtv(
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::recorded_op(crate::copystat::RecordOp::ClearRtvDsv, started);
+        if let Some(started) = started {
+            crate::copystat::recorded_op(crate::copystat::RecordOp::ClearRtvDsv, started);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1515,7 +1523,7 @@ extern "system" fn clear_dsv(
     #[cfg(windows)]
     {
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::live::diag_timers().then(std::time::Instant::now);
         flush_mesh(this);
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -1541,7 +1549,9 @@ extern "system" fn clear_dsv(
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::recorded_op(crate::copystat::RecordOp::ClearRtvDsv, started);
+        if let Some(started) = started {
+            crate::copystat::recorded_op(crate::copystat::RecordOp::ClearRtvDsv, started);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);

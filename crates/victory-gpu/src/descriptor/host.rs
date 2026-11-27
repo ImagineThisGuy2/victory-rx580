@@ -263,6 +263,31 @@ pub(crate) fn take_prepare_diag() -> ([u64; 7], [u64; 4]) {
     )
 }
 
+/// Task I addendum (`prep_cache` stats):
+/// `[0]` gen_clears, `[1]` full_clears, `[2]` fifo_evicts, `[3]` all_hits, `[4]` all_misses.
+#[cfg(feature = "diagnostics")]
+static PREP_CACHE_STATS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_prep_cache_stats() -> [u64; 5] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| PREP_CACHE_STATS[i].swap(0, Relaxed))
+}
+
+#[inline]
+fn prep_cache_keep_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::prep_cache_keep()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PREP_CACHE_KEEP").is_some_and(|v| v == "1"))
+    }
+}
+
 static SKIP_TABLED_STATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn take_skip_tabled() -> u64 {
@@ -1418,7 +1443,9 @@ impl HostHeap {
             .swap(skip_tables, std::sync::atomic::Ordering::Relaxed);
         let now_stamp = if skip_tables { frame_stamp() } else { 0 };
         #[cfg(feature = "diagnostics")]
-        let t_scan = std::time::Instant::now();
+        let diag = crate::live::diag_timers();
+        #[cfg(feature = "diagnostics")]
+        let t_scan = diag.then(std::time::Instant::now);
         let stale: Vec<u32> = {
             let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
             let need_bytes = (self.count as usize) * 32;
@@ -1480,7 +1507,9 @@ impl HostHeap {
                             if tag != VIEW_TAG {
                                 if m.is_none_or(|v| v != 0) {
                                     #[cfg(feature = "diagnostics")]
-                                    crate::copystat::note_stale_kind(0, 1);
+                                    if diag {
+                                        crate::copystat::note_stale_kind(0, 1);
+                                    }
                                     stale.push(slot);
                                 }
                             } else {
@@ -1500,7 +1529,7 @@ impl HostHeap {
                                 Some(m) => {
                                     let dead = m.load(std::sync::atomic::Ordering::Acquire) != 0;
                                     #[cfg(feature = "diagnostics")]
-                                    if dead {
+                                    if diag && dead {
                                         crate::copystat::note_stale_kind(1, 1);
                                     }
                                     dead
@@ -1553,12 +1582,14 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         {
-            crate::copystat::sync_sub_us(
-                crate::copystat::SyncSub::Avx2Scan,
-                t_scan.elapsed().as_micros() as u64,
-            );
+            if let Some(t) = t_scan {
+                crate::copystat::sync_sub_us(
+                    crate::copystat::SyncSub::Avx2Scan,
+                    t.elapsed().as_micros() as u64,
+                );
+            }
             crate::copystat::sync_sub_counts(false, 0, stale.len() as u64);
-            if stale.len() >= 8 {
+            if diag && stale.len() >= 8 {
                 let mut uniq = std::collections::HashSet::with_capacity(stale.len());
                 let mut dups = 0u64;
                 for &slot in &stale {
@@ -1578,7 +1609,7 @@ impl HostHeap {
             }
         }
         #[cfg(feature = "diagnostics")]
-        let t_mirror = std::time::Instant::now();
+        let t_mirror = diag.then(std::time::Instant::now);
         let short_mode = super::mirror_fast_mode() & 2 != 0 && !self.sampler;
         let use_pool = sync_pool_on();
         if stale.len() >= 64 {
@@ -1612,10 +1643,12 @@ impl HostHeap {
             }
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::sync_sub_us(
-            crate::copystat::SyncSub::MirrorStale,
-            t_mirror.elapsed().as_micros() as u64,
-        );
+        if let Some(t) = t_mirror {
+            crate::copystat::sync_sub_us(
+                crate::copystat::SyncSub::MirrorStale,
+                t.elapsed().as_micros() as u64,
+            );
+        }
     }
 
     /// Lock-free check (`fast_record=1`): returns the packed view `key` if host
@@ -1636,6 +1669,11 @@ impl HostHeap {
             && key != 0
             && self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
         {
+            #[cfg(feature = "diagnostics")]
+            if crate::live::diag_timers() {
+                MIRROR_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            #[cfg(not(feature = "diagnostics"))]
             MIRROR_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(key);
         }
@@ -1701,6 +1739,11 @@ impl HostHeap {
             && self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
             && let Some(view) = view_at(i, generation)
         {
+            #[cfg(feature = "diagnostics")]
+            if crate::live::diag_timers() {
+                MIRROR_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            #[cfg(not(feature = "diagnostics"))]
             MIRROR_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some((view, Prepared::None, key));
         }
@@ -1754,11 +1797,15 @@ impl HostHeap {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
-        let timed = for_draw && crate::live::diag_timers();
+        let dt = crate::live::diag_timers();
+        #[cfg(feature = "diagnostics")]
+        let timed = for_draw && dt;
+        #[cfg(feature = "diagnostics")]
+        let timed_sync = !for_draw && dt;
         #[cfg(feature = "diagnostics")]
         let t_va = timed.then(std::time::Instant::now);
         #[cfg(feature = "diagnostics")]
-        let t_va_sync = (!for_draw).then(std::time::Instant::now);
+        let t_va_sync = timed_sync.then(std::time::Instant::now);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         #[cfg(feature = "diagnostics")]
         if let Some(t) = t_va_sync {
@@ -1774,7 +1821,7 @@ impl HostHeap {
                 && !(for_draw && is_texture(view) && !self.kept_is_some(index))
             {
                 #[cfg(feature = "diagnostics")]
-                if for_draw {
+                if timed {
                     MIRROR_MISS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let fast = self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire);
@@ -1782,7 +1829,7 @@ impl HostHeap {
             }
         } else {
             #[cfg(feature = "diagnostics")]
-            if for_draw {
+            if timed {
                 MIRROR_MISS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             if self.made_load(index) == 0 {
@@ -1804,7 +1851,7 @@ impl HostHeap {
         // ALREADY exists in VRAM, bind it immediately so rewritten heap slots
         // never flash pitch-black for 1-2 frames.
         #[cfg(feature = "diagnostics")]
-        let t_hp_sync = (!for_draw).then(std::time::Instant::now);
+        let t_hp_sync = timed_sync.then(std::time::Instant::now);
         let already_made = !for_draw && is_placed_texture(&view) && has_made_placed_texture(&view);
         let later = !for_draw && is_placed_texture(&view) && !already_made;
         #[cfg(feature = "diagnostics")]
@@ -1833,7 +1880,7 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         let t_prep = timed.then(std::time::Instant::now);
         #[cfg(feature = "diagnostics")]
-        let t_prep_sync = (!for_draw).then(std::time::Instant::now);
+        let t_prep_sync = timed_sync.then(std::time::Instant::now);
         let prepared = if !later {
             prepare(&view, for_draw)
         } else {
@@ -1885,7 +1932,7 @@ impl HostHeap {
         let lazy = for_draw && is_texture(&view) && !self.kept_is_some(index);
         if prev_key == key && !lazy {
             #[cfg(feature = "diagnostics")]
-            if for_draw {
+            if timed {
                 MIRROR_MISS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let fast = self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire);
@@ -1894,7 +1941,7 @@ impl HostHeap {
         let hold_neutral =
             !later && !self.sampler && show_after() && needs_upload_prepared(&view, &prepared);
         #[cfg(feature = "diagnostics")]
-        if for_draw {
+        if timed {
             if prev_key != key {
                 MIRROR_MISS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if lazy {
@@ -1917,7 +1964,7 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         let t_make = timed.then(std::time::Instant::now);
         #[cfg(feature = "diagnostics")]
-        let t_make_sync = (!for_draw).then(std::time::Instant::now);
+        let t_make_sync = timed_sync.then(std::time::Instant::now);
         let (kept, mark) = if later || hold_neutral {
             (None, None)
         } else if !self.sampler
@@ -1966,7 +2013,7 @@ impl HostHeap {
         self.set_mark(index, mark);
         if kept.is_none() && !self.sampler {
             #[cfg(feature = "diagnostics")]
-            if for_draw && !later && !hold_neutral {
+            if timed && !later && !hold_neutral {
                 MIRROR_MISS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             if show_after() && (later || hold_neutral) {
@@ -1987,7 +2034,7 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         let t_viewed = timed.then(std::time::Instant::now);
         #[cfg(feature = "diagnostics")]
-        let t_viewed_sync = (!for_draw).then(std::time::Instant::now);
+        let t_viewed_sync = timed_sync.then(std::time::Instant::now);
         if !self.sampler {
             #[cfg(feature = "diagnostics")]
             let skip_viewed =
@@ -2014,7 +2061,7 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         let t_keep = timed.then(std::time::Instant::now);
         #[cfg(feature = "diagnostics")]
-        let t_keep_sync = (!for_draw).then(std::time::Instant::now);
+        let t_keep_sync = timed_sync.then(std::time::Instant::now);
         self.keep(index, kept_res);
         #[cfg(feature = "diagnostics")]
         if let Some(t) = t_keep {
@@ -3321,7 +3368,9 @@ enum CachedBuf {
 
 struct PrepBufCache {
     generation: u64,
+    keep_mode: bool,
     map: std::collections::HashMap<(u64, u64, u64), CachedBuf>,
+    order: std::collections::VecDeque<(u64, u64, u64)>,
 }
 
 const PREP_BUF_CACHE_MAX: usize = 8192;
@@ -3329,7 +3378,9 @@ const PREP_BUF_CACHE_MAX: usize = 8192;
 thread_local! {
     static PREP_BUF_CACHE: std::cell::RefCell<PrepBufCache> = std::cell::RefCell::new(PrepBufCache {
         generation: u64::MAX,
+        keep_mode: false,
         map: std::collections::HashMap::new(),
+        order: std::collections::VecDeque::new(),
     });
 }
 
@@ -3339,11 +3390,28 @@ fn prep_buf_lookup(
     element: u64,
     for_draw: bool,
 ) -> Option<(std::sync::Arc<crate::shadow::Shadow>, bool)> {
-    let cur_gen = crate::shadow::generation();
+    let keep = prep_cache_keep_on();
+    let cur_gen = if keep {
+        crate::shadow::prep_generation()
+    } else {
+        crate::shadow::generation()
+    };
     let hit = PREP_BUF_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.generation != cur_gen {
+        if cache.keep_mode != keep {
             cache.map.clear();
+            cache.order.clear();
+            cache.keep_mode = keep;
+            cache.generation = cur_gen;
+            return None;
+        }
+        if cache.generation != cur_gen {
+            if !cache.map.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                PREP_CACHE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            cache.map.clear();
+            cache.order.clear();
             cache.generation = cur_gen;
             return None;
         }
@@ -3353,9 +3421,13 @@ fn prep_buf_lookup(
         }
     });
     #[cfg(feature = "diagnostics")]
-    if for_draw {
-        PREP_COUNT[if hit.is_some() { 5 } else { 6 }]
+    if crate::live::diag_timers() {
+        PREP_CACHE_STATS[if hit.is_some() { 3 } else { 4 }]
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if for_draw {
+            PREP_COUNT[if hit.is_some() { 5 } else { 6 }]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = for_draw;
@@ -3369,21 +3441,57 @@ fn prep_buf_store(
     shadow: &std::sync::Arc<crate::shadow::Shadow>,
     own: bool,
 ) {
-    let cur_gen = crate::shadow::generation();
+    let keep = prep_cache_keep_on();
+    let cur_gen = if keep {
+        crate::shadow::prep_generation()
+    } else {
+        crate::shadow::generation()
+    };
     let val = if own {
         CachedBuf::Exact(std::sync::Arc::downgrade(shadow))
     } else {
         CachedBuf::Shared(shadow.clone())
     };
+    let key = (address, len, element);
     PREP_BUF_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.generation != cur_gen {
+        if cache.keep_mode != keep {
             cache.map.clear();
+            cache.order.clear();
+            cache.keep_mode = keep;
             cache.generation = cur_gen;
-        } else if cache.map.len() >= PREP_BUF_CACHE_MAX {
+        } else if cache.generation != cur_gen {
+            if !cache.map.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                PREP_CACHE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             cache.map.clear();
+            cache.order.clear();
+            cache.generation = cur_gen;
+        } else if !cache.map.contains_key(&key) && cache.map.len() >= PREP_BUF_CACHE_MAX {
+            if keep {
+                while cache.map.len() >= PREP_BUF_CACHE_MAX {
+                    if let Some(old_k) = cache.order.pop_front() {
+                        if cache.map.remove(&old_k).is_some() {
+                            #[cfg(feature = "diagnostics")]
+                            PREP_CACHE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    } else {
+                        cache.map.clear();
+                        break;
+                    }
+                }
+            } else {
+                #[cfg(feature = "diagnostics")]
+                PREP_CACHE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                cache.map.clear();
+                cache.order.clear();
+            }
         }
-        cache.map.insert((address, len, element), val);
+        let inserted_new = cache.map.insert(key, val).is_none();
+        if keep && inserted_new {
+            cache.order.push_back(key);
+        }
     });
 }
 
@@ -3414,7 +3522,7 @@ fn prepare(view: &View, for_draw: bool) -> Prepared {
                     match crate::shadow::for_view(address, raw_len, 4) {
                         Some((shadow, own)) => {
                             #[cfg(feature = "diagnostics")]
-                            if for_draw && own {
+                            if t0.is_some() && own {
                                 PREP_COUNT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                             prep_buf_store(address, u64::from(size), 4, &shadow, own);
@@ -3470,7 +3578,7 @@ fn prepare(view: &View, for_draw: bool) -> Prepared {
             } else if let Some((address, len)) = buffer_range(view) {
                 if let Some((shadow, own)) = prep_buf_lookup(address, len, element, for_draw) {
                     #[cfg(feature = "diagnostics")]
-                    if for_draw && own {
+                    if t0.is_some() && own {
                         PREP_COUNT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     Prepared::Buffer(shadow, own, address, len)
@@ -3478,7 +3586,7 @@ fn prepare(view: &View, for_draw: bool) -> Prepared {
                     match crate::shadow::for_view(address, len, element) {
                         Some((shadow, own)) => {
                             #[cfg(feature = "diagnostics")]
-                            if for_draw && own {
+                            if t0.is_some() && own {
                                 PREP_COUNT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                             prep_buf_store(address, len, element, &shadow, own);
