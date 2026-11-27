@@ -24,7 +24,7 @@ const SLOTS: [(&str, &[&str]); 9] = [
     ("mirror_fast", &["0", "heaps"]),
     ("ei_merge", &["0", "1"]),
     ("async_mesh", &["0", "1"]),
-    ("ms_vs", &["0", "1"]),
+    ("ei_flat", &["0", "1"]),
     ("async_submit", &["0", "1"]),
     ("gpu_timing", &["0", "1"]),
 ];
@@ -32,7 +32,7 @@ const SLOTS: [(&str, &[&str]); 9] = [
 const BOX_W: i32 = 420;
 const LINE_H: i32 = 18;
 const PAD: i32 = 8;
-const LINES: i32 = 27;
+const LINES: i32 = 28;
 const BOX_H: i32 = PAD * 2 + LINES * LINE_H;
 
 const WHITE: u32 = 0x00E8_E8E8;
@@ -423,6 +423,23 @@ fn lines() -> Vec<Vec<(String, u32)>> {
             ]);
         } else {
             out.push(vec![("ei_merge: off".into(), GRAY)]);
+        }
+    }
+    {
+        let mode = crate::live::ei_flat();
+        let (runs, recs, d_cs, d_gfx, gfx_sub) = crate::draw::take_ei_flat_box();
+        if runs > 0 {
+            let r = runs as f64;
+            out.push(vec![
+                (format!("ei_flat({mode}): "), CYAN),
+                (format!("{runs}r/{recs}rec "), if mode > 0 { GREEN } else { WHITE }),
+                (
+                    format!("cs{:.1} gfx{:.1} gsub{gfx_sub}", d_cs as f64 / r, d_gfx as f64 / r),
+                    GRAY,
+                ),
+            ]);
+        } else {
+            out.push(vec![(format!("ei_flat({mode}): idle"), GRAY)]);
         }
     }
     {

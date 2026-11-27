@@ -5524,6 +5524,58 @@ impl Meter {
                 let [of_sent, of_done, of_prewarms, of_prewarm_us] =
                     [0, 1, 2, 3].map(|i| ONE_FLIGHT_STATS[i].swap(0, Ordering::Relaxed));
                 let copy_frames = std::mem::take(&mut self.copy_stats_frames).max(1) as f64;
+                let ef = crate::draw::take_ei_flat_log();
+                if ef.runs > 0 {
+                    let rf = ef.runs as f64;
+                    let recf = ef.records as f64;
+                    let pct = |n: u64| if ef.records > 0 { 100.0 * n as f64 / recf } else { 0.0 };
+                    tracing::info!(
+                        "ei_flat census (mode={}, ei_merge={}): {:.0} runs/f, {:.0} recs/f ({:.2} recs/run, {:.0} calls/f, direct {:.0}, multi_rec {:.0}, exp {:.0}) | \
+                         distinct/run: cs_ud {:.2}, gfx_ud {:.2}, state {:.2} | \
+                         subruns/f: cs {:.0}, gfx+st {:.0} ({:.2} recs/gfx_sub)",
+                        crate::live::ei_flat(),
+                        crate::live::ei_merge(),
+                        rf / copy_frames,
+                        recf / copy_frames,
+                        recf / rf,
+                        ef.calls as f64 / copy_frames,
+                        ef.direct_recs as f64 / copy_frames,
+                        ef.multi_rec_calls as f64 / copy_frames,
+                        ef.expanded_recs as f64 / copy_frames,
+                        ef.distinct_cs_ud as f64 / rf,
+                        ef.distinct_gfx_ud as f64 / rf,
+                        ef.distinct_state as f64 / rf,
+                        ef.cs_subruns as f64 / copy_frames,
+                        ef.gfx_subruns as f64 / copy_frames,
+                        if ef.gfx_subruns > 0 { recf / ef.gfx_subruns as f64 } else { 0.0 },
+                    );
+                    tracing::info!(
+                        "ei_flat census detail: const_cs {:.0} runs/f ({:.1}% recs), const_gfx {:.0} runs/f ({:.1}% recs), gfx_ud=0 {:.1}% recs | \
+                         breaks/f: non_ud_cs {:.0}, non_ud_gfx {:.0}, bufs {:.0}, recs64 {:.0} | \
+                         pipe_runs {:.0} vs unique_pipes {:.0} | \
+                         ud_diff(C/T/D)/f: cs {:.0}/{:.0}/{:.0}, gfx {:.0}/{:.0}/{:.0} | \
+                         max_dw: cs {}, gfx {}",
+                        ef.const_cs_runs as f64 / copy_frames,
+                        pct(ef.const_cs_recs),
+                        ef.const_gfx_runs as f64 / copy_frames,
+                        pct(ef.const_gfx_recs),
+                        pct(ef.gfx_ud_zero_recs),
+                        ef.non_ud_breaks_cs as f64 / copy_frames,
+                        ef.non_ud_breaks_gfx as f64 / copy_frames,
+                        ef.buf_cap_breaks as f64 / copy_frames,
+                        ef.rec_cap_breaks as f64 / copy_frames,
+                        ef.batch_pipe_runs as f64 / copy_frames,
+                        ef.batch_unique_pipes as f64 / copy_frames,
+                        ef.cs_diff_const as f64 / copy_frames,
+                        ef.cs_diff_table as f64 / copy_frames,
+                        ef.cs_diff_desc as f64 / copy_frames,
+                        ef.gfx_diff_const as f64 / copy_frames,
+                        ef.gfx_diff_table as f64 / copy_frames,
+                        ef.gfx_diff_desc as f64 / copy_frames,
+                        ef.cs_ud_max_dw,
+                        ef.gfx_ud_max_dw,
+                    );
+                }
                 let now_worked = worked();
                 let submit_busy_ms =
                     now_worked.saturating_sub(self.worked_at_log) as f64 / 1000.0 / copy_frames;

@@ -279,6 +279,495 @@ pub(crate) fn take_ei_merge_log() -> [u64; 4] {
     [0, 1, 2, 3].map(|i| EI_MERGE_LOG[i].swap(0, Ordering::Relaxed))
 }
 
+#[cfg(feature = "diagnostics")]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EiFlatCensus {
+    pub runs: u64,
+    pub records: u64,
+    pub calls: u64,
+    pub distinct_cs_ud: u64,
+    pub distinct_gfx_ud: u64,
+    pub distinct_state: u64,
+    pub cs_subruns: u64,
+    pub gfx_subruns: u64,
+    pub const_cs_runs: u64,
+    pub const_cs_recs: u64,
+    pub const_gfx_runs: u64,
+    pub const_gfx_recs: u64,
+    pub gfx_ud_zero_recs: u64,
+    pub non_ud_breaks_cs: u64,
+    pub non_ud_breaks_gfx: u64,
+    pub buf_cap_breaks: u64,
+    pub rec_cap_breaks: u64,
+    pub cs_diff_const: u64,
+    pub cs_diff_table: u64,
+    pub cs_diff_desc: u64,
+    pub gfx_diff_const: u64,
+    pub gfx_diff_table: u64,
+    pub gfx_diff_desc: u64,
+    pub cs_ud_max_dw: u64,
+    pub gfx_ud_max_dw: u64,
+    pub batch_pipe_runs: u64,
+    pub batch_unique_pipes: u64,
+    pub direct_recs: u64,
+    pub multi_rec_calls: u64,
+    pub expanded_recs: u64,
+}
+
+/// Per-present counters for the overlay box: `[runs, records, distinct_cs_ud, distinct_gfx_ud, gfx_subruns]`.
+#[cfg(feature = "diagnostics")]
+static EI_FLAT_BOX: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Per-5s counters for `ei_flat census` in `run.log`.
+#[cfg(feature = "diagnostics")]
+static EI_FLAT_LOG: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_ei_flat_box() -> (u64, u64, u64, u64, u64) {
+    (
+        EI_FLAT_BOX[0].swap(0, Ordering::Relaxed),
+        EI_FLAT_BOX[1].swap(0, Ordering::Relaxed),
+        EI_FLAT_BOX[2].swap(0, Ordering::Relaxed),
+        EI_FLAT_BOX[3].swap(0, Ordering::Relaxed),
+        EI_FLAT_BOX[4].swap(0, Ordering::Relaxed),
+    )
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_ei_flat_log() -> EiFlatCensus {
+    let s = |i: usize| EI_FLAT_LOG[i].swap(0, Ordering::Relaxed);
+    EiFlatCensus {
+        runs: s(0),
+        records: s(1),
+        calls: s(2),
+        distinct_cs_ud: s(3),
+        distinct_gfx_ud: s(4),
+        distinct_state: s(5),
+        cs_subruns: s(6),
+        gfx_subruns: s(7),
+        const_cs_runs: s(8),
+        const_cs_recs: s(9),
+        const_gfx_runs: s(10),
+        const_gfx_recs: s(11),
+        gfx_ud_zero_recs: s(12),
+        non_ud_breaks_cs: s(13),
+        non_ud_breaks_gfx: s(14),
+        buf_cap_breaks: s(15),
+        rec_cap_breaks: s(16),
+        cs_diff_const: s(17),
+        cs_diff_table: s(18),
+        cs_diff_desc: s(19),
+        gfx_diff_const: s(20),
+        gfx_diff_table: s(21),
+        gfx_diff_desc: s(22),
+        cs_ud_max_dw: s(23),
+        gfx_ud_max_dw: s(24),
+        batch_pipe_runs: s(25),
+        batch_unique_pipes: s(26),
+        direct_recs: s(27),
+        multi_rec_calls: s(28),
+        expanded_recs: s(29),
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+struct CensusItem<'a> {
+    pipeline: usize,
+    heaps: [usize; 2],
+    state: &'a ItemState,
+    graphics: &'a [Root],
+    records: u32,
+    direct_groups: Option<u32>,
+    capacity: u32,
+    args_buf: Option<usize>,
+    count_buf: Option<usize>,
+    cs_ud: &'a [victory_shader::emit::UserData],
+    cs_ud_dwords: u32,
+    cs_cbvs: &'a [(u8, u32)],
+    cs_srvs: &'a [(u8, u32)],
+    cs_uavs: &'a [(u8, u32)],
+    gfx_ud: &'a [victory_shader::emit::UserData],
+    gfx_ud_dwords: u32,
+    gfx_cbvs: &'a [(u8, u32)],
+    gfx_srvs: &'a [(u8, u32)],
+    gfx_uavs: &'a [(u8, u32)],
+    expanded: bool,
+}
+
+#[cfg(feature = "diagnostics")]
+fn root_ud_word(roots: &[Root], u: &victory_shader::emit::UserData) -> u64 {
+    match (roots.get(usize::from(u.slot)), u.root) {
+        (Some(Root::Constants(c)), RootType::Constants) => {
+            u64::from(c.get(u.dword as usize).copied().unwrap_or(0))
+        }
+        (Some(&Root::Table(h)), RootType::Table) => h,
+        (Some(&Root::View(a)), RootType::Descriptor) => a,
+        _ => 0,
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn hash_stage_ud(ud: &[victory_shader::emit::UserData], roots: &[Root]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for u in ud {
+        h ^= u64::from(u.index);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+        h ^= root_ud_word(roots, u);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+#[cfg(feature = "diagnostics")]
+fn stage_ud_eq(ud: &[victory_shader::emit::UserData], a: &[Root], b: &[Root]) -> bool {
+    ud.iter().all(|u| root_ud_word(a, u) == root_ud_word(b, u))
+}
+
+#[cfg(feature = "diagnostics")]
+fn stage_ud_diff_kinds(
+    ud: &[victory_shader::emit::UserData],
+    a: &[Root],
+    b: &[Root],
+) -> (bool, bool, bool) {
+    let (mut c, mut t, mut d) = (false, false, false);
+    for u in ud {
+        if root_ud_word(a, u) != root_ud_word(b, u) {
+            match u.root {
+                RootType::Constants => c = true,
+                RootType::Table => t = true,
+                RootType::Descriptor => d = true,
+                _ => {}
+            }
+        }
+    }
+    (c, t, d)
+}
+
+#[cfg(feature = "diagnostics")]
+fn stage_non_ud_eq(
+    cbvs: &[(u8, u32)],
+    srvs: &[(u8, u32)],
+    uavs: &[(u8, u32)],
+    a: &[Root],
+    b: &[Root],
+) -> bool {
+    fn at(r: &[Root], slot: u8) -> &Root {
+        r.get(usize::from(slot)).unwrap_or(&Root::None)
+    }
+    for &(slot, _) in cbvs {
+        if at(a, slot) != at(b, slot) {
+            return false;
+        }
+    }
+    for &(slot, _) in srvs {
+        if slot != victory_shader::emit::VIEW_STRIDES && at(a, slot) != at(b, slot) {
+            return false;
+        }
+    }
+    for &(slot, _) in uavs {
+        if at(a, slot) != at(b, slot) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(feature = "diagnostics")]
+fn analyze_ei_flat_census(items: &[CensusItem<'_>]) -> EiFlatCensus {
+    use crate::mesh_indirect::{MAX_MERGE_BUFS, MAX_MERGE_RECORDS};
+    let mut out = EiFlatCensus::default();
+    if items.is_empty() {
+        return out;
+    }
+
+    // Batch-level pipeline run count vs unique (pipeline, heaps) pairs.
+    let mut unique_pipes: Vec<(usize, [usize; 2])> = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        if i == 0 || it.pipeline != items[i - 1].pipeline || it.heaps != items[i - 1].heaps {
+            out.batch_pipe_runs += 1;
+            let key = (it.pipeline, it.heaps);
+            if !unique_pipes.contains(&key) {
+                unique_pipes.push(key);
+            }
+        }
+        out.calls += 1;
+        out.records += u64::from(it.records);
+        if it.direct_groups.is_some() {
+            out.direct_recs += u64::from(it.records);
+        }
+        if it.records > 1 {
+            out.multi_rec_calls += 1;
+        }
+        if it.expanded {
+            out.expanded_recs += u64::from(it.records);
+        }
+        if it.gfx_ud_dwords == 0 {
+            out.gfx_ud_zero_recs += u64::from(it.records);
+        }
+        out.cs_ud_max_dw = out.cs_ud_max_dw.max(u64::from(it.cs_ud_dwords));
+        out.gfx_ud_max_dw = out.gfx_ud_max_dw.max(u64::from(it.gfx_ud_dwords));
+    }
+    out.batch_unique_pipes = unique_pipes.len() as u64;
+
+    let mut run_start = 0usize;
+    let mut run_recs = items[0].records;
+    let mut run_dir = items[0].direct_groups.unwrap_or(0);
+    let mut run_bufs = [0usize; MAX_MERGE_BUFS];
+    let mut run_buf_len = 0usize;
+    let add_buf = |bufs: &mut [usize; MAX_MERGE_BUFS], len: &mut usize, b: Option<usize>| -> bool {
+        let Some(raw) = b else { return true };
+        if bufs[..*len].contains(&raw) {
+            return true;
+        }
+        if *len >= MAX_MERGE_BUFS {
+            return false;
+        }
+        bufs[*len] = raw;
+        *len += 1;
+        true
+    };
+    let _ = add_buf(&mut run_bufs, &mut run_buf_len, items[0].args_buf);
+    let _ = add_buf(&mut run_bufs, &mut run_buf_len, items[0].count_buf);
+
+    let finish_run = |slice: &[CensusItem<'_>], out: &mut EiFlatCensus| {
+        if slice.is_empty() {
+            return;
+        }
+        out.runs += 1;
+        let cs_ud = slice[0].cs_ud;
+        let gfx_ud = slice[0].gfx_ud;
+        let run_total_recs: u64 = slice.iter().map(|it| u64::from(it.records)).sum();
+
+        // Track distinct cs_ud, gfx_ud, and state inside this run (<= 64 items).
+        let mut uniq_cs: [(u64, usize); MAX_MERGE_RECORDS] = [(0, 0); MAX_MERGE_RECORDS];
+        let mut uniq_cs_len = 1usize;
+        uniq_cs[0] = (hash_stage_ud(cs_ud, slice[0].graphics), 0);
+
+        let mut uniq_gfx: [(u64, usize); MAX_MERGE_RECORDS] = [(0, 0); MAX_MERGE_RECORDS];
+        let mut uniq_gfx_len = 1usize;
+        uniq_gfx[0] = (hash_stage_ud(gfx_ud, slice[0].graphics), 0);
+
+        let mut uniq_st: [usize; MAX_MERGE_RECORDS] = [0; MAX_MERGE_RECORDS];
+        let mut uniq_st_len = 1usize;
+
+        let mut cs_sub = 1u64;
+        let mut gfx_sub = 1u64;
+        for i in 1..slice.len() {
+            let prev = &slice[i - 1];
+            let cur = &slice[i];
+
+            let cs_same_prev = stage_ud_eq(cs_ud, prev.graphics, cur.graphics);
+            if !cs_same_prev {
+                cs_sub += 1;
+                let (c, t, d) = stage_ud_diff_kinds(cs_ud, prev.graphics, cur.graphics);
+                out.cs_diff_const += u64::from(c);
+                out.cs_diff_table += u64::from(t);
+                out.cs_diff_desc += u64::from(d);
+                let h = hash_stage_ud(cs_ud, cur.graphics);
+                let seen = uniq_cs[..uniq_cs_len]
+                    .iter()
+                    .any(|&(uh, idx)| uh == h && stage_ud_eq(cs_ud, slice[idx].graphics, cur.graphics));
+                if !seen && uniq_cs_len < MAX_MERGE_RECORDS {
+                    uniq_cs[uniq_cs_len] = (h, i);
+                    uniq_cs_len += 1;
+                }
+            }
+
+            let gfx_same_prev = stage_ud_eq(gfx_ud, prev.graphics, cur.graphics);
+            if !gfx_same_prev {
+                let (c, t, d) = stage_ud_diff_kinds(gfx_ud, prev.graphics, cur.graphics);
+                out.gfx_diff_const += u64::from(c);
+                out.gfx_diff_table += u64::from(t);
+                out.gfx_diff_desc += u64::from(d);
+                let h = hash_stage_ud(gfx_ud, cur.graphics);
+                let seen = uniq_gfx[..uniq_gfx_len]
+                    .iter()
+                    .any(|&(uh, idx)| uh == h && stage_ud_eq(gfx_ud, slice[idx].graphics, cur.graphics));
+                if !seen && uniq_gfx_len < MAX_MERGE_RECORDS {
+                    uniq_gfx[uniq_gfx_len] = (h, i);
+                    uniq_gfx_len += 1;
+                }
+            }
+
+            let st_same_prev = prev.state == cur.state;
+            if !st_same_prev {
+                let seen = uniq_st[..uniq_st_len].iter().any(|&idx| slice[idx].state == cur.state);
+                if !seen && uniq_st_len < MAX_MERGE_RECORDS {
+                    uniq_st[uniq_st_len] = i;
+                    uniq_st_len += 1;
+                }
+            }
+
+            if !gfx_same_prev || !st_same_prev {
+                gfx_sub += 1;
+            }
+        }
+
+        out.distinct_cs_ud += uniq_cs_len as u64;
+        out.distinct_gfx_ud += uniq_gfx_len as u64;
+        out.distinct_state += uniq_st_len as u64;
+        out.cs_subruns += cs_sub;
+        out.gfx_subruns += gfx_sub;
+        if uniq_cs_len == 1 {
+            out.const_cs_runs += 1;
+            out.const_cs_recs += run_total_recs;
+        }
+        if uniq_gfx_len == 1 && uniq_st_len == 1 {
+            out.const_gfx_runs += 1;
+            out.const_gfx_recs += run_total_recs;
+        }
+    };
+
+    for i in 1..items.len() {
+        let prev = &items[i - 1];
+        let cur = &items[i];
+        let same_pipe = cur.pipeline == prev.pipeline && cur.heaps == prev.heaps;
+        let mut can_append = false;
+        if same_pipe {
+            let cs_non_ud = stage_non_ud_eq(cur.cs_cbvs, cur.cs_srvs, cur.cs_uavs, prev.graphics, cur.graphics);
+            let gfx_non_ud =
+                stage_non_ud_eq(cur.gfx_cbvs, cur.gfx_srvs, cur.gfx_uavs, prev.graphics, cur.graphics);
+            if !cs_non_ud {
+                out.non_ud_breaks_cs += 1;
+            }
+            if !gfx_non_ud {
+                out.non_ud_breaks_gfx += 1;
+            }
+            let fits_rec = (run_recs + cur.records) as usize <= MAX_MERGE_RECORDS;
+            let fits_dir = run_dir + cur.direct_groups.unwrap_or(0) <= cur.capacity;
+            if cs_non_ud && gfx_non_ud {
+                if !fits_rec {
+                    out.rec_cap_breaks += 1;
+                } else if fits_dir {
+                    let mut tmp_bufs = run_bufs;
+                    let mut tmp_len = run_buf_len;
+                    if add_buf(&mut tmp_bufs, &mut tmp_len, cur.args_buf)
+                        && add_buf(&mut tmp_bufs, &mut tmp_len, cur.count_buf)
+                    {
+                        run_bufs = tmp_bufs;
+                        run_buf_len = tmp_len;
+                        run_recs += cur.records;
+                        run_dir += cur.direct_groups.unwrap_or(0);
+                        can_append = true;
+                    } else {
+                        out.buf_cap_breaks += 1;
+                    }
+                }
+            }
+        }
+        if !can_append {
+            finish_run(&items[run_start..i], &mut out);
+            run_start = i;
+            run_recs = cur.records;
+            run_dir = cur.direct_groups.unwrap_or(0);
+            run_buf_len = 0;
+            let _ = add_buf(&mut run_bufs, &mut run_buf_len, cur.args_buf);
+            let _ = add_buf(&mut run_bufs, &mut run_buf_len, cur.count_buf);
+        }
+    }
+    finish_run(&items[run_start..], &mut out);
+    out
+}
+
+#[cfg(feature = "diagnostics")]
+fn record_ei_flat_census(batch: &[BatchedMesh]) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut items: Vec<CensusItem<'_>> = Vec::with_capacity(batch.len());
+    for it in batch {
+        let Some(p) = crate::pipeline::host_pipeline(it.pipeline as This) else {
+            continue;
+        };
+        let Some(f) = &p.fallback else { continue };
+        let Some(s0) = p.stages.first() else { continue };
+        let t0 = s0.translated();
+        let (gfx_ud, gfx_ud_dwords, gfx_cbvs, gfx_srvs, gfx_uavs) = match p.stages.get(1) {
+            Some(s1) => (
+                s1.translated().host.user_data.as_slice(),
+                s1.user_data.map_or(0, |(_, d)| d),
+                s1.root_cbvs.as_slice(),
+                s1.root_srvs.as_slice(),
+                s1.root_uavs.as_slice(),
+            ),
+            None => (&[][..], 0, &[][..], &[][..], &[][..]),
+        };
+        items.push(CensusItem {
+            pipeline: it.pipeline,
+            heaps: it.heaps,
+            state: &it.state,
+            graphics: &it.graphics,
+            records: it.records,
+            direct_groups: it.direct_groups,
+            capacity: it.regions.capacity,
+            args_buf: it.args_buf.as_ref().map(|b| b.as_raw() as usize),
+            count_buf: it.count_buf.as_ref().map(|b| b.as_raw() as usize),
+            cs_ud: t0.host.user_data.as_slice(),
+            cs_ud_dwords: s0.user_data.map_or(0, |(_, d)| d),
+            cs_cbvs: s0.root_cbvs.as_slice(),
+            cs_srvs: s0.root_srvs.as_slice(),
+            cs_uavs: s0.root_uavs.as_slice(),
+            gfx_ud,
+            gfx_ud_dwords,
+            gfx_cbvs,
+            gfx_srvs,
+            gfx_uavs,
+            expanded: f.expanded,
+        });
+    }
+    let c = analyze_ei_flat_census(&items);
+    if c.runs == 0 {
+        return;
+    }
+    EI_FLAT_BOX[0].fetch_add(c.runs, Ordering::Relaxed);
+    EI_FLAT_BOX[1].fetch_add(c.records, Ordering::Relaxed);
+    EI_FLAT_BOX[2].fetch_add(c.distinct_cs_ud, Ordering::Relaxed);
+    EI_FLAT_BOX[3].fetch_add(c.distinct_gfx_ud, Ordering::Relaxed);
+    EI_FLAT_BOX[4].fetch_add(c.gfx_subruns, Ordering::Relaxed);
+
+    let add = |i: usize, v: u64| {
+        if v != 0 {
+            EI_FLAT_LOG[i].fetch_add(v, Ordering::Relaxed);
+        }
+    };
+    add(0, c.runs);
+    add(1, c.records);
+    add(2, c.calls);
+    add(3, c.distinct_cs_ud);
+    add(4, c.distinct_gfx_ud);
+    add(5, c.distinct_state);
+    add(6, c.cs_subruns);
+    add(7, c.gfx_subruns);
+    add(8, c.const_cs_runs);
+    add(9, c.const_cs_recs);
+    add(10, c.const_gfx_runs);
+    add(11, c.const_gfx_recs);
+    add(12, c.gfx_ud_zero_recs);
+    add(13, c.non_ud_breaks_cs);
+    add(14, c.non_ud_breaks_gfx);
+    add(15, c.buf_cap_breaks);
+    add(16, c.rec_cap_breaks);
+    add(17, c.cs_diff_const);
+    add(18, c.cs_diff_table);
+    add(19, c.cs_diff_desc);
+    add(20, c.gfx_diff_const);
+    add(21, c.gfx_diff_table);
+    add(22, c.gfx_diff_desc);
+    EI_FLAT_LOG[23].fetch_max(c.cs_ud_max_dw, Ordering::Relaxed);
+    EI_FLAT_LOG[24].fetch_max(c.gfx_ud_max_dw, Ordering::Relaxed);
+    add(25, c.batch_pipe_runs);
+    add(26, c.batch_unique_pipes);
+    add(27, c.direct_recs);
+    add(28, c.multi_rec_calls);
+    add(29, c.expanded_recs);
+}
+
 pub(crate) fn take_async_mesh_box() -> (u64, u64) {
     (
         ASYNC_MESH_BOX[0].swap(0, Ordering::Relaxed),
@@ -2357,6 +2846,8 @@ impl State {
         let mut batch = std::mem::take(&mut self.mesh_batch);
         MESH_BATCH_STATS[0].fetch_add(batch.len() as u64, Ordering::Relaxed);
         MESH_BATCH_STATS[1].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        record_ei_flat_census(&batch);
         if batch.iter().any(|it| it.data.is_none()) {
             self.flush_mesh_batch_merged(list, batch);
             return;
@@ -6498,5 +6989,98 @@ mod gi_standin_tests {
         let exp = (one >> 27) as i32;
         let m = one & 511;
         assert!(((m as f32) * 2f32.powi(exp - 15 - 9) - 1.0).abs() < 1e-3, "{one:#x}");
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod ei_flat_census_tests {
+    use super::*;
+    use victory_shader::emit::UserData;
+
+    fn make_item<'a>(
+        pipeline: usize,
+        state: &'a ItemState,
+        graphics: &'a [Root],
+        records: u32,
+        cs_ud: &'a [UserData],
+        gfx_ud: &'a [UserData],
+    ) -> CensusItem<'a> {
+        CensusItem {
+            pipeline,
+            heaps: [1, 2],
+            state,
+            graphics,
+            records,
+            direct_groups: None,
+            capacity: 1024,
+            args_buf: Some(0x1000),
+            count_buf: None,
+            cs_ud,
+            cs_ud_dwords: if cs_ud.is_empty() { 0 } else { 4 },
+            cs_cbvs: &[],
+            cs_srvs: &[],
+            cs_uavs: &[],
+            gfx_ud,
+            gfx_ud_dwords: if gfx_ud.is_empty() { 0 } else { 4 },
+            gfx_cbvs: &[],
+            gfx_srvs: &[],
+            gfx_uavs: &[],
+            expanded: false,
+        }
+    }
+
+    #[test]
+    fn counts_distinct_ud_subruns_state_and_interleaving() {
+        let cs_ud = [
+            UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 },
+            UserData { index: 1, slot: 2, root: RootType::Descriptor, dword: 0 },
+        ];
+        let gfx_ud = [UserData { index: 0, slot: 1, root: RootType::Table, dword: 0 }];
+        let st_a = ItemState::default();
+        let st_b = ItemState { stencil_ref: Some(7), ..Default::default() };
+
+        // Run 1 (pipe 10): 3 calls, cs_ud changes every call, gfx_ud is [T1, T1, T2], state is [A, A, A]
+        let g0 = [Root::Constants(vec![1]), Root::Table(0x100), Root::View(0x5000)];
+        let g1 = [Root::Constants(vec![2]), Root::Table(0x100), Root::View(0x5000)];
+        let g2 = [Root::Constants(vec![3]), Root::Table(0x200), Root::View(0x6000)];
+        // Run 2 (pipe 20): 2 calls, identical cs_ud & gfx_ud, state changes A -> B
+        let g3 = [Root::Constants(vec![9]), Root::Table(0x300), Root::View(0x7000)];
+        // Run 3 (pipe 10 again -> interleaved): 1 call, 2 records, no gfx_ud
+        let g4 = [Root::Constants(vec![4]), Root::Table(0x100), Root::View(0x5000)];
+
+        let items = [
+            make_item(10, &st_a, &g0, 1, &cs_ud, &gfx_ud),
+            make_item(10, &st_a, &g1, 1, &cs_ud, &gfx_ud),
+            make_item(10, &st_a, &g2, 1, &cs_ud, &gfx_ud),
+            make_item(20, &st_a, &g3, 1, &cs_ud, &gfx_ud),
+            make_item(20, &st_b, &g3, 1, &cs_ud, &gfx_ud),
+            make_item(10, &st_a, &g4, 2, &cs_ud, &[]),
+        ];
+
+        let c = analyze_ei_flat_census(&items);
+        assert_eq!(c.runs, 3);
+        assert_eq!(c.calls, 6);
+        assert_eq!(c.records, 7);
+        assert_eq!(c.multi_rec_calls, 1);
+        assert_eq!(c.gfx_ud_zero_recs, 2);
+        // Run 1: 3 cs, 2 gfx, 1 st | Run 2: 1 cs, 1 gfx, 2 st | Run 3: 1 cs, 1 gfx, 1 st
+        assert_eq!(c.distinct_cs_ud, 5);
+        assert_eq!(c.distinct_gfx_ud, 4);
+        assert_eq!(c.distinct_state, 4);
+        // Subruns: cs = 3 + 1 + 1 = 5; gfx+state = 2 + 2 + 1 = 5
+        assert_eq!(c.cs_subruns, 5);
+        assert_eq!(c.gfx_subruns, 5);
+        // Const runs: cs = Run 2 (2 recs) + Run 3 (2 recs); gfx+st = Run 3 (2 recs) only (Run 2 state changed)
+        assert_eq!(c.const_cs_runs, 2);
+        assert_eq!(c.const_cs_recs, 4);
+        assert_eq!(c.const_gfx_runs, 1);
+        assert_eq!(c.const_gfx_recs, 2);
+        // Diff kinds: cs const changed twice (g0->g1, g1->g2), desc once (g1->g2); gfx table once (g1->g2)
+        assert_eq!((c.cs_diff_const, c.cs_diff_table, c.cs_diff_desc), (2, 0, 1));
+        assert_eq!((c.gfx_diff_const, c.gfx_diff_table, c.gfx_diff_desc), (0, 1, 0));
+        // Pipe interleaving: 3 pipe runs (10, 20, 10) vs 2 unique pipes (10, 20)
+        assert_eq!(c.batch_pipe_runs, 3);
+        assert_eq!(c.batch_unique_pipes, 2);
+        assert_eq!((c.cs_ud_max_dw, c.gfx_ud_max_dw), (4, 4));
     }
 }
