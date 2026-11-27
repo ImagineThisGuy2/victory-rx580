@@ -356,13 +356,43 @@ pub(crate) fn ms_vs_making() -> u64 {
     MS_VS_MAKING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Thread ids of the live `ms_vs` compile workers.
+static MS_VS_WORKERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn spawn_ms_vs_worker() {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::thread::Builder::new()
+        .name(format!("victory-ms-vs-{n}"))
+        .spawn(|| {
+            // SAFETY: a plain call.
+            let id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            MS_VS_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+            ms_vs_worker_loop(id);
+        });
+}
+
+/// Worker thread `id` was lost to a driver compile that crashed or never
+/// ends (library.rs parks or abandons it): if it was an `ms_vs` worker, its
+/// slot stays on the compute fallback and a new worker takes its place, so
+/// the rest of the queue still gets made. Returns whether it was one.
+pub(super) fn ms_vs_worker_lost(id: u32) -> bool {
+    {
+        let mut w = MS_VS_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = w.iter().position(|&t| t == id) else { return false };
+        w.swap_remove(i);
+    }
+    MS_VS_MAKING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::warn!(thread = id, "ms_vs: compile worker lost to the driver, starting another");
+    spawn_ms_vs_worker();
+    true
+}
+
 fn enqueue_ms_vs_slot(slot: Arc<MsVsSlot>) {
     static WORKERS: std::sync::Once = std::sync::Once::new();
     WORKERS.call_once(|| {
-        for n in 0..2 {
-            let _ = std::thread::Builder::new()
-                .name(format!("victory-ms-vs-{n}"))
-                .spawn(ms_vs_worker_loop);
+        for _ in 0..2 {
+            spawn_ms_vs_worker();
         }
     });
     MS_VS_MAKING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -373,9 +403,14 @@ fn enqueue_ms_vs_slot(slot: Arc<MsVsSlot>) {
     MS_VS_WAKE.notify_one();
 }
 
-fn ms_vs_worker_loop() {
+fn ms_vs_worker_loop(id: u32) {
     use std::sync::atomic::Ordering::{Relaxed, Release};
     loop {
+        // Abandoned while the driver held it (a replacement already runs and
+        // its slot was given up): leave quietly.
+        if !MS_VS_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) {
+            return;
+        }
         let slot = {
             let mut q = MS_VS_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
@@ -451,6 +486,9 @@ fn ms_vs_worker_loop() {
             None => {
                 slot.state.store(3, Release);
             }
+        }
+        if !MS_VS_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) {
+            return; // abandoned: ms_vs_worker_lost already counted it
         }
         MS_VS_MAKING.fetch_sub(1, Relaxed);
     }

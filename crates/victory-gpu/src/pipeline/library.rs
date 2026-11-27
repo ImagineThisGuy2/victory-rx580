@@ -467,7 +467,9 @@ fn endless(name: &str, what: &'static str, begins: bool) {
                     std::thread::sleep(Duration::from_secs(2));
                     let lost = std::mem::take(&mut *LOST.lock().unwrap_or_else(|e| e.into_inner()));
                     for id in lost {
-                        super::make::worker_lost(id, true);
+                        if !super::host::ms_vs_worker_lost(id) {
+                            super::make::worker_lost(id, true);
+                        }
                     }
                     let now: Vec<(String, &'static str, Duration, u32, u64)> = AT_WORK
                         .lock()
@@ -514,14 +516,16 @@ fn endless(name: &str, what: &'static str, begins: bool) {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .get_or_insert_default()
                                 .insert(name.clone());
-                            if stopped {
+                            if stopped && !super::host::ms_vs_worker_lost(id) {
                                 super::make::worker_lost(id, true);
                             }
                             noted.push(tag.clone());
                         } else if took > after * 3 && noted.contains(&tag) && !abandoned.contains(&tag) {
                             // Not caught in the driver to suspend: leave the
                             // thread to it and let another worker go on.
-                            super::make::worker_lost(id, false);
+                            if !super::host::ms_vs_worker_lost(id) {
+                                super::make::worker_lost(id, false);
+                            }
                             abandoned.push(tag);
                         }
                     }
