@@ -482,6 +482,10 @@ impl MeshLayout {
 pub struct MeshFallback {
     pub compute: HostShader,
     pub vertex: HostShader,
+    /// Direct vertex shader (`ms_vs`) for pure per-vertex no-LDS triangle mesh programs.
+    pub direct_vs: Option<HostShader>,
+    /// Index-only compute shader (`u1` only, `ms_vs`) paired with `direct_vs`.
+    pub index_compute: Option<HostShader>,
     /// The program has per-primitive outputs: the vertex shader passes them
     /// on as constant outputs, drawn three unshared vertices per primitive.
     pub expanded: bool,
@@ -593,7 +597,46 @@ pub fn emit_mesh_as_compute(
         mesh_as_compute: true,
         ..options
     };
-    let (compute, outputs, prims) = emit_parts(c, native, p, st, io, res, options)?;
+    let (compute, outputs, prims) =
+        emit_parts_mode(c, native, p, st, io, res, options, lower::MeshMode::Compute)?;
+    let (direct_vs, index_compute) = if ms.lds_bytes == 0
+        && prims.is_empty()
+        && ms.topology == 2
+        && (1..=128).contains(&ms.threads)
+        && (1..=256).contains(&ms.max_vertices)
+        && (1..=256).contains(&ms.max_primitives)
+    {
+        match (
+            emit_parts_mode(c, native, p, st, io, res, options, lower::MeshMode::DirectVs),
+            emit_parts_mode(
+                c,
+                native,
+                p,
+                st,
+                io,
+                res,
+                options,
+                lower::MeshMode::IndexCompute,
+            ),
+        ) {
+            (Ok((mut vs, _, _)), Ok((idx_cs, _, _)))
+                if vs.user_data == compute.user_data
+                    && vs.root_cbvs == compute.root_cbvs
+                    && vs.root_srvs == compute.root_srvs
+                    && vs.static_samplers == compute.static_samplers
+                    && idx_cs.user_data == compute.user_data
+                    && idx_cs.root_cbvs == compute.root_cbvs
+                    && idx_cs.root_srvs == compute.root_srvs
+                    && idx_cs.static_samplers == compute.static_samplers =>
+            {
+                vs.stage = HwStage::Vs;
+                (Some(vs), Some(idx_cs))
+            }
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     let layout = MeshLayout {
         threads: ms.threads,
         max_vertices: ms.max_vertices,
@@ -604,6 +647,8 @@ pub fn emit_mesh_as_compute(
     Ok(MeshFallback {
         compute,
         vertex: fallback_vertex_shader(&outputs, &prims, &layout),
+        direct_vs,
+        index_compute,
         expanded: !prims.is_empty(),
         layout,
     })
@@ -709,6 +754,25 @@ fn emit_parts(
     res: &resource::Resources,
     options: Options,
 ) -> Result<(HostShader, Vec<container::SigElement>, Vec<container::SigElement>), ShaderError> {
+    let mode = if options.mesh_as_compute {
+        lower::MeshMode::Compute
+    } else {
+        lower::MeshMode::Native
+    };
+    emit_parts_mode(c, native, p, st, io, res, options, mode)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_parts_mode(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+    mode: lower::MeshMode,
+) -> Result<(HostShader, Vec<container::SigElement>, Vec<container::SigElement>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -777,14 +841,14 @@ fn emit_parts(
         view_marks: options.view_marks,
         mesh_as_compute: options.mesh_as_compute,
     };
-    let l = match lower::lower(&parts(st, res)) {
+    let l = match lower::lower_mesh_mode(&parts(st, res), mode) {
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
         // program kills them as the console does (`structure::killing`).
         Err(_) if !st.discards.is_empty() => {
             let st = structure::killing(p)?;
             let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-            lower::lower(&parts(&st, &res))?
+            lower::lower_mesh_mode(&parts(&st, &res), mode)?
         }
         l => l?,
     };

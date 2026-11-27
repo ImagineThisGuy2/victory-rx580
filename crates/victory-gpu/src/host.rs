@@ -5454,6 +5454,15 @@ impl Meter {
                         am_sync_fb as f64 / frames,
                     );
                 }
+                let [mv_vs, mv_fb] = crate::draw::take_ms_vs_log();
+                let mv_making = crate::pipeline::host::ms_vs_making();
+                if crate::live::ms_vs() || mv_vs + mv_fb > 0 || mv_making > 0 {
+                    tracing::info!(
+                        "ms_vs: {:.0} direct_vs/frame, {:.0} fallback/frame ({mv_making} making)",
+                        mv_vs as f64 / frames,
+                        mv_fb as f64 / frames,
+                    );
+                }
                 let (jb_in, jb_out) = rec::take_stats();
                 let (sip_changed, sip_scanned) = crate::descriptor::host::take_sync_in_place_stats();
                 let skip_tabled = crate::descriptor::host::take_skip_tabled();

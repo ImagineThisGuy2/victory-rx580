@@ -86,6 +86,14 @@ pub(crate) struct Parts<'a> {
     pub mesh_as_compute: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeshMode {
+    Native,
+    Compute,
+    DirectVs,
+    IndexCompute,
+}
+
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
@@ -93,9 +101,18 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    let mode = if parts.mesh_as_compute {
+        MeshMode::Compute
+    } else {
+        MeshMode::Native
+    };
+    lower_mesh_mode(parts, mode)
+}
+
+pub(crate) fn lower_mesh_mode(parts: &Parts, mode: MeshMode) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run() {
+        match Lower::new(parts, &bad, mode).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -255,6 +272,11 @@ struct Lower<'a> {
     halves: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh lowering target (`Native`, `Compute`, `DirectVs`, `IndexCompute`).
+    mesh_mode: MeshMode,
+    /// `DirectVs`: cached `SV_VertexID` and derived `group_id` in the entry block.
+    vs_vid: Option<V>,
+    vs_gid: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
@@ -530,7 +552,7 @@ fn smem_dwords(name: &str) -> Option<u32> {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, mesh_mode: MeshMode) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -610,7 +632,23 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
-            s.mesh_as_compute = x.mesh_as_compute;
+            s.mesh_as_compute =
+                matches!(mesh_mode, MeshMode::Compute | MeshMode::IndexCompute);
+            s.mesh_as_vs = mesh_mode == MeshMode::DirectVs;
+            if s.mesh_as_vs {
+                s.inputs = vec![SigElement {
+                    name: "SV_VertexID".into(),
+                    index: 0,
+                    kind: 1,
+                    comp: 5,
+                    interp: 0,
+                    row: Some(0),
+                    col: 0,
+                    cols: 1,
+                    usage: 1,
+                    half: false,
+                }];
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -693,6 +731,9 @@ impl<'a> Lower<'a> {
             root_memory,
             halves,
             flat: None,
+            mesh_mode,
+            vs_vid: None,
+            vs_gid: None,
             no_barrier,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
@@ -1700,9 +1741,7 @@ impl<'a> Lower<'a> {
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
-                    unreachable!()
-                };
+                let g = self.mesh_group_id();
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
             }
@@ -3033,6 +3072,13 @@ impl<'a> Lower<'a> {
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
     fn thread_id(&mut self, c: u8) -> Val {
+        if self.s.mesh_as_vs {
+            return Val::I32(if c == 0 {
+                self.mesh_thread()
+            } else {
+                self.s.m.i32(0)
+            });
+        }
         if !self.console_lanes {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
@@ -3086,6 +3132,37 @@ impl<'a> Lower<'a> {
         }
         if !(1..=128).contains(&threads) || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
+        }
+        if self.s.mesh_as_vs {
+            if self.s.lds_dwords > 0
+                || !self.s.prims.is_empty()
+                || mesh.max_vertices == 0
+                || mesh.max_primitives == 0
+            {
+                return Err("a mesh shader not eligible for direct vertex lowering");
+            }
+            let _ = self.sv_vertex_id();
+            let e = self.s.entry;
+            let void = self.s.t.void;
+            let zf = self.s.m.f32(0);
+            let zi = self.s.m.i32(0);
+            let outs: Vec<(u32, u8, u8)> = self
+                .s
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(id, el)| (id as u32, el.cols, el.comp))
+                .collect();
+            for (id, cols, comp) in outs {
+                self.s.outputs[id as usize].usage |= (1 << cols) - 1;
+                for col in 0..cols {
+                    let (sfx, zero) = if comp == 9 { (".f32", zf) } else { (".i32", zi) };
+                    let args = [self.s.m.i32(id), self.s.m.i32(0), self.s.m.i8(col), zero];
+                    self.s
+                        .op(e, &format!("storeOutput{sfx}"), Attr::NoUnwind, void, 5, &args);
+                }
+            }
+            return Ok(());
         }
         let e = self.s.entry;
         let void = self.s.t.void;
@@ -3180,8 +3257,44 @@ impl<'a> Lower<'a> {
         self.mesh_out_store_at(out, slot, 0, vals);
     }
 
-    /// Mesh run as compute: the group's number (its id in x).
+    fn sv_vertex_id(&mut self) -> V {
+        if let Some(v) = self.vs_vid {
+            return v;
+        }
+        let e = self.s.entry;
+        let i32t = self.s.t.i32;
+        let args = [
+            self.s.m.i32(0),
+            self.s.m.i32(0),
+            self.s.m.i8(0),
+            self.s.m.undef(i32t),
+        ];
+        let v = self
+            .s
+            .op(e, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
+        self.vs_vid = Some(v);
+        v
+    }
+
+    /// Mesh run as compute (or direct VS): the group's number (its id in x).
     fn mesh_group_id(&mut self) -> V {
+        if self.s.mesh_as_vs {
+            if let Some(g) = self.vs_gid {
+                return g;
+            }
+            let vid = self.sv_vertex_id();
+            let mv = self.s.mesh.expect("mesh").max_vertices.max(1);
+            let e = self.s.entry;
+            let g = if mv.is_power_of_two() {
+                let sh = self.s.m.i32(mv.trailing_zeros());
+                self.s.m.bin(e, Bin::LShr, vid, sh)
+            } else {
+                let d = self.s.m.i32(mv);
+                self.s.m.bin(e, Bin::UDiv, vid, d)
+            };
+            self.vs_gid = Some(g);
+            return g;
+        }
         let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
             unreachable!()
         };
@@ -3192,6 +3305,20 @@ impl<'a> Lower<'a> {
     /// primitive index.
     fn mesh_thread(&mut self) -> V {
         if let Some(f) = self.flat {
+            return f;
+        }
+        if self.s.mesh_as_vs {
+            let vid = self.sv_vertex_id();
+            let mv = self.s.mesh.expect("mesh").max_vertices.max(1);
+            let e = self.s.entry;
+            let f = if mv.is_power_of_two() {
+                let mask = self.s.m.i32(mv - 1);
+                self.s.m.bin(e, Bin::And, vid, mask)
+            } else {
+                let d = self.s.m.i32(mv);
+                self.s.m.bin(e, Bin::URem, vid, d)
+            };
+            self.flat = Some(f);
             return f;
         }
         let e = self.s.entry;
@@ -3411,7 +3538,7 @@ impl<'a> Lower<'a> {
                 || offset & 0x1C == 0x1C && offset & 0x380 == 0 && offset >> 10 & 0x1F < 4;
             // Mesh: host quads are threads 4n..4n+3 of a 1D group, as the
             // console's, so quad-local swizzles read through quad operations.
-            let mesh_quad = self.s.mesh.is_some() && quad;
+            let mesh_quad = self.s.mesh.is_some() && !self.s.mesh_as_vs && quad;
             if !mesh_quad {
                 self.cross_lane(quad)?;
             }
@@ -5987,7 +6114,7 @@ impl<'a> Lower<'a> {
         let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
         // Quad permutations and DPP8 stay in groups the pixel layout shares.
         let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
-        let mesh_quad = self.s.mesh.is_some() && quad;
+        let mesh_quad = self.s.mesh.is_some() && !self.s.mesh_as_vs && quad;
         if !mesh_quad {
             self.cross_lane(quad)?;
         }
@@ -7923,6 +8050,13 @@ impl<'a> Lower<'a> {
                         return Err("v_mbcnt of a mask that is no ballot (console lane layout)");
                     }
                     self.s.flags |= flags::WAVE_OPS;
+                } else if self.s.mesh_as_vs {
+                    let Fields::Valu(v) = &inst.fields else {
+                        unreachable!()
+                    };
+                    if v.src.first() != Some(&Operand::Const(193)) {
+                        return Err("v_mbcnt of a dynamic mask in direct vertex lowering");
+                    }
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
@@ -10008,7 +10142,17 @@ impl<'a> Lower<'a> {
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
         if mesh && e.target == Target::Primitive {
+            if self.mesh_mode == MeshMode::DirectVs {
+                return Ok(());
+            }
             return self.emit_indices(e, guard);
+        }
+        if self.mesh_mode == MeshMode::IndexCompute {
+            return Ok(());
+        }
+        if self.mesh_mode == MeshMode::DirectVs && matches!(e.target, Target::PrimitiveParam { .. })
+        {
+            return Ok(());
         }
         let param_row = |usage: Usage, row: u8| match usage {
             // The 2020 compiler leaves a mesh program's first entry zeroed
@@ -10138,7 +10282,8 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (name, opcode) = match (mesh, primitive) {
+        let as_vs = self.s.mesh_as_vs;
+        let (name, opcode) = match (mesh && !as_vs, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
@@ -10189,7 +10334,7 @@ impl<'a> Lower<'a> {
                 self.s.m.i8(col),
                 x,
             ];
-            if mesh {
+            if mesh && !as_vs {
                 args.push(self.mesh_thread());
             }
             let void = self.s.t.void;

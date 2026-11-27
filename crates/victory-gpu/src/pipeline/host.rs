@@ -313,6 +313,149 @@ impl Stage {
     }
 }
 
+/// Background-compiled `(index_compute_pso, direct_vs_pso)` pair for `ms_vs=1`.
+struct MsVsJob {
+    root: ID3D12RootSignature,
+    root_blob: Vec<u8>,
+    idx_cs_dxil: Vec<u8>,
+    direct_vs_dxil: Vec<u8>,
+    ps_dxil: Vec<u8>,
+    state_desc: String,
+    blend: D3D12_BLEND_DESC,
+    sample_mask: u32,
+    rasterizer: D3D12_RASTERIZER_DESC,
+    depth: D3D12_DEPTH_STENCIL_DESC,
+    num_rts: u32,
+    rt_formats: [DXGI_FORMAT; 8],
+    depth_format: DXGI_FORMAT,
+    samples: DXGI_SAMPLE_DESC,
+    label: String,
+}
+// SAFETY: D3D12 root signatures and owned POD graphics state descriptions are Send.
+unsafe impl Send for MsVsJob {}
+
+struct MsVsPair(ID3D12PipelineState, ID3D12PipelineState);
+// SAFETY: D3D12 pipeline state objects are free-threaded.
+unsafe impl Send for MsVsPair {}
+// SAFETY: as above.
+unsafe impl Sync for MsVsPair {}
+
+pub(crate) struct MsVsSlot {
+    /// `0` = not started, `1` = queued/compiling, `2` = ready, `3` = refused.
+    state: std::sync::atomic::AtomicU8,
+    ready: std::sync::OnceLock<MsVsPair>,
+    job: std::sync::Mutex<Option<MsVsJob>>,
+}
+
+static MS_VS_MAKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MS_VS_QUEUE: std::sync::Mutex<std::collections::VecDeque<Arc<MsVsSlot>>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+static MS_VS_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+pub(crate) fn ms_vs_making() -> u64 {
+    MS_VS_MAKING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn enqueue_ms_vs_slot(slot: Arc<MsVsSlot>) {
+    static WORKERS: std::sync::Once = std::sync::Once::new();
+    WORKERS.call_once(|| {
+        for n in 0..2 {
+            let _ = std::thread::Builder::new()
+                .name(format!("victory-ms-vs-{n}"))
+                .spawn(ms_vs_worker_loop);
+        }
+    });
+    MS_VS_MAKING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    MS_VS_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(slot);
+    MS_VS_WAKE.notify_one();
+}
+
+fn ms_vs_worker_loop() {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    loop {
+        let slot = {
+            let mut q = MS_VS_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(s) = q.pop_front() {
+                    break s;
+                }
+                q = MS_VS_WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let built = (|| -> Option<MsVsPair> {
+            let host = host()?;
+            let job = slot.job.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+            let bytes = |dxil: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: dxil.as_ptr().cast(),
+                BytecodeLength: dxil.len(),
+            };
+            let cs = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: borrowed pointer outliving the call.
+                pRootSignature: unsafe { std::mem::transmute_copy(&job.root) },
+                CS: bytes(&job.idx_cs_dxil),
+                ..Default::default()
+            };
+            let cs_name = super::library::name(
+                "mesh-ms-vs-cs",
+                &job.root_blob,
+                &[&job.idx_cs_dxil],
+                "",
+            );
+            let idx_cs_pso = super::library::pipeline(
+                &cs_name,
+                |library, name| unsafe { library.LoadComputePipeline(name, &cs) },
+                || unsafe { host.device.CreateComputePipelineState(&cs) },
+            )
+            .ok()?;
+
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                // SAFETY: borrowed pointer outliving the call.
+                pRootSignature: unsafe { std::mem::transmute_copy(&job.root) },
+                VS: bytes(&job.direct_vs_dxil),
+                PS: bytes(&job.ps_dxil),
+                BlendState: job.blend,
+                SampleMask: job.sample_mask,
+                RasterizerState: job.rasterizer,
+                DepthStencilState: job.depth,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: job.num_rts,
+                RTVFormats: job.rt_formats,
+                DSVFormat: job.depth_format,
+                SampleDesc: job.samples,
+                ..Default::default()
+            };
+            let vs_name = super::library::name(
+                "mesh-ms-vs",
+                &job.root_blob,
+                &[&job.direct_vs_dxil, &job.ps_dxil],
+                &job.state_desc,
+            );
+            let direct_vs_pso = super::library::pipeline(
+                &vs_name,
+                |library, name| unsafe { library.LoadGraphicsPipeline(name, &desc) },
+                || unsafe { host.device.CreateGraphicsPipelineState(&desc) },
+            )
+            .ok()?;
+            crate::host::name(&idx_cs_pso, || format!("{} ms_vs idx_cs", job.label));
+            crate::host::name(&direct_vs_pso, || format!("{} ms_vs vs", job.label));
+            Some(MsVsPair(idx_cs_pso, direct_vs_pso))
+        })();
+        match built {
+            Some(pair) => {
+                let _ = slot.ready.set(pair);
+                slot.state.store(2, Release);
+            }
+            None => {
+                slot.state.store(3, Release);
+            }
+        }
+        MS_VS_MAKING.fetch_sub(1, Relaxed);
+    }
+}
+
 /// A mesh pipeline drawn without mesh shaders (issue #3): its mesh program
 /// runs as compute ([`victory_shader::emit::MeshFallback`]) under the
 /// pipeline's root signature, then [`HostPipeline::pso`] (the fallback
@@ -320,6 +463,7 @@ impl Stage {
 /// what it wrote.
 pub(crate) struct MeshFallback {
     pub(crate) compute: ID3D12PipelineState,
+    pub(crate) ms_vs: Option<Arc<MsVsSlot>>,
     pub(crate) layout: victory_shader::emit::MeshLayout,
     /// Root parameters of `u0`, `u1` and `u2` in `MESH_OUT_SPACE`.
     pub(crate) outputs: [u32; 3],
@@ -331,6 +475,25 @@ pub(crate) struct MeshFallback {
     pub(crate) expanded: bool,
     /// What its indirect mesh dispatches execute (none: they are dropped).
     pub(crate) signatures: Option<crate::mesh_indirect::Signatures>,
+}
+
+impl MeshFallback {
+    /// Returns `(index_compute_pso, direct_vs_pso)` if ready; queues background
+    /// PSO compilation on first query so `ms_vs=1` never stalls the render thread.
+    pub(crate) fn ms_vs_psos(&self) -> Option<(&ID3D12PipelineState, &ID3D12PipelineState)> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        let slot = self.ms_vs.as_ref()?;
+        match slot.state.load(Acquire) {
+            2 => slot.ready.get().map(|p| (&p.0, &p.1)),
+            0 => {
+                if slot.state.compare_exchange(0, 1, AcqRel, Relaxed).is_ok() {
+                    enqueue_ms_vs_slot(slot.clone());
+                }
+                None
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct HostPipeline {
@@ -811,11 +974,36 @@ impl HostPipeline {
                 tracing::warn!(error = %e, ?shaders, "no mesh fallback command signatures");
             }
             let signatures = signatures.ok();
+            let ms_vs = match (&f.direct_vs, &f.index_compute) {
+                (Some(dvs), Some(ics)) if !f.expanded => Some(Arc::new(MsVsSlot {
+                    state: std::sync::atomic::AtomicU8::new(0),
+                    ready: std::sync::OnceLock::new(),
+                    job: std::sync::Mutex::new(Some(MsVsJob {
+                        root: root.clone(),
+                        root_blob: root_blob.clone(),
+                        idx_cs_dxil: ics.dxil.clone(),
+                        direct_vs_dxil: dvs.dxil.clone(),
+                        ps_dxil: code_bytes(&code(1)).to_vec(),
+                        state_desc: state.clone(),
+                        blend: g.blend,
+                        sample_mask: g.sample_mask,
+                        rasterizer: g.rasterizer,
+                        depth: g.depth,
+                        num_rts: g.targets.NumRenderTargets,
+                        rt_formats: g.targets.RTFormats,
+                        depth_format: g.depth_format,
+                        samples: g.samples,
+                        label: format!("{shaders:?}"),
+                    })),
+                })),
+                _ => None,
+            };
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 fallback: Some(MeshFallback {
                     compute: compute_pso,
+                    ms_vs,
                     layout: f.layout,
                     outputs,
                     inputs,

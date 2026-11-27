@@ -32,7 +32,7 @@ const SLOTS: [(&str, &[&str]); 9] = [
 const BOX_W: i32 = 420;
 const LINE_H: i32 = 18;
 const PAD: i32 = 8;
-const LINES: i32 = 26;
+const LINES: i32 = 27;
 const BOX_H: i32 = PAD * 2 + LINES * LINE_H;
 
 const WHITE: u32 = 0x00E8_E8E8;
@@ -438,6 +438,24 @@ fn lines() -> Vec<Vec<(String, u32)>> {
             ]);
         } else {
             out.push(vec![("async_mesh: off".into(), GRAY)]);
+        }
+    }
+    {
+        let on = crate::live::ms_vs();
+        let (vs_calls, fb_calls) = crate::draw::take_ms_vs_box();
+        let making = crate::pipeline::host::ms_vs_making();
+        if on || vs_calls + fb_calls > 0 || making > 0 {
+            let mut row = vec![
+                ("ms_vs: ".into(), CYAN),
+                (format!("{vs_calls} vs "), GREEN),
+                (format!("/ {fb_calls} fb"), WHITE),
+            ];
+            if making > 0 {
+                row.push((format!(" (making {making})"), YELLOW));
+            }
+            out.push(row);
+        } else {
+            out.push(vec![("ms_vs: off".into(), GRAY)]);
         }
     }
     if crate::live::gpu_timing() {

@@ -401,11 +401,12 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
     }))
 }
 
-const FALLBACK_MAGIC: &[u8; 4] = b"VMF1";
+const FALLBACK_MAGIC: &[u8; 4] = b"VMF2";
 /// A mesh program that does not run as compute: the reason follows.
 const FALLBACK_REFUSED: &[u8; 4] = b"VMFE";
 
-/// The compute and vertex shaders as [`encode`]s, length-prefixed, then
+/// The compute, fallback vertex, optional direct vertex, and optional index
+/// compute shaders as [`encode`]s, length-prefixed (`0` when `None`), then
 /// `expanded` and the layout's words; a refusal is its reason's text.
 fn encode_fallback(fallback: &Result<MeshFallback, String>) -> Vec<u8> {
     let f = match fallback {
@@ -417,6 +418,16 @@ fn encode_fallback(fallback: &Result<MeshFallback, String>) -> Vec<u8> {
         let bytes = encode(&Ok(s.clone()));
         out.extend((bytes.len() as u32).to_le_bytes());
         out.extend(bytes);
+    }
+    for opt in [&f.direct_vs, &f.index_compute] {
+        match opt {
+            Some(s) => {
+                let bytes = encode(&Ok(s.clone()));
+                out.extend((bytes.len() as u32).to_le_bytes());
+                out.extend(bytes);
+            }
+            None => out.extend(0u32.to_le_bytes()),
+        }
     }
     let l = &f.layout;
     for v in [
@@ -447,6 +458,18 @@ fn decode_fallback(bytes: &[u8]) -> Option<Result<MeshFallback, String>> {
     let compute = decode(take(n)?)?.ok()?;
     let n = word(take(4)?)? as usize;
     let vertex = decode(take(n)?)?.ok()?;
+    let n = word(take(4)?)? as usize;
+    let direct_vs = if n == 0 {
+        None
+    } else {
+        Some(decode(take(n)?)?.ok()?)
+    };
+    let n = word(take(4)?)? as usize;
+    let index_compute = if n == 0 {
+        None
+    } else {
+        Some(decode(take(n)?)?.ok()?)
+    };
     let mut words = [0u32; 6];
     for w in &mut words {
         *w = word(take(4)?)?;
@@ -462,6 +485,8 @@ fn decode_fallback(bytes: &[u8]) -> Option<Result<MeshFallback, String>> {
     (rest.is_empty() && expanded <= 1).then_some(Ok(MeshFallback {
         compute,
         vertex,
+        direct_vs,
+        index_compute,
         expanded: expanded == 1,
         layout: MeshLayout {
             threads,
@@ -517,6 +542,14 @@ mod tests {
                 stage: HwStage::Vs,
                 ..shader()
             },
+            direct_vs: Some(HostShader {
+                stage: HwStage::Vs,
+                ..shader()
+            }),
+            index_compute: Some(HostShader {
+                stage: HwStage::Ms,
+                ..shader()
+            }),
             expanded: true,
             layout: MeshLayout {
                 threads: 128,
@@ -527,7 +560,14 @@ mod tests {
             },
         };
         let bytes = encode_fallback(&Ok(f.clone()));
-        assert_eq!(decode_fallback(&bytes), Some(Ok(f)));
+        assert_eq!(decode_fallback(&bytes), Some(Ok(f.clone())));
+        let f_none = MeshFallback {
+            direct_vs: None,
+            index_compute: None,
+            ..f.clone()
+        };
+        let bytes_none = encode_fallback(&Ok(f_none.clone()));
+        assert_eq!(decode_fallback(&bytes_none), Some(Ok(f_none)));
         assert_eq!(decode_fallback(&bytes[..bytes.len() - 1]), None);
         let refused = encode_fallback(&Err("no".into()));
         assert_eq!(decode_fallback(&refused), Some(Err("no".into())));

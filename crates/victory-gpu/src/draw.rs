@@ -297,6 +297,34 @@ pub(crate) fn note_async_overlapped(batches: u64, overlapped: u64) {
     ASYNC_MESH_LOG[1].fetch_add(overlapped, Ordering::Relaxed);
 }
 
+/// Per-present counters for `ms_vs` in the overlay box: `[vs_calls, fallback_calls]`.
+static MS_VS_BOX: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Per-5s counters for `ms_vs` in `run.log`: `[vs_calls, fallback_calls]`.
+static MS_VS_LOG: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+pub(crate) fn take_ms_vs_box() -> (u64, u64) {
+    (
+        MS_VS_BOX[0].swap(0, Ordering::Relaxed),
+        MS_VS_BOX[1].swap(0, Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn take_ms_vs_log() -> [u64; 2] {
+    [0, 1].map(|i| MS_VS_LOG[i].swap(0, Ordering::Relaxed))
+}
+
+fn ms_vs_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::ms_vs()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_MS_VS").is_some_and(|v| v != "0"))
+    }
+}
+
 fn async_mesh_on() -> bool {
     if crate::host::timing_active() {
         return false;
@@ -356,6 +384,7 @@ struct MergeRun {
     data: Option<crate::host::ScratchRegion>,
     commands: Option<crate::host::ScratchRegion>,
     meta_ptr: usize,
+    use_ms_vs: bool,
 }
 
 fn buf_span_fits_u32(buf: &ID3D12Resource, gpu_va: u64, span: u64) -> bool {
@@ -1092,6 +1121,57 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             (self.host_pipeline, self.host_roots[1]) = (p.pso.as_raw() as usize, 0);
+        }
+        true
+    }
+
+    /// Prepares `list` for drawing a mesh pipeline directly through `direct_vs_pso`
+    /// (`ms_vs=1`), binding both Stage 0 (`space 8/9/10`) and Stage 1 (`space 0/1/2`)
+    /// onto graphics root parameters of `p.root`.
+    fn prepare_ms_vs(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        direct_vs_pso: &ID3D12PipelineState,
+    ) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        if !self.bind_as(list, p, direct_vs_pso, &p.stages[..], false, false) {
+            return false;
+        }
+        let l = &list.list;
+        if let Some((table_param, bitmap_param)) = p.mesh_marks {
+            let heap = match self.heaps[0] {
+                0 => crate::memory::heap(),
+                h => crate::descriptor::heap(h as This).host(),
+            };
+            let memory = p.stages.first().is_some_and(|s| s.memory.is_some());
+            let (Some(table), Some(bitmap)) =
+                (heap.and_then(|h| h.marks()), crate::shadow::view_writes(memory))
+            else {
+                return false;
+            };
+            list.keep(table);
+            // SAFETY: open list, live mark table and bitmap.
+            unsafe {
+                l.SetGraphicsRootShaderResourceView(table_param, table.GetGPUVirtualAddress());
+                l.SetGraphicsRootUnorderedAccessView(bitmap_param, bitmap);
+            }
+        }
+        const RENDER_TARGET: u32 = 0x4;
+        const DEPTH_WRITE: u32 = 0x10;
+        for &t in &self.targets {
+            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+        }
+        if self.depth != 0 {
+            crate::list::ensure_state(list, self.depth as This, DEPTH_WRITE);
+        }
+        if list.take_rebind() {
+            // SAFETY: open list and live `direct_vs_pso`.
+            unsafe { l.SetPipelineState(direct_vs_pso) };
+            (self.host_pipeline, self.host_roots[1]) = (direct_vs_pso.as_raw() as usize, 0);
         }
         true
     }
@@ -2662,6 +2742,7 @@ impl State {
                     data: None,
                     commands: None,
                     meta_ptr: 0,
+                    use_ms_vs: false,
                 });
             }
         }
@@ -2675,6 +2756,9 @@ impl State {
         EI_MERGE_LOG[2].fetch_add(pipe_runs, Ordering::Relaxed);
         EI_MERGE_LOG[3].fetch_add(direct_calls, Ordering::Relaxed);
 
+        let want_ms_vs = ms_vs_on();
+        let mut vs_calls = 0u64;
+        let mut fb_calls = 0u64;
         for run in &mut runs {
             if !run.all_same_roots
                 && let Some(p) = crate::pipeline::host_pipeline(run.pipeline as This)
@@ -2682,10 +2766,34 @@ impl State {
                 run.cs_ud_dwords = p.stages.first().and_then(|s| s.user_data).map_or(0, |(_, d)| d);
                 run.gfx_ud_dwords = p.stages.get(1).and_then(|s| s.user_data).map_or(0, |(_, d)| d);
             }
+            if want_ms_vs
+                && run.all_same_roots
+                && run.cs_ud_dwords == 0
+                && run.gfx_ud_dwords == 0
+                && let Some(p) = crate::pipeline::host_pipeline(run.pipeline as This)
+                && let Some(f) = &p.fallback
+                && f.ms_vs_psos().is_some()
+            {
+                run.use_ms_vs = true;
+                run.regions = crate::mesh_indirect::regions_indices_only(
+                    &f.layout,
+                    crate::mesh_indirect::bytes(),
+                );
+                run.index_bytes = run.regions.index_bytes.min(u64::from(u32::MAX)) as u32;
+                vs_calls += run.items.len() as u64;
+            } else if want_ms_vs {
+                fb_calls += run.items.len() as u64;
+            }
             let cs_stride = run.cs_ud_dwords * 4 + COMPUTE_STRIDE;
             let gfx_stride = run.gfx_ud_dwords * 4 + DRAW_INDEXED_STRIDE;
             run.draws_off = (run.total_records * cs_stride).next_multiple_of(256);
             run.commands_len = u64::from(run.draws_off + run.total_records * gfx_stride);
+        }
+        if want_ms_vs {
+            MS_VS_BOX[0].fetch_add(vs_calls, Ordering::Relaxed);
+            MS_VS_BOX[1].fetch_add(fb_calls, Ordering::Relaxed);
+            MS_VS_LOG[0].fetch_add(vs_calls, Ordering::Relaxed);
+            MS_VS_LOG[1].fetch_add(fb_calls, Ordering::Relaxed);
         }
 
         if async_mesh_on() {
@@ -2848,13 +2956,23 @@ impl State {
                     self.flush_merged_runs_sync(list, convert_m, std::mem::take(&mut sync_sub));
                 }
                 let direct_only = run.items.iter().all(|it| it.direct_groups.is_some());
-                let cap_bytes = if direct_only {
-                    let per_group: u64 = f.layout.bytes(1).iter().sum();
-                    u64::from(run.direct_groups_sum.max(1)) * per_group.max(1) + 1024
+                run.regions = if run.use_ms_vs {
+                    let cap_bytes = if direct_only {
+                        let per_group = u64::from(f.layout.max_primitives) * 12;
+                        u64::from(run.direct_groups_sum.max(1)) * per_group.max(1) + 256
+                    } else {
+                        (INDIRECT_RUN_CAP / 4).min(crate::mesh_indirect::bytes())
+                    };
+                    crate::mesh_indirect::regions_indices_only(&f.layout, cap_bytes)
                 } else {
-                    INDIRECT_RUN_CAP.min(crate::mesh_indirect::bytes())
+                    let cap_bytes = if direct_only {
+                        let per_group: u64 = f.layout.bytes(1).iter().sum();
+                        u64::from(run.direct_groups_sum.max(1)) * per_group.max(1) + 1024
+                    } else {
+                        INDIRECT_RUN_CAP.min(crate::mesh_indirect::bytes())
+                    };
+                    crate::mesh_indirect::regions_capped(&f.layout, cap_bytes)
                 };
-                run.regions = crate::mesh_indirect::regions_capped(&f.layout, cap_bytes);
                 run.index_bytes = run.regions.index_bytes.min(u64::from(u32::MAX)) as u32;
                 let run_data = run.regions.bytes.max(16).next_multiple_of(256);
                 let run_calls = run.items.len();
@@ -2918,7 +3036,13 @@ impl State {
             }
             heaps.iter().flatten().for_each(|h| list.keep(h));
             list.used_pipeline(&p.name);
-            list.keep(&f.compute);
+            if run.use_ms_vs
+                && let Some((idx_cs, _)) = f.ms_vs_psos()
+            {
+                list.keep(idx_cs);
+            } else {
+                list.keep(&f.compute);
+            }
             list.keep(&p.root);
 
             self.table_failed = false;
@@ -3045,7 +3169,14 @@ impl State {
                 if let Some(p) = crate::pipeline::host_pipeline(run.pipeline as This)
                     && let Some(f) = &p.fallback
                 {
-                    run.regions = crate::mesh_indirect::regions(&f.layout);
+                    run.regions = if run.use_ms_vs {
+                        crate::mesh_indirect::regions_indices_only(
+                            &f.layout,
+                            crate::mesh_indirect::bytes(),
+                        )
+                    } else {
+                        crate::mesh_indirect::regions(&f.layout)
+                    };
                     run.index_bytes = run.regions.index_bytes as u32;
                 }
             }
@@ -3179,15 +3310,25 @@ impl State {
                 }
                 let base = d.buffer.GetGPUVirtualAddress() + d.offset;
                 let commands_gpu = c.buffer.GetGPUVirtualAddress() + c.offset;
-                let plan = crate::mesh_indirect::plan_merge(
-                    run.total_records,
-                    &f.layout,
-                    &run.regions,
-                    base,
-                    run.draws_off,
-                    0,
-                    0,
-                );
+                let plan = if run.use_ms_vs {
+                    crate::mesh_indirect::plan_merge_ms_vs(
+                        run.total_records,
+                        &f.layout,
+                        &run.regions,
+                        base,
+                        run.draws_off,
+                    )
+                } else {
+                    crate::mesh_indirect::plan_merge(
+                        run.total_records,
+                        &f.layout,
+                        &run.regions,
+                        base,
+                        run.draws_off,
+                        0,
+                        0,
+                    )
+                };
                 let buf_gpus: Vec<u64> = run.buf_slots.iter().map(|&(_, g)| g).collect();
                 crate::mesh_indirect::record_merge(
                     &c_list,
@@ -3229,9 +3370,16 @@ impl State {
                     c_list.SetComputeRootSignature(&p.root);
                     cs_root = root_ptr;
                 }
-                let pso_ptr = f.compute.as_raw() as usize;
+                let cs_pso_ref = if run.use_ms_vs
+                    && let Some((idx_cs, _)) = f.ms_vs_psos()
+                {
+                    idx_cs
+                } else {
+                    &f.compute
+                };
+                let pso_ptr = cs_pso_ref.as_raw() as usize;
                 if cs_pso != pso_ptr {
-                    c_list.SetPipelineState(&f.compute);
+                    c_list.SetPipelineState(cs_pso_ref);
                     cs_pso = pso_ptr;
                 }
                 if let Some((param, vals)) = &bind.user_data {
@@ -3341,18 +3489,28 @@ impl State {
             self.pipeline = run.pipeline;
             self.heaps = run.heaps;
             std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
-            let prepared = self.prepare_for(list, false, true);
+            let ms_vs_pso = if run.use_ms_vs {
+                f.ms_vs_psos().map(|(_, vs)| vs)
+            } else {
+                None
+            };
+            let prepared = match ms_vs_pso {
+                Some(vs_pso) => self.prepare_ms_vs(list, p, vs_pso),
+                None => self.prepare_for(list, false, true),
+            };
             std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
             if prepared {
                 // SAFETY: live scratch buffer and open `DIRECT` list with graphics PSO bound.
                 unsafe {
                     let base = d.buffer.GetGPUVirtualAddress() + d.offset;
-                    for (param, at) in f
-                        .inputs
-                        .into_iter()
-                        .zip([0, run.regions.indices, run.regions.prims])
-                    {
-                        l.SetGraphicsRootShaderResourceView(param, base + at);
+                    if ms_vs_pso.is_none() {
+                        for (param, at) in f
+                            .inputs
+                            .into_iter()
+                            .zip([0, run.regions.indices, run.regions.prims])
+                        {
+                            l.SetGraphicsRootShaderResourceView(param, base + at);
+                        }
                     }
                     if !set_topo {
                         l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
@@ -3546,15 +3704,25 @@ impl State {
                     c.buffer.GetGPUVirtualAddress() + c.offset,
                 )
             };
-            let plan = crate::mesh_indirect::plan_merge(
-                run.total_records,
-                &f.layout,
-                &run.regions,
-                base,
-                run.draws_off,
-                run.cs_ud_dwords,
-                run.gfx_ud_dwords,
-            );
+            let plan = if run.use_ms_vs {
+                crate::mesh_indirect::plan_merge_ms_vs(
+                    run.total_records,
+                    &f.layout,
+                    &run.regions,
+                    base,
+                    run.draws_off,
+                )
+            } else {
+                crate::mesh_indirect::plan_merge(
+                    run.total_records,
+                    &f.layout,
+                    &run.regions,
+                    base,
+                    run.draws_off,
+                    run.cs_ud_dwords,
+                    run.gfx_ud_dwords,
+                )
+            };
             let buf_gpus: Vec<u64> = run.buf_slots.iter().map(|&(_, g)| g).collect();
             crate::mesh_indirect::record_merge(
                 l,
@@ -3603,7 +3771,14 @@ impl State {
             std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
             #[cfg(feature = "diagnostics")]
             let t_p2b = std::time::Instant::now();
-            let bound = self.bind_as(list, p, &f.compute, &p.stages[..1], false, true);
+            let cs_pso_ref = if run.use_ms_vs
+                && let Some((idx_cs, _)) = f.ms_vs_psos()
+            {
+                idx_cs
+            } else {
+                &f.compute
+            };
+            let bound = self.bind_as(list, p, cs_pso_ref, &p.stages[..1], false, true);
             std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
 
             if bound && !run.all_same_roots && run.cs_ud_dwords > 0 {
@@ -3720,7 +3895,15 @@ impl State {
             std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
             #[cfg(feature = "diagnostics")]
             let t_p3p = std::time::Instant::now();
-            let prepared = self.prepare_for(list, false, true);
+            let ms_vs_pso = if run.use_ms_vs {
+                f.ms_vs_psos().map(|(_, vs)| vs)
+            } else {
+                None
+            };
+            let prepared = match ms_vs_pso {
+                Some(vs_pso) => self.prepare_ms_vs(list, p, vs_pso),
+                None => self.prepare_for(list, false, true),
+            };
             std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
 
             if prepared && !run.all_same_roots && run.gfx_ud_dwords > 0 && p.stages.len() > 1 {
@@ -3777,12 +3960,14 @@ impl State {
                     let base = unsafe { d.buffer.GetGPUVirtualAddress() } + d.offset;
                     // SAFETY: an open list with the draw bound.
                     unsafe {
-                        for (param, at) in f
-                            .inputs
-                            .into_iter()
-                            .zip([0, run.regions.indices, run.regions.prims])
-                        {
-                            l.SetGraphicsRootShaderResourceView(param, base + at);
+                        if ms_vs_pso.is_none() {
+                            for (param, at) in f
+                                .inputs
+                                .into_iter()
+                                .zip([0, run.regions.indices, run.regions.prims])
+                            {
+                                l.SetGraphicsRootShaderResourceView(param, base + at);
+                            }
                         }
                         if !set_topo {
                             l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));

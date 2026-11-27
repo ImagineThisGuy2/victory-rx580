@@ -115,6 +115,9 @@ pub(crate) struct Shader {
     /// The mesh program is emitted as a compute shader that writes its
     /// outputs to the [`MESH_OUT_SPACE`] UAVs (hosts without mesh shaders).
     pub mesh_as_compute: bool,
+    /// The mesh program is emitted directly as a vertex shader (`ms_vs`)
+    /// mapping `SV_VertexID` to `(group, lane)` in [`MESH_COMPUTE_SPACES`].
+    pub mesh_as_vs: bool,
     /// Handles of the [`MESH_OUT_SPACE`] UAVs, by register.
     mesh_out: [Option<V>; 3],
     /// Handles of `t0`-`t2` in [`MESH_OUT_SPACE`], by register: what a mesh
@@ -209,6 +212,7 @@ impl Shader {
             prims: Vec::new(),
             mesh: None,
             mesh_as_compute: false,
+            mesh_as_vs: false,
             mesh_out: [None; 3],
             mesh_in: [None; 3],
             gs: None,
@@ -643,9 +647,9 @@ impl Shader {
     }
 
     /// How far this shader's bindings are moved: [`MESH_COMPUTE_SPACES`] for
-    /// a mesh program run as compute.
+    /// a mesh program run as compute or directly as a vertex shader (`ms_vs`).
     fn space_shift(&self) -> u32 {
-        if self.mesh_as_compute {
+        if self.mesh_as_compute || self.mesh_as_vs {
             MESH_COMPUTE_SPACES
         } else {
             0
@@ -661,6 +665,17 @@ impl Shader {
             self.inputs.clear();
             self.outputs.clear();
             self.prims.clear();
+        }
+        // Run directly as a vertex shader (`ms_vs`), a pure per-vertex mesh
+        // program becomes `vs_6_6` reading `SV_VertexID` and writing `OSG1`.
+        if self.mesh_as_vs {
+            self.mesh = None;
+            self.threads = None;
+            self.lds_dwords = 0;
+            self.prims.clear();
+            for el in &mut self.outputs {
+                el.usage = (1 << el.cols) - 1;
+            }
         }
         let shift = self.space_shift();
         let ud_size = (self.user_data * 4).next_multiple_of(16);

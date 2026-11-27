@@ -574,6 +574,25 @@ pub(crate) fn regions_capped(layout: &victory_shader::emit::MeshLayout, max_byte
     }
 }
 
+/// Index-only scratch region for `ms_vs=1` (`u1` indices at offset 0; zero
+/// vertex `u0` or per-primitive `u2` scratch memory).
+pub(crate) fn regions_indices_only(
+    layout: &victory_shader::emit::MeshLayout,
+    max_bytes: u64,
+) -> Regions {
+    let per_group = u64::from(layout.max_primitives) * 12;
+    let room = max_bytes.min(bytes()).saturating_sub(256).max(per_group.max(1));
+    let capacity = (room / per_group.max(1)).clamp(1, u64::from(u32::MAX)) as u32;
+    let i = u64::from(capacity) * per_group;
+    Regions {
+        capacity,
+        indices: 0,
+        prims: 0,
+        index_bytes: i,
+        bytes: i.max(16),
+    }
+}
+
 /// The pass's root constants (see `SOURCE`'s `Plan`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
@@ -691,6 +710,37 @@ pub(crate) fn plan_merge(
         0,
         cs_ud_dwords,
         gfx_ud_dwords,
+    ]
+}
+
+/// Root constants for [`record_merge`] under `ms_vs=1` (`index_compute` +
+/// `direct_vs`): `u1` starts at `data`, `u0`/`u2` point to `data` with 0 step,
+/// and `max_vertices = 0` so `BaseVertexLocation = 0` for every record.
+pub(crate) fn plan_merge_ms_vs(
+    total_records: u32,
+    layout: &victory_shader::emit::MeshLayout,
+    regions: &Regions,
+    data: u64,
+    draws_offset: u32,
+) -> [u32; 16] {
+    let [dl, dh] = [data as u32, (data >> 32) as u32];
+    [
+        total_records,
+        regions.capacity,
+        0,
+        0,
+        layout.max_primitives,
+        0,
+        dl,
+        dh,
+        dl,
+        dh,
+        dl,
+        dh,
+        draws_offset,
+        0,
+        0,
+        0,
     ]
 }
 

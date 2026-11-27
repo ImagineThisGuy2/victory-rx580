@@ -298,6 +298,7 @@ pub fn run_ms_vs_census(paths: Vec<PathBuf>, log_path: &std::path::Path) -> Resu
 
     let mut buckets: BTreeMap<&'static str, Bucket> = BTreeMap::new();
     let mut top_details: Vec<(f64, f64, String, &'static str, u32, u32, u32, u32, bool)> = Vec::new();
+    let mut top_containers: Vec<(f64, String, Vec<u8>)> = Vec::new();
     let mut seen_hashes: HashSet<[u8; 32]> = HashSet::new();
 
     let paths = crate::default_paths(paths)?;
@@ -436,6 +437,7 @@ pub fn run_ms_vs_census(paths: Vec<PathBuf>, log_path: &std::path::Path) -> Resu
                 b.gpu_ms += gms;
                 b.gpu_cmds += gcmds;
                 if gms > 0.0 {
+                    top_containers.push((gms, hash16.clone(), bytes.to_vec()));
                     top_details.push((
                         gms,
                         gcmds,
@@ -479,6 +481,52 @@ pub fn run_ms_vs_census(paths: Vec<PathBuf>, log_path: &std::path::Path) -> Resu
     for (ms, cmds, h, cat, thr, mv, mp, lds, plds) in top_details.iter().take(25) {
         println!(
             "| {h} | {ms:6.2} | {cmds:6.1} | {cat} | {thr}/{mv}/{mp} | {lds} | {plds} |"
+        );
+    }
+    if std::env::var_os("VICTORY_VERIFY_MS_VS").is_some_and(|v| v != "0") {
+        use victory_shader::emit::{Options, translate_mesh_as_compute_with, validator::Validator};
+        top_containers.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+        let host = victory_shader::emit::host::Host::new(false).ok();
+        let (mut ok_pair, mut ok_val, mut ok_cs_pso) = (0usize, 0usize, 0usize);
+        let checked = top_containers.len().min(25);
+        for (_, h, container) in top_containers.iter().take(checked) {
+            let opts = Options {
+                view_marks: true,
+                ..Default::default()
+            };
+            match translate_mesh_as_compute_with(container, opts) {
+                Ok(f) => match (f.direct_vs, f.index_compute) {
+                    (Some(mut dvs), Some(mut ics)) => {
+                        ok_pair += 1;
+                        let val_ok = match validator.as_mut() {
+                            Some(v) => match (v.validate(&mut dvs.dxil), v.validate(&mut ics.dxil)) {
+                                (Ok(()), Ok(())) => true,
+                                (e1, e2) => {
+                                    println!("  VERIFY FAIL dxil.dll {h}: vs={e1:?} cs={e2:?}");
+                                    false
+                                }
+                            },
+                            None => true,
+                        };
+                        if val_ok {
+                            ok_val += 1;
+                        }
+                        if let Some(host) = &host {
+                            match host.compute_pipeline(&ics) {
+                                Ok(_) => ok_cs_pso += 1,
+                                Err(e) => println!("  VERIFY FAIL idx_cs PSO {h}: {e}"),
+                            }
+                        }
+                    }
+                    _ => println!("  VERIFY MISS {h}: direct_vs/index_compute None"),
+                },
+                Err(e) => println!("  VERIFY ERR {h}: {e}"),
+            }
+        }
+        println!(
+            "\n=== MS_VS REAL-SHADER VERIFY (top {checked} city MS): emitted={ok_pair}/{checked}, dxil_validated={ok_val}/{checked}, rx580_idx_cs_pso={ok_cs_pso}/{checked} (host_ready={}) ===",
+            host.is_some()
         );
     }
     Ok(())

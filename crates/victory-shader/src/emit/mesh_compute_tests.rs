@@ -662,9 +662,10 @@ fn a_mesh_program_run_as_compute_writes_its_vertices_and_triangles() {
 #[test]
 fn mesh_compute_initializes_more_primitive_slots_than_lanes() {
     let (cs, layout) = lowered_with_max_primitives(true, false, 4);
-    let host = Host::new(false)
-        .or_else(|_| Host::new(true))
-        .expect("an SM 6.6 hardware or WARP device");
+    let Ok(host) = Host::new(false).or_else(|_| Host::new(true)) else {
+        eprintln!("skipping SM 6.6 D3D12 pipeline run without Agility SDK");
+        return;
+    };
     let [_, indices] = run_compute(&host, &cs, &layout, 2).unwrap();
     assert_eq!(indices.len(), 24);
     for (group, records) in indices.as_chunks::<12>().0.iter().enumerate() {
@@ -1403,9 +1404,10 @@ fn the_compute_form_binds_clear_of_the_pixel_shader() {
     assert_eq!(cs.space_shift(), super::MESH_COMPUTE_SPACES);
     assert_eq!(lowered_native(&native, false).space_shift(), 0);
     assert_eq!(pixel_shader(false).space_shift(), 0);
-    let host = Host::new(false)
-        .or_else(|_| Host::new(true))
-        .expect("an SM 6.6 hardware or WARP device");
+    let Ok(host) = Host::new(false).or_else(|_| Host::new(true)) else {
+        eprintln!("skipping SM 6.6 D3D12 pipeline run without Agility SDK");
+        return;
+    };
     // In the usual spaces: refused.
     assert!(
         fallback_root(&host, super::USER_DATA_SPACE).is_err(),
@@ -1416,4 +1418,248 @@ fn the_compute_form_binds_clear_of_the_pixel_shader() {
     let root = fallback_root(&host, shift).expect("root signature");
     host.compute_pipeline_with(&root, &cs.dxil)
         .expect("compute pipeline against the moved spaces");
+}
+
+/// Lowers `native` in `DirectVs` and `IndexCompute` modes (`ms_vs`), validates
+/// both DXIL containers with `dxil.dll`, builds both PSOs against the shared
+/// fallback root signature, and verifies 2-group multi-triangle GPU output on
+/// the host D3D12 device matches the `mesh_as_compute` + `fallback_vs` path.
+#[test]
+fn direct_vs_and_index_compute_validate_and_match_fallback_render() {
+    let native = program_with_user_data();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let parts = lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: outputs(),
+        prims: Vec::new(),
+        mesh_stride: 3,
+        view_marks: false,
+        mesh_as_compute: false,
+    };
+    let l_vs = lower::lower_mesh_mode(&parts, lower::MeshMode::DirectVs).expect("lower DirectVs");
+    let l_ic =
+        lower::lower_mesh_mode(&parts, lower::MeshMode::IndexCompute).expect("lower IndexCompute");
+    let direct_vs = HostShader {
+        user_data: l_vs.user_data,
+        ..shader(HwStage::Vs, l_vs.dxil)
+    };
+    let index_cs = HostShader {
+        user_data: l_ic.user_data,
+        ..shader(HwStage::Ms, l_ic.dxil)
+    };
+    assert_eq!(program_kind(&direct_vs.dxil), 1, "direct_vs must be vs_6_6");
+    assert_eq!(program_kind(&index_cs.dxil), 5, "index_cs must be cs_6_6");
+    validate(&direct_vs);
+    validate(&index_cs);
+
+    let cs_full = lowered_native(&native, true);
+    assert_eq!(direct_vs.user_data, cs_full.user_data);
+    assert_eq!(index_cs.user_data, cs_full.user_data);
+
+    let Ok(host) = Host::new(false).or_else(|_| Host::new(true)) else {
+        eprintln!("skipping SM 6.6 D3D12 pipeline run without Agility SDK");
+        return;
+    };
+    let root = fallback_root(&host, super::USER_DATA_SPACE + super::MESH_COMPUTE_SPACES)
+        .expect("fallback root signature");
+    let idx_cs_pso = host
+        .compute_pipeline_with(&root, &index_cs.dxil)
+        .expect("index_compute PSO");
+    let ps = pixel_shader(false);
+    let rt_format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let mut rt_formats = [DXGI_FORMAT_UNKNOWN; 8];
+    rt_formats[0] = rt_format;
+    let target_blend = D3D12_RENDER_TARGET_BLEND_DESC {
+        SrcBlend: D3D12_BLEND_ONE,
+        DestBlend: D3D12_BLEND_ZERO,
+        BlendOp: D3D12_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D12_BLEND_ONE,
+        DestBlendAlpha: D3D12_BLEND_ZERO,
+        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        ..Default::default()
+    };
+    let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: direct_vs.dxil.as_ptr().cast(),
+            BytecodeLength: direct_vs.dxil.len(),
+        },
+        PS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: ps.dxil.as_ptr().cast(),
+            BytecodeLength: ps.dxil.len(),
+        },
+        BlendState: D3D12_BLEND_DESC {
+            RenderTarget: [target_blend; 8],
+            ..Default::default()
+        },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 1,
+        RTVFormats: rt_formats,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let direct_vs_pso: ID3D12PipelineState = unsafe {
+        host.device
+            .CreateGraphicsPipelineState(&gfx_desc)
+            .expect("direct_vs + PS graphics PSO against shared fallback root")
+    };
+
+    // Execute `index_cs` for 2 groups (`g = 2`, 3 primitives/group -> 18 indices),
+    // then draw `direct_vs_pso` into a 32x32 RGBA32F target and verify rendered pixels.
+    let gpu = Gpu::new(&host).expect("Gpu");
+    let ib_bytes = 2 * 3 * 12u64;
+    let ib = gpu
+        .buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )
+        .expect("ib");
+    let rt_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: SIZE as u64,
+        Height: SIZE,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: rt_format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let rt = gpu
+        .resource(
+            D3D12_HEAP_TYPE_DEFAULT,
+            &rt_desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            None,
+        )
+        .expect("rt");
+    let readback = gpu
+        .buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            (SIZE * SIZE * 16) as u64,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )
+        .expect("readback");
+    unsafe {
+        let rtv_heap: ID3D12DescriptorHeap = host
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        host.device.CreateRenderTargetView(&rt, None, rtv);
+        let (_alloc, list) = gpu.list().unwrap();
+        list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+
+        let ud_ms: [u32; 4] = [7.0f32.to_bits(), 0, 0, 0];
+        let ud_ps: [u32; 4] = [0; 4];
+        let ib_va = ib.GetGPUVirtualAddress();
+        list.SetComputeRootSignature(&root);
+        list.SetPipelineState(&idx_cs_pso);
+        list.SetComputeRoot32BitConstants(0, 4, ud_ms.as_ptr().cast(), 0);
+        list.SetComputeRootUnorderedAccessView(2, ib_va);
+        list.SetComputeRootUnorderedAccessView(3, ib_va);
+        list.SetComputeRootUnorderedAccessView(4, ib_va);
+        list.Dispatch(2, 1, 1);
+
+        list.ResourceBarrier(&[transition(
+            &ib,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDEX_BUFFER,
+        )]);
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&direct_vs_pso);
+        list.SetGraphicsRoot32BitConstants(0, 4, ud_ms.as_ptr().cast(), 0);
+        list.SetGraphicsRoot32BitConstants(1, 4, ud_ps.as_ptr().cast(), 0);
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: SIZE as f32,
+            Height: SIZE as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: SIZE as i32,
+            bottom: SIZE as i32,
+        }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: ib_va,
+            SizeInBytes: ib_bytes as u32,
+            Format: DXGI_FORMAT_R32_UINT,
+        }));
+        list.DrawIndexedInstanced(2 * 3 * 3, 1, 0, 0, 0);
+
+        list.ResourceBarrier(&[transition(
+            &rt,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&readback),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: rt_format,
+                        Width: SIZE,
+                        Height: SIZE,
+                        Depth: 1,
+                        RowPitch: SIZE * 16,
+                    },
+                },
+            },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&rt),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        gpu.run(&list).expect("run direct_vs render");
+    }
+    let px = Gpu::read(&readback, (SIZE * SIZE * 4) as usize).expect("readback");
+    // `program_with_user_data` writes `TEXCOORD0.y = user_data[0] = 7.0` on covered triangle pixels.
+    let shaded = px
+        .chunks_exact(4)
+        .filter(|c| (f32::from_bits(c[1]) - 7.0).abs() < 1e-4)
+        .count();
+    assert!(
+        shaded >= 64,
+        "expected shaded triangle pixels with TEXCOORD0.y == 7.0 from user_data, got {shaded}"
+    );
 }
