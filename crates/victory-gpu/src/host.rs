@@ -3101,7 +3101,7 @@ impl Host {
             let copying = Instant::now();
             #[cfg(feature = "diagnostics")]
             let faults = crate::copystat::page_faults();
-            let mut back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool, u32)> =
+            let mut back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool, u32, bool)> =
                 Vec::new();
             let mut index: std::collections::HashMap<(usize, usize, usize), usize> =
                 std::collections::HashMap::new();
@@ -3115,17 +3115,18 @@ impl Host {
                 let deferred = list.deferred();
                 let missed = missed || withholding && !deferred.missed.is_empty();
                 for step in &deferred.copies {
-                    if let Step::GpuWrite(shadow, address, len, _, memory) = step {
+                    if let Step::GpuWrite(shadow, address, len, marked, memory) = step {
                         let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
                         let goes_back = !(missed && *memory);
                         match index.get(&key) {
                             Some(&i) => {
                                 back[i].3 &= goes_back;
                                 back[i].4 += 1;
+                                back[i].5 &= *marked;
                             }
                             None => {
                                 index.insert(key, back.len());
-                                back.push((shadow.clone(), *address, *len, goes_back, 1));
+                                back.push((shadow.clone(), *address, *len, goes_back, 1, *marked));
                             }
                         }
                     }
@@ -3153,10 +3154,22 @@ impl Host {
                 crate::descriptor::make_read(&read);
             }
             crate::descriptor::flush_shown();
-            for (shadow, address, len, goes_back, count) in &back {
+            let copy_fast = crate::watch::copy_fast();
+            for (shadow, address, len, goes_back, count, all_marked) in &back {
                 if *goes_back {
                     let written = shadow.copy_back_count(*address, *len, *count);
                     COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                } else if copy_fast && *all_marked {
+                    // Task L: `copy_back_marks` already called `drop_withheld(page, PAGE)`
+                    // for every exact 64 KiB page written by shaders; do NOT retake the
+                    // whole 24-174 MB declared range!
+                    shadow.keep_writes_count(*address, *len, *count);
+                    crate::memory::note_withheld(*len as u64);
+                } else if copy_fast {
+                    // Task L: unmarked withheld range — diff against `before` snapshot and
+                    // retake ONLY the 64 KiB pieces the GPU actually modified.
+                    shadow.keep_writes_diff_count(*address, *len, *count);
+                    crate::memory::note_withheld(*len as u64);
                 } else {
                     shadow.keep_writes_count(*address, *len, *count);
                     crate::memory::note_withheld(*len as u64);
@@ -4035,7 +4048,7 @@ impl Host {
         let copying = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let faults = crate::copystat::page_faults();
-        let mut back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)> = Vec::new();
+        let mut back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool, bool)> = Vec::new();
         let mut index: std::collections::HashMap<(usize, usize, usize), usize> = std::collections::HashMap::new();
         let missed: Vec<bool> = runs
             .iter()
@@ -4047,14 +4060,17 @@ impl Host {
             let deferred = list.deferred();
             let missed = missed || withholding && !deferred.missed.is_empty();
             for step in &deferred.copies {
-                if let Step::GpuWrite(shadow, address, len, _, memory) = step {
+                if let Step::GpuWrite(shadow, address, len, marked, memory) = step {
                     let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
                     let goes_back = !(missed && *memory);
                     match index.get(&key) {
-                        Some(&i) => back[i].3 &= goes_back,
+                        Some(&i) => {
+                            back[i].3 &= goes_back;
+                            back[i].4 &= *marked;
+                        }
                         None => {
                             index.insert(key, back.len());
-                            back.push((shadow.clone(), *address, *len, goes_back));
+                            back.push((shadow.clone(), *address, *len, goes_back, *marked));
                         }
                     }
                 }
@@ -4063,7 +4079,7 @@ impl Host {
         let held: Vec<(usize, usize, usize)> = back
             .iter()
             .filter(|b| !b.3)
-            .map(|(s, a, n, _)| (std::sync::Arc::as_ptr(s) as usize, *a, *n))
+            .map(|(s, a, n, ..)| (std::sync::Arc::as_ptr(s) as usize, *a, *n))
             .collect();
         for b in back.iter_mut().filter(|b| b.3) {
             let copy = std::sync::Arc::as_ptr(&b.0) as usize;
@@ -4072,7 +4088,7 @@ impl Host {
         let withheld: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = back
             .iter()
             .filter(|b| !b.3)
-            .map(|(s, a, n, _)| (s.clone(), *a, *n))
+            .map(|(s, a, n, ..)| (s.clone(), *a, *n))
             .collect();
         crate::shadow::copy_back_marks(&withheld, withholding);
         let read = crate::shadow::take_reads();
@@ -4080,11 +4096,18 @@ impl Host {
             crate::descriptor::make_read(&read);
         }
         crate::descriptor::flush_shown();
-        for (shadow, address, len, goes_back) in &back {
+        let copy_fast = crate::watch::copy_fast();
+        for (shadow, address, len, goes_back, all_marked) in &back {
             let (address, len) = (*address, *len);
             if *goes_back {
                 let written = shadow.copy_back(address, len);
                 COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            } else if copy_fast && *all_marked {
+                shadow.keep_writes(address, len);
+                crate::memory::note_withheld(len as u64);
+            } else if copy_fast {
+                shadow.keep_writes_diff_count(address, len, 1);
+                crate::memory::note_withheld(len as u64);
             } else {
                 shadow.keep_writes(address, len);
                 crate::memory::note_withheld(len as u64);
@@ -5832,35 +5855,67 @@ pub(crate) fn admit_local_vram(bytes: u64, speculative: bool) -> bool {
     ok
 }
 
+/// Merges `[from, to)` into sorted disjoint `ranges`, bridging gaps `<= gap` bytes.
+fn merge_range_into(ranges: &mut Vec<(usize, usize)>, mut from: usize, mut to: usize, gap: usize) {
+    if from >= to {
+        return;
+    }
+    let pos = ranges.partition_point(|&(_, b)| b.saturating_add(gap) < from);
+    let mut end_idx = pos;
+    while end_idx < ranges.len() && ranges[end_idx].0 <= to.saturating_add(gap) {
+        from = from.min(ranges[end_idx].0);
+        to = to.max(ranges[end_idx].1);
+        end_idx += 1;
+    }
+    if pos == end_idx {
+        ranges.insert(pos, (from, to));
+    } else {
+        ranges[pos] = (from, to);
+        if end_idx > pos + 1 {
+            ranges.drain(pos + 1..end_idx);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Batch {
-    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     /// Where each copy's refresh is in `refreshes`, by copy.
     pending: std::collections::HashMap<usize, usize>,
-    /// The range of each copy brought up to date since the last title
+    /// The ranges of each copy brought up to date since the last title
     /// write, by copy (held, so that its address names no other).
-    current: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    current: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
 }
 
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         // Nothing to copy: a world submission asks for every copy its heaps'
         // views and page tables reach (~9,000), a few of them written.
-        if shadow.clean() {
+        if len == 0 || shadow.clean() {
             return;
         }
-        let (key, end) = (std::sync::Arc::as_ptr(shadow) as usize, address + len);
-        if self.current.get(&key).is_some_and(|&(_, a, b)| a <= address && end <= b) {
+        let (key, end) = (std::sync::Arc::as_ptr(shadow) as usize, address.saturating_add(len));
+        if self
+            .current
+            .get(&key)
+            .is_some_and(|(_, cur)| cur.iter().any(|&(a, b)| a <= address && end <= b))
+        {
             return;
         }
+        // Task L (`copy_fast=1`): keep disjoint sub-ranges separate when >256 KiB apart
+        // so touching two ends of a 50-174 MB buffer never copies the untouched middle.
+        let gap = if crate::watch::copy_fast() {
+            4 * crate::watch::PAGE
+        } else {
+            usize::MAX
+        };
         match self.pending.get(&key) {
             Some(&i) => {
-                let (_, from, to) = &mut self.refreshes[i];
-                (*from, *to) = ((*from).min(address), (*to).max(end));
+                merge_range_into(&mut self.refreshes[i].1, address, end, gap);
             }
             None => {
                 self.pending.insert(key, self.refreshes.len());
-                self.refreshes.push((shadow.clone(), address, end));
+                self.refreshes.push((shadow.clone(), vec![(address, end)]));
             }
         }
     }
@@ -5891,7 +5946,10 @@ impl Batch {
             crate::copystat::step_kern_mono(crate::copystat::SubmitStep::BatchFlush as u8),
             crate::copystat::page_faults(),
         );
-        let total_span: usize = items.iter().map(|&(_, f, t)| t.saturating_sub(f)).sum();
+        let item_span = |ranges: &[(usize, usize)]| -> usize {
+            ranges.iter().map(|&(f, t)| t.saturating_sub(f)).sum()
+        };
+        let total_span: usize = items.iter().map(|(_, r)| item_span(r)).sum();
         let wp_threads = crate::texture::work_pool_threads();
         let run_par = if wp_threads >= 2 {
             items.len() >= 2
@@ -5900,19 +5958,25 @@ impl Batch {
         } else {
             items.len() >= 4 && total_span >= (256 << 10)
         };
+        let update_one = |shadow: &crate::shadow::Shadow, ranges: &[(usize, usize)]| -> (usize, u64) {
+            let started = std::time::Instant::now();
+            let mut copied = 0usize;
+            for &(from, to) in ranges {
+                copied += shadow.update(from, to.saturating_sub(from));
+            }
+            (copied, started.elapsed().as_micros() as u64)
+        };
         let (results, used_threads): (Vec<(usize, u64)>, usize) = if run_par && wp_threads >= 2 {
             G2_FLUSH_STATS[0].fetch_add(1, Ordering::Relaxed);
             // Sort largest span first so stragglers start immediately on worker 0.
-            items.sort_unstable_by_key(|&(_, f, t)| std::cmp::Reverse(t.saturating_sub(f)));
+            items.sort_unstable_by_key(|(_, r)| std::cmp::Reverse(item_span(r)));
             let copied_out: Vec<std::sync::atomic::AtomicUsize> =
                 (0..items.len()).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
             let us_out: Vec<std::sync::atomic::AtomicU64> =
                 (0..items.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
             let used = crate::texture::in_parallel_work(items.len(), 1, |i| {
-                let (ref shadow, from, to) = items[i];
-                let started = std::time::Instant::now();
-                let copied = shadow.update(from, to - from);
-                let us = started.elapsed().as_micros() as u64;
+                let (ref shadow, ref ranges) = items[i];
+                let (copied, us) = update_one(shadow, ranges);
                 copied_out[i].store(copied, Ordering::Relaxed);
                 us_out[i].store(us, Ordering::Relaxed);
             });
@@ -5929,11 +5993,8 @@ impl Batch {
             let out: Vec<Mutex<(usize, u64)>> =
                 (0..items.len()).map(|_| Mutex::new((0, 0))).collect();
             crate::texture::in_parallel(items.len(), |i| {
-                let (ref shadow, from, to) = items[i];
-                let started = std::time::Instant::now();
-                let copied = shadow.update(from, to - from);
-                let us = started.elapsed().as_micros() as u64;
-                *out[i].lock().unwrap_or_else(|e| e.into_inner()) = (copied, us);
+                let (ref shadow, ref ranges) = items[i];
+                *out[i].lock().unwrap_or_else(|e| e.into_inner()) = update_one(shadow, ranges);
             });
             let res = out
                 .into_iter()
@@ -5947,11 +6008,7 @@ impl Batch {
         } else {
             let res = items
                 .iter()
-                .map(|&(ref shadow, from, to)| {
-                    let started = std::time::Instant::now();
-                    let copied = shadow.update(from, to - from);
-                    (copied, started.elapsed().as_micros() as u64)
-                })
+                .map(|(shadow, ranges)| update_one(shadow, ranges))
                 .collect();
             (res, 1)
         };
@@ -5968,10 +6025,11 @@ impl Batch {
             crate::copystat::submit_step_us(crate::copystat::SubmitStep::BatchFlush, flush_us);
             let mut total_copied = 0u64;
             let mut top = (0usize, 0usize, 0usize, 0u64);
-            for ((_, from, to), &(copied, us)) in items.iter().zip(&results) {
+            for ((_, ranges), &(copied, us)) in items.iter().zip(&results) {
                 total_copied += copied as u64;
                 if us > top.3 {
-                    top = (*from, to.saturating_sub(*from), copied, us);
+                    let from = ranges.first().map_or(0, |&(a, _)| a);
+                    top = (from, item_span(ranges), copied, us);
                 }
             }
             crate::copystat::note_slow_flush(crate::copystat::SlowFlush {
@@ -5992,20 +6050,19 @@ impl Batch {
         }
         let _ = used_threads;
         let mut total = 0;
-        for ((shadow, from, to), (copied, us)) in items.into_iter().zip(results) {
+        for ((shadow, ranges), (copied, us)) in items.into_iter().zip(results) {
+            let span = item_span(&ranges);
+            let first_from = ranges.first().map_or(0, |&(a, _)| a);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::range(from, to - from, copied, us, 0);
+            crate::copystat::range(first_from, span, copied, us, 0);
+            let _ = first_from;
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
             total += copied;
-            // Kept: the union with what was current if they touch, else
-            // the larger.
             let key = std::sync::Arc::as_ptr(&shadow) as usize;
-            let (_, a, b) = self.current.entry(key).or_insert((shadow, from, to));
-            if from <= *b && *a <= to {
-                (*a, *b) = ((*a).min(from), (*b).max(to));
-            } else if to - from > *b - *a {
-                (*a, *b) = (from, to);
+            let (_, cur) = self.current.entry(key).or_insert_with(|| (shadow, Vec::new()));
+            for (from, to) in ranges {
+                merge_range_into(cur, from, to, 0);
             }
         }
         total
@@ -6088,6 +6145,9 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// `ReadProcessMemory`. Returns false if a source page is not readable or a
 /// destination page not writable (bytes before that page may have been copied).
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if crate::watch::has_gpu_owned() {
+        crate::watch::materialize_gpu_owned_range(src as usize, len);
+    }
     #[cfg(target_arch = "x86_64")]
     if crate::safecopy::on() {
         // SAFETY: `safecopy::on()` ensured the VEH handler is installed; any
@@ -6952,6 +7012,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::live::poll();
         crate::memory::log_frame();
+        crate::watch::on_frame_present();
         #[cfg(feature = "diagnostics")]
         crate::watch::frame_done();
         #[cfg(feature = "diagnostics")]

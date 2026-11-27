@@ -106,12 +106,15 @@ pub(crate) fn take_land_fast_stats() -> [u64; 4] {
 fn land_fast_on() -> bool {
     #[cfg(feature = "diagnostics")]
     {
-        crate::live::land_fast()
+        crate::live::land_fast() || crate::live::copy_fast()
     }
     #[cfg(not(feature = "diagnostics"))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_FAST").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_LAND_FAST").is_some_and(|v| v == "1")
+                || std::env::var_os("VICTORY_COPY_FAST").is_some_and(|v| v == "1")
+        })
     }
 }
 
@@ -349,6 +352,45 @@ impl Shadow {
     /// Where the title memory it copies starts, and its length.
     pub(crate) fn range(&self) -> (u64, u64) {
         (self.start, self.len)
+    }
+
+    /// Host pointer to the 64 KiB page `page` (page index) inside this copy,
+    /// if the entire 64 KiB page lies within `[self.start, self.start + self.len)`.
+    pub(crate) fn page_host_ptr(&self, page: usize) -> Option<*const u8> {
+        let page_addr = page.checked_mul(PAGE)?;
+        let page_end = page_addr.checked_add(PAGE)?;
+        let start = self.start as usize;
+        let end = (self.start + self.len) as usize;
+        if page_addr >= start && page_end <= end {
+            // SAFETY: `[page_addr - start, page_end - start)` lies within `self.data`.
+            Some(unsafe { self.data.add(page_addr - start) })
+        } else {
+            None
+        }
+    }
+
+    /// Whether 64 KiB page index `page` is currently marked changed in this copy's tracker.
+    pub(crate) fn page_changed(&self, page: usize) -> bool {
+        self.tracked.as_ref().is_none_or(|t| t.changed(page))
+    }
+
+    /// Number of currently dirty 64 KiB pages in this copy (O(1) lock-free when clean).
+    pub(crate) fn dirty_pages(&self) -> usize {
+        match &self.tracked {
+            Some(t) => t.dirty_pages(),
+            None => self.len.div_ceil(PAGE as u64) as usize,
+        }
+    }
+
+    /// Byte range `[from, to)` covering up to `max_pages` dirty pages of this copy.
+    pub(crate) fn dirty_slice(&self, max_pages: usize) -> Option<(usize, usize)> {
+        match &self.tracked {
+            Some(t) => t.dirty_slice(max_pages),
+            None => {
+                let len = (self.len as usize).min(max_pages.saturating_mul(PAGE));
+                (len > 0).then_some((self.start as usize, self.start as usize + len))
+            }
+        }
     }
 
     /// After a submission whose shaders wrote title memory at addresses they
@@ -590,6 +632,50 @@ impl Shadow {
 
     pub(crate) fn keep_writes_count(&self, address: usize, len: usize, count: u32) {
         self.copy_back_or_not(address, len, false, count);
+    }
+
+    /// Task L (`copy_fast=1`): for an unmarked withheld range (`marked == false`),
+    /// compares `self.data` against the existing pre-GPU `before` snapshot in 64 KiB
+    /// pieces and calls `crate::memory::drop_withheld` ONLY for pieces where the GPU
+    /// actually changed bytes (instead of retaking the entire 40 MB snapshot range).
+    pub(crate) fn keep_writes_diff_count(&self, address: usize, len: usize, count: u32) {
+        let mut to_drop: Vec<(usize, usize)> = Vec::new();
+        let mut had_snapshot = false;
+        {
+            let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
+            let (from, to) = self.inside(address, len);
+            let start = self.start as usize;
+            if let Some((taken, before)) =
+                snapshot.0.iter().find(|(at, bytes)| *at <= from && to <= at + bytes.len())
+                && from < to
+            {
+                had_snapshot = true;
+                let before = &before[from - taken..to - taken];
+                const PIECE: usize = 64 << 10;
+                let mut at = from;
+                while at < to {
+                    let n = (PIECE - (start + at) % PIECE).min(to - at);
+                    // SAFETY: inside the mapping; GPU finished this submission.
+                    let host = unsafe { std::slice::from_raw_parts(self.data.add(at), n) };
+                    let old = &before[at - from..at - from + n];
+                    if host != old {
+                        match to_drop.last_mut() {
+                            Some((a, l)) if *a + *l == start + at => *l += n,
+                            _ => to_drop.push((start + at, n)),
+                        }
+                    }
+                    at += n;
+                }
+            }
+        }
+        self.copy_back_or_not(address, len, false, count);
+        if had_snapshot {
+            for (a, n) in to_drop {
+                crate::memory::drop_withheld(a, n);
+            }
+        } else {
+            crate::memory::drop_withheld(address, len);
+        }
     }
 
     fn copy_back_or_not(&self, address: usize, len: usize, back: bool, count: u32) -> usize {
@@ -1413,18 +1499,72 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
         let m = marks();
         marked.iter().filter_map(|&n| page_of(&m, n)).collect()
     };
+    let fast_copy = crate::watch::copy_fast();
+    if !fast_copy && crate::watch::has_gpu_owned() {
+        crate::watch::materialize_all_gpu_owned();
+    }
     if land_fast_on() {
         let started = std::time::Instant::now();
-        let candidates: Vec<(Arc<Shadow>, usize)> = pages
-            .into_iter()
-            .filter(|(copy, page)| {
-                !withheld
-                    .iter()
-                    .any(|(c, a, n)| Arc::ptr_eq(c, copy) && *a < *page + PAGE && *page < a + n)
-            })
-            .collect();
+        let mut candidates: Vec<(Arc<Shadow>, usize)> = Vec::with_capacity(pages.len());
+        for (copy, page) in pages {
+            let is_withheld = withheld
+                .iter()
+                .any(|(c, a, n)| Arc::ptr_eq(c, &copy) && *a < page + PAGE && page < a + n);
+            if is_withheld {
+                // Task L (`copy_fast=1`): retake exact 64 KiB pages written by non-memory
+                // shaders into withheld ranges so `host.rs` does not retake whole 40-174 MB ranges.
+                if fast_copy {
+                    crate::memory::drop_withheld(page, PAGE);
+                }
+                continue;
+            }
+            candidates.push((copy, page));
+        }
         if candidates.is_empty() {
             return;
+        }
+        // Task L (`copy_fast=1`): keep GPU-written, title-rarely-touched pages resident
+        // in their host `Shadow` copy (`GPU_OWNED` + `PAGE_NOACCESS` lazy copy-back on
+        // CPU read/write/drop) instead of copying ~27 MB/frame back to title memory.
+        if fast_copy {
+            let mut eager: Vec<(Arc<Shadow>, usize)> = Vec::new();
+            let mut to_defer: Vec<(Arc<Shadow>, usize)> = Vec::new();
+            for (copy, page) in candidates {
+                let page_idx = page / PAGE;
+                let Some(t) = &copy.tracked else {
+                    continue;
+                };
+                let (start, end) = (copy.start as usize, (copy.start + copy.len) as usize);
+                let whole = page >= start && page + PAGE <= end;
+                if !copy.vram
+                    && whole
+                    && !crate::watch::is_cpu_read_page(page_idx)
+                    && !crate::watch::has_aliases(page_idx)
+                    && !t.changed(page_idx)
+                    && !t.has_saved(page_idx)
+                {
+                    t.unarm(page_idx);
+                    if crate::watch::is_gpu_owned_by(page_idx, &copy) {
+                        // Already `PAGE_NOACCESS` and owned by this copy: zero work!
+                        continue;
+                    }
+                    to_defer.push((copy, page_idx));
+                } else {
+                    eager.push((copy, page));
+                }
+            }
+            if !to_defer.is_empty() {
+                let deferred = crate::watch::defer_gpu_owned_pages(&to_defer);
+                for (copy, page_idx) in to_defer {
+                    if deferred.binary_search(&page_idx).is_err() {
+                        eager.push((copy, page_idx * PAGE));
+                    }
+                }
+            }
+            candidates = eager;
+            if candidates.is_empty() {
+                return;
+            }
         }
         enum Prepared {
             Skip,
@@ -1805,6 +1945,11 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         r
     };
     if let Some(removed) = removed {
+        if let Some(ref shadow) = removed.shadow
+            && crate::watch::has_gpu_owned()
+        {
+            crate::watch::materialize_gpu_owned_range(shadow.start as usize, shadow.len as usize);
+        }
         changed();
         if removed.shadow.is_some() {
             table_changed();
@@ -2897,6 +3042,11 @@ pub(crate) fn let_go_idle() {
     };
     if gone.is_empty() {
         return;
+    }
+    if crate::watch::has_gpu_owned() {
+        for s in &gone {
+            crate::watch::materialize_gpu_owned_range(s.start as usize, s.len as usize);
+        }
     }
     let bytes: u64 = gone.iter().map(|s| s.len).sum();
     LIVE[2].fetch_sub(bytes, Relaxed);

@@ -695,6 +695,19 @@ pub(crate) fn needs_rewrite(key: usize) -> bool {
     .unwrap_or(false)
 }
 
+/// Task L (`copy_fast=1`): per-frame byte budget for cold/large `memory::prepare`
+/// page-table refreshes so entering a new area spreads uploads across frames instead
+/// of a 1-2 GB single-frame spike. Direct draw-bound buffers (`Step::Refresh`) and
+/// small buffers (`<= 256 KiB`) are never throttled.
+const MEMORY_FRAME_BUDGET: u64 = 48 << 20;
+const MEMORY_SMALL_LIMIT: u64 = 256 << 10;
+static MEMORY_FRAME_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMORY_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn reset_frame_budget() {
+    MEMORY_FRAME_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// At submission, for a list using title memory with view heap `key`
 /// bound: the heap's page table names every host copy there is, each
 /// brought up to date (`add` takes a copy's range, once per submission
@@ -722,13 +735,73 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
     .flatten();
     // Copies the title has not written since they took it are passed by
     // without touching them (the table names every copy, ~4,700 in the world).
+    let fast = crate::watch::copy_fast();
     for l in layout.iter() {
-        for (c, bit) in l.copies.iter().zip(&l.bits) {
-            if !crate::watch::clean_bit(*bit) {
+        if !fast {
+            for (c, bit) in l.copies.iter().zip(&l.bits) {
+                if !crate::watch::clean_bit(*bit) {
+                    let (start, len) = c.range();
+                    add(c, start as usize, len as usize);
+                }
+            }
+            continue;
+        }
+        let n = l.copies.len();
+        if n == 0 {
+            continue;
+        }
+        let start_idx = MEMORY_CURSOR.load(std::sync::atomic::Ordering::Relaxed) % n;
+        let mut next_cursor = start_idx;
+        let mut budget_hit = false;
+        for step in 0..n {
+            let i = (start_idx + step) % n;
+            let bit = l.bits[i];
+            if crate::watch::clean_bit(bit) {
+                continue;
+            }
+            let c = &l.copies[i];
+            let dirty_pages = c.dirty_pages();
+            if dirty_pages == 0 {
+                continue;
+            }
+            let dirty_bytes = (dirty_pages as u64) * (crate::watch::PAGE as u64);
+            if dirty_bytes <= MEMORY_SMALL_LIMIT {
                 let (start, len) = c.range();
                 add(c, start as usize, len as usize);
+                continue;
+            }
+            if budget_hit {
+                continue;
+            }
+            let used = MEMORY_FRAME_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+            if used >= MEMORY_FRAME_BUDGET {
+                budget_hit = true;
+                next_cursor = i;
+                continue;
+            }
+            let rem = MEMORY_FRAME_BUDGET - used;
+            if dirty_bytes <= rem {
+                MEMORY_FRAME_BYTES.fetch_add(dirty_bytes, std::sync::atomic::Ordering::Relaxed);
+                let (start, len) = c.range();
+                add(c, start as usize, len as usize);
+                next_cursor = (i + 1) % n;
+            } else {
+                // Brand-new or heavily dirtied large buffer (e.g. 50-174 MiB):
+                // stream a contiguous slice of dirty pages within the frame budget
+                // (>= 4 MiB guaranteed progress) and resume from here next frame.
+                let max_pages = (rem / crate::watch::PAGE as u64).max(64) as usize;
+                if let Some((a, b)) = c.dirty_slice(max_pages) {
+                    MEMORY_FRAME_BYTES.fetch_add(
+                        (max_pages as u64) * (crate::watch::PAGE as u64),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    add(c, a, b - a);
+                }
+                budget_hit = true;
+                next_cursor = i;
             }
         }
+        MEMORY_CURSOR.store(next_cursor, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

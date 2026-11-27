@@ -174,6 +174,9 @@ static LATE_PREWARM: AtomicBool = AtomicBool::new(false);
 /// Task K: combined fast guards switch enabling zero-lock VP/save + 64-shard `GUARDS`
 /// + merged/skipped `VirtualProtect` runs (`fast_guards`: 0 off default, 1 on).
 static FAST_GUARDS: AtomicBool = AtomicBool::new(false);
+/// Task L: combined fast copy switch enabling sub-range-only refreshes + exact withheld retake
+/// + GPU-owned lazy copy-back + per-frame upload budgets (`copy_fast`: 0 off default, 1 on).
+static COPY_FAST: AtomicBool = AtomicBool::new(false);
 /// Task K: 64-shard cache-aligned 2 MiB `GUARDS` + zero-lock-across-`VirtualProtect`/`save`
 /// + lock-free `BUSY_RANGES` fast path (`guards_shard`: 0 off default, 1 on).
 static GUARDS_SHARD: AtomicBool = AtomicBool::new(false);
@@ -439,6 +442,9 @@ pub(crate) fn init() {
         let fast_guards = std::env::var("VICTORY_FAST_GUARDS")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         FAST_GUARDS.store(fast_guards, Relaxed);
+        let copy_fast = std::env::var("VICTORY_COPY_FAST")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        COPY_FAST.store(copy_fast, Relaxed);
         let guards_shard = std::env::var("VICTORY_GUARDS_SHARD")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         GUARDS_SHARD.store(guards_shard, Relaxed);
@@ -858,6 +864,12 @@ pub(crate) fn late_prewarm() -> bool {
 pub(crate) fn fast_guards() -> bool {
     init();
     FAST_GUARDS.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn copy_fast() -> bool {
+    init();
+    COPY_FAST.load(Relaxed)
 }
 
 #[inline]
@@ -1689,6 +1701,16 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid fast_guards ignored");
                 }
             }
+            "copy_fast" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = COPY_FAST.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: copy_fast={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid copy_fast ignored");
+                }
+            }
             "guards_shard" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = GUARDS_SHARD.swap(next, Relaxed);
@@ -2252,5 +2274,14 @@ mod tests {
         assert_eq!(hot_frames(), 4);
         apply_text("fast_guards=0\nguards_shard=0\nhot_frames=0\n");
         assert!(!fast_guards() && !guards_shard() && hot_frames() == 0);
+    }
+
+    #[test]
+    fn taskl_copy_fast_defaults_off_and_toggles_live() {
+        assert!(!copy_fast());
+        apply_text("copy_fast=1\n");
+        assert!(copy_fast());
+        apply_text("copy_fast=0\n");
+        assert!(!copy_fast());
     }
 }

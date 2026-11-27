@@ -264,6 +264,16 @@ pub(crate) fn left_kind(view: &View) -> (usize, u64, u64) {
 ///
 /// shortcut: a title copy into texture memory recorded in the same
 /// submission shows from the next one on.
+/// Task L (`copy_fast=1`): per-frame byte budget for bindless heap-only texture
+/// uploads so entering a new area spreads hundreds of newly-used textures across
+/// several frames. Direct table-bound textures are never throttled.
+const HEAP_TEX_FRAME_BUDGET: u64 = 24 << 20;
+static HEAP_TEX_FRAME_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reset_frame_budget() {
+    HEAP_TEX_FRAME_BYTES.store(0, Relaxed);
+}
+
 pub(crate) fn uploads(
     heaps: &[Arc<Viewed>],
     textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
@@ -304,6 +314,9 @@ pub(crate) fn uploads(
             work.push((staging.clone(), copy.clone()));
         }
     }
+    let budget_on = crate::watch::copy_fast();
+    let mut heap_work: Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>, u64)> =
+        Vec::new();
     let mut done = std::collections::HashSet::new();
     for viewed in heaps {
         for shard in &viewed.shards {
@@ -316,14 +329,6 @@ pub(crate) fn uploads(
                 let Some(texture) = weak.upgrade() else {
                     continue;
                 };
-                // Only what shaders read lately (the eviction pass's stamps):
-                // the heaps view thousands of textures a frame never reads, and
-                // bringing each up whenever its pages change re-uploaded about
-                // 4 GB in 30-46 world frames (runs evict2, noevict1).
-                // shortcut: a texture read again after a gap is brought up after
-                // the submission that read it, which can see bytes one refresh
-                // old (a slot the title rewrites is made fresh anyway); upload on
-                // the mark itself if that shows.
                 if !texture.used_recently() {
                     continue;
                 }
@@ -339,9 +344,27 @@ pub(crate) fn uploads(
                     && staging.maybe_changed()
                     && staged.insert(Arc::as_ptr(&staging))
                 {
-                    work.push((staging, texture));
+                    if budget_on {
+                        let bytes = staging.memory_range().1 as u64;
+                        heap_work.push((staging, texture, bytes));
+                    } else {
+                        work.push((staging, texture));
+                    }
                 }
             }
+        }
+    }
+    if budget_on && !heap_work.is_empty() {
+        // Upload smaller UI/material/LUT textures first; spread large new-area
+        // environment textures across frames within `HEAP_TEX_FRAME_BUDGET`.
+        heap_work.sort_unstable_by_key(|&(_, _, bytes)| bytes);
+        for (staging, texture, bytes) in heap_work {
+            let used = HEAP_TEX_FRAME_BYTES.load(Relaxed);
+            if used > 0 && used.saturating_add(bytes) > HEAP_TEX_FRAME_BUDGET {
+                continue;
+            }
+            HEAP_TEX_FRAME_BYTES.fetch_add(bytes.max(1), Relaxed);
+            work.push((staging, texture));
         }
     }
     let mut recorded = false;
