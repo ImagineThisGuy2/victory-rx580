@@ -103,19 +103,22 @@ pub(crate) fn show_after() -> bool {
 
 /// Diagnostics since last frame-rate line:
 /// `[0]` already-made placed textures rebound immediately instead of nulled,
-/// `[1]` slots held on neutral by `show_after`, `[2]` slots flipped to real SRV.
-static SHOW_STATS: [std::sync::atomic::AtomicU64; 3] = [
+/// `[1]` slots held on neutral by `show_after`, `[2]` slots flipped to real SRV,
+/// `[3]` `already_made` placed texture rebinds stamped for `bindless::uploads`.
+static SHOW_STATS: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-pub(crate) fn take_show_stats() -> (u64, u64, u64) {
+pub(crate) fn take_show_stats() -> (u64, u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (
         SHOW_STATS[0].swap(0, Relaxed),
         SHOW_STATS[1].swap(0, Relaxed),
         SHOW_STATS[2].swap(0, Relaxed),
+        SHOW_STATS[3].swap(0, Relaxed),
     )
 }
 
@@ -1300,6 +1303,13 @@ impl HostHeap {
         if self.made_load(index) == key {
             return Some(());
         }
+        if let Prepared::Texture(_, copy) = &prepared
+            && copy.title_written()
+            && !copy.host_written.load(std::sync::atomic::Ordering::Relaxed)
+            && !copy.uploaded.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            copy.stamp();
+        }
         let hold_neutral = !self.sampler && show_after() && needs_upload_prepared(&view, &prepared);
         self.made_fast_set(index, 0);
         self.set_stride(index, Some(&view));
@@ -1673,6 +1683,24 @@ impl HostHeap {
         } else {
             Prepared::None
         };
+        if let Prepared::Texture(_, copy) = &prepared {
+            if already_made {
+                // Ensure `bindless::uploads` sees `used_recently() == true` and
+                // checks `staging.maybe_changed()` on this frame if console memory
+                // at this placed texture's address was overwritten with a new asset.
+                copy.stamp();
+                SHOW_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if copy.title_written()
+                && !copy.host_written.load(std::sync::atomic::Ordering::Relaxed)
+                && !copy.uploaded.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                // Always stamp brand-new / un-uploaded title-written textures
+                // (even when `show_after` is off) so `bindless::uploads` uploads
+                // them before the submission runs instead of exposing recycled
+                // placement-heap bytes.
+                copy.stamp();
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(t) = t_prep {
             MIRROR_SUB_NS[1].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
