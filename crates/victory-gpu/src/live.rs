@@ -174,9 +174,15 @@ static LATE_PREWARM: AtomicBool = AtomicBool::new(false);
 /// Task K: combined fast guards switch enabling zero-lock VP/save + 64-shard `GUARDS`
 /// + merged/skipped `VirtualProtect` runs (`fast_guards`: 0 off default, 1 on).
 static FAST_GUARDS: AtomicBool = AtomicBool::new(false);
-/// Task L: combined fast copy switch enabling sub-range-only refreshes + exact withheld retake
-/// + GPU-owned lazy copy-back + per-frame upload budgets (`copy_fast`: 0 off default, 1 on).
+/// Task L: combined fast copy switch enabling `copy_sub` + `copy_lazy` + `copy_budget`
+/// (`copy_fast`: 0 off default, 1 on).
 static COPY_FAST: AtomicBool = AtomicBool::new(false);
+/// Task L part 1: dirty sub-ranges only + exact withheld retake + AVX2 `copy_diff` (`copy_sub`: 0 off default, 1 on).
+static COPY_SUB: AtomicBool = AtomicBool::new(false);
+/// Task L part 2: parallel batched `land_fast` + sub-page exact-diff copy-back + skip clean `taken` (`copy_lazy`: 0 off default, 1 on).
+static COPY_LAZY: AtomicBool = AtomicBool::new(false);
+/// Task L part 3: per-frame new-area upload budgets for cold `memory::prepare` + new heap textures (`copy_budget`: 0 off default, 1 on).
+static COPY_BUDGET: AtomicBool = AtomicBool::new(false);
 /// Task K: 64-shard cache-aligned 2 MiB `GUARDS` + zero-lock-across-`VirtualProtect`/`save`
 /// + lock-free `BUSY_RANGES` fast path (`guards_shard`: 0 off default, 1 on).
 static GUARDS_SHARD: AtomicBool = AtomicBool::new(false);
@@ -445,6 +451,15 @@ pub(crate) fn init() {
         let copy_fast = std::env::var("VICTORY_COPY_FAST")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         COPY_FAST.store(copy_fast, Relaxed);
+        let copy_sub = std::env::var("VICTORY_COPY_SUB")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        COPY_SUB.store(copy_sub, Relaxed);
+        let copy_lazy = std::env::var("VICTORY_COPY_LAZY")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        COPY_LAZY.store(copy_lazy, Relaxed);
+        let copy_budget = std::env::var("VICTORY_COPY_BUDGET")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        COPY_BUDGET.store(copy_budget, Relaxed);
         let guards_shard = std::env::var("VICTORY_GUARDS_SHARD")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         GUARDS_SHARD.store(guards_shard, Relaxed);
@@ -870,6 +885,24 @@ pub(crate) fn fast_guards() -> bool {
 pub(crate) fn copy_fast() -> bool {
     init();
     COPY_FAST.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn copy_sub() -> bool {
+    init();
+    COPY_SUB.load(Relaxed) || COPY_FAST.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn copy_lazy() -> bool {
+    init();
+    COPY_LAZY.load(Relaxed) || COPY_FAST.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn copy_budget() -> bool {
+    init();
+    COPY_BUDGET.load(Relaxed) || COPY_FAST.load(Relaxed)
 }
 
 #[inline]
@@ -1711,6 +1744,36 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid copy_fast ignored");
                 }
             }
+            "copy_sub" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = COPY_SUB.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: copy_sub={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid copy_sub ignored");
+                }
+            }
+            "copy_lazy" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = COPY_LAZY.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: copy_lazy={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid copy_lazy ignored");
+                }
+            }
+            "copy_budget" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = COPY_BUDGET.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: copy_budget={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid copy_budget ignored");
+                }
+            }
             "guards_shard" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = GUARDS_SHARD.swap(next, Relaxed);
@@ -2278,10 +2341,16 @@ mod tests {
 
     #[test]
     fn taskl_copy_fast_defaults_off_and_toggles_live() {
-        assert!(!copy_fast());
-        apply_text("copy_fast=1\n");
-        assert!(copy_fast());
+        assert!(!copy_fast() && !copy_sub() && !copy_lazy() && !copy_budget());
+        apply_text("copy_sub=1\n");
+        assert!(copy_sub() && !copy_lazy() && !copy_budget());
+        apply_text("copy_sub=0\ncopy_lazy=1\n");
+        assert!(!copy_sub() && copy_lazy() && !copy_budget());
+        apply_text("copy_lazy=0\ncopy_budget=1\n");
+        assert!(!copy_sub() && !copy_lazy() && copy_budget());
+        apply_text("copy_budget=0\ncopy_fast=1\n");
+        assert!(copy_fast() && copy_sub() && copy_lazy() && copy_budget());
         apply_text("copy_fast=0\n");
-        assert!(!copy_fast());
+        assert!(!copy_fast() && !copy_sub() && !copy_lazy() && !copy_budget());
     }
 }

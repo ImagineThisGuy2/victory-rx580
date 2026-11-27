@@ -3154,18 +3154,18 @@ impl Host {
                 crate::descriptor::make_read(&read);
             }
             crate::descriptor::flush_shown();
-            let copy_fast = crate::watch::copy_fast();
+            let copy_sub = crate::watch::copy_sub();
             for (shadow, address, len, goes_back, count, all_marked) in &back {
                 if *goes_back {
                     let written = shadow.copy_back_count(*address, *len, *count);
                     COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-                } else if copy_fast && *all_marked {
+                } else if copy_sub && *all_marked {
                     // Task L: `copy_back_marks` already called `drop_withheld(page, PAGE)`
                     // for every exact 64 KiB page written by shaders; do NOT retake the
                     // whole 24-174 MB declared range!
                     shadow.keep_writes_count(*address, *len, *count);
                     crate::memory::note_withheld(*len as u64);
-                } else if copy_fast {
+                } else if copy_sub {
                     // Task L: unmarked withheld range — diff against `before` snapshot and
                     // retake ONLY the 64 KiB pieces the GPU actually modified.
                     shadow.keep_writes_diff_count(*address, *len, *count);
@@ -4096,16 +4096,16 @@ impl Host {
             crate::descriptor::make_read(&read);
         }
         crate::descriptor::flush_shown();
-        let copy_fast = crate::watch::copy_fast();
+        let copy_sub = crate::watch::copy_sub();
         for (shadow, address, len, goes_back, all_marked) in &back {
             let (address, len) = (*address, *len);
             if *goes_back {
                 let written = shadow.copy_back(address, len);
                 COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-            } else if copy_fast && *all_marked {
+            } else if copy_sub && *all_marked {
                 shadow.keep_writes(address, len);
                 crate::memory::note_withheld(len as u64);
-            } else if copy_fast {
+            } else if copy_sub {
                 shadow.keep_writes_diff_count(address, len, 1);
                 crate::memory::note_withheld(len as u64);
             } else {
@@ -5902,9 +5902,9 @@ impl Batch {
         {
             return;
         }
-        // Task L (`copy_fast=1`): keep disjoint sub-ranges separate when >256 KiB apart
+        // Task L (`copy_sub=1`): keep disjoint sub-ranges separate when >256 KiB apart
         // so touching two ends of a 50-174 MB buffer never copies the untouched middle.
-        let gap = if crate::watch::copy_fast() {
+        let gap = if crate::watch::copy_sub() {
             4 * crate::watch::PAGE
         } else {
             usize::MAX
@@ -6145,9 +6145,6 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// `ReadProcessMemory`. Returns false if a source page is not readable or a
 /// destination page not writable (bytes before that page may have been copied).
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    if crate::watch::has_gpu_owned() {
-        crate::watch::materialize_gpu_owned_range(src as usize, len);
-    }
     #[cfg(target_arch = "x86_64")]
     if crate::safecopy::on() {
         // SAFETY: `safecopy::on()` ensured the VEH handler is installed; any

@@ -106,13 +106,14 @@ pub(crate) fn take_land_fast_stats() -> [u64; 4] {
 fn land_fast_on() -> bool {
     #[cfg(feature = "diagnostics")]
     {
-        crate::live::land_fast() || crate::live::copy_fast()
+        crate::live::land_fast() || crate::live::copy_lazy()
     }
     #[cfg(not(feature = "diagnostics"))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
             std::env::var_os("VICTORY_LAND_FAST").is_some_and(|v| v == "1")
+                || std::env::var_os("VICTORY_COPY_LAZY").is_some_and(|v| v == "1")
                 || std::env::var_os("VICTORY_COPY_FAST").is_some_and(|v| v == "1")
         })
     }
@@ -229,6 +230,9 @@ pub(crate) struct Shadow {
     /// (rx580) When it was last handed out ([`stamp`]): idle loose windows
     /// are let go ([`let_go_idle`]).
     used: std::sync::atomic::AtomicU64,
+    /// Task L (`copy_budget=1`): set to `true` once this copy has completed its
+    /// initial full refresh (so only cold new-area buffers are budget-paced).
+    initialized: std::sync::atomic::AtomicBool,
 }
 
 /// Snapshot segments (offset, bytes) and the pieces compared.
@@ -354,24 +358,10 @@ impl Shadow {
         (self.start, self.len)
     }
 
-    /// Host pointer to the 64 KiB page `page` (page index) inside this copy,
-    /// if the entire 64 KiB page lies within `[self.start, self.start + self.len)`.
-    pub(crate) fn page_host_ptr(&self, page: usize) -> Option<*const u8> {
-        let page_addr = page.checked_mul(PAGE)?;
-        let page_end = page_addr.checked_add(PAGE)?;
-        let start = self.start as usize;
-        let end = (self.start + self.len) as usize;
-        if page_addr >= start && page_end <= end {
-            // SAFETY: `[page_addr - start, page_end - start)` lies within `self.data`.
-            Some(unsafe { self.data.add(page_addr - start) })
-        } else {
-            None
-        }
-    }
-
-    /// Whether 64 KiB page index `page` is currently marked changed in this copy's tracker.
-    pub(crate) fn page_changed(&self, page: usize) -> bool {
-        self.tracked.as_ref().is_none_or(|t| t.changed(page))
+    /// Whether this copy has completed its initial full refresh.
+    #[inline]
+    pub(crate) fn is_initialized(&self) -> bool {
+        self.initialized.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Number of currently dirty 64 KiB pages in this copy (O(1) lock-free when clean).
@@ -496,6 +486,7 @@ impl Shadow {
             buffer_width: b.buffer_width,
             uav_ok: b.uav_ok,
             used: std::sync::atomic::AtomicU64::new(stamp()),
+            initialized: std::sync::atomic::AtomicBool::new(false),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
@@ -1039,6 +1030,9 @@ impl Shadow {
                 add(C::Checked, (to - from) as u64);
                 add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
             }
+            if t.clean() {
+                self.initialized.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             return copied;
         }
         #[cfg(feature = "diagnostics")]
@@ -1499,78 +1493,63 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
         let m = marks();
         marked.iter().filter_map(|&n| page_of(&m, n)).collect()
     };
-    let fast_copy = crate::watch::copy_fast();
-    if !fast_copy && crate::watch::has_gpu_owned() {
-        crate::watch::materialize_all_gpu_owned();
+    let copy_sub = crate::watch::copy_sub();
+    let copy_lazy = crate::watch::copy_lazy();
+    let mut candidates: Vec<(Arc<Shadow>, usize)> = Vec::with_capacity(pages.len());
+    for (copy, page) in pages {
+        let is_withheld = withheld
+            .iter()
+            .any(|(c, a, n)| Arc::ptr_eq(c, &copy) && *a < page + PAGE && page < a + n);
+        if is_withheld {
+            // Task L (`copy_sub=1`): retake exact 64 KiB pages written by non-memory
+            // shaders into withheld ranges so `host.rs` skips whole-buffer 24-174 MB retakes.
+            if copy_sub {
+                crate::memory::drop_withheld(page, PAGE);
+            }
+            continue;
+        }
+        candidates.push((copy, page));
+    }
+    if candidates.is_empty() {
+        return;
     }
     if land_fast_on() {
         let started = std::time::Instant::now();
-        let mut candidates: Vec<(Arc<Shadow>, usize)> = Vec::with_capacity(pages.len());
-        for (copy, page) in pages {
-            let is_withheld = withheld
-                .iter()
-                .any(|(c, a, n)| Arc::ptr_eq(c, &copy) && *a < page + PAGE && page < a + n);
-            if is_withheld {
-                // Task L (`copy_fast=1`): retake exact 64 KiB pages written by non-memory
-                // shaders into withheld ranges so `host.rs` does not retake whole 40-174 MB ranges.
-                if fast_copy {
-                    crate::memory::drop_withheld(page, PAGE);
-                }
-                continue;
-            }
-            candidates.push((copy, page));
-        }
-        if candidates.is_empty() {
-            return;
-        }
-        // Task L (`copy_fast=1`): keep GPU-written, title-rarely-touched pages resident
-        // in their host `Shadow` copy (`GPU_OWNED` + `PAGE_NOACCESS` lazy copy-back on
-        // CPU read/write/drop) instead of copying ~27 MB/frame back to title memory.
-        if fast_copy {
-            let mut eager: Vec<(Arc<Shadow>, usize)> = Vec::new();
-            let mut to_defer: Vec<(Arc<Shadow>, usize)> = Vec::new();
-            for (copy, page) in candidates {
-                let page_idx = page / PAGE;
-                let Some(t) = &copy.tracked else {
-                    continue;
-                };
-                let (start, end) = (copy.start as usize, (copy.start + copy.len) as usize);
-                let whole = page >= start && page + PAGE <= end;
-                if !copy.vram
-                    && whole
-                    && !crate::watch::is_cpu_read_page(page_idx)
-                    && !crate::watch::has_aliases(page_idx)
-                    && !t.changed(page_idx)
-                    && !t.has_saved(page_idx)
-                {
-                    t.unarm(page_idx);
-                    if crate::watch::is_gpu_owned_by(page_idx, &copy) {
-                        // Already `PAGE_NOACCESS` and owned by this copy: zero work!
-                        continue;
-                    }
-                    to_defer.push((copy, page_idx));
-                } else {
-                    eager.push((copy, page));
-                }
-            }
-            if !to_defer.is_empty() {
-                let deferred = crate::watch::defer_gpu_owned_pages(&to_defer);
-                for (copy, page_idx) in to_defer {
-                    if deferred.binary_search(&page_idx).is_err() {
-                        eager.push((copy, page_idx * PAGE));
+        // Computes 64-byte-chunk changed `(offset, len)` runs where `a != b`.
+        let diff_runs = |a: &[u8], b: &[u8]| -> Vec<(usize, usize)> {
+            const LINE: usize = 64;
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut off = 0usize;
+            while off < a.len() {
+                let n = LINE.min(a.len() - off);
+                if a[off..off + n] != b[off..off + n] {
+                    match runs.last_mut() {
+                        Some((start, len)) if *start + *len == off => *len += n,
+                        _ => runs.push((off, n)),
                     }
                 }
+                off += n;
             }
-            candidates = eager;
-            if candidates.is_empty() {
-                return;
-            }
-        }
+            runs
+        };
         enum Prepared {
             Skip,
             CleanOnly { idx: usize },
-            WriteHost { idx: usize, from: usize, len: usize, host_ptr: usize, whole: bool },
-            WriteMerged { idx: usize, from: usize, data: Vec<u8>, whole: bool },
+            WriteHost {
+                idx: usize,
+                from: usize,
+                len: usize,
+                host_ptr: usize,
+                spans: Vec<(usize, usize)>,
+                whole: bool,
+            },
+            WriteMerged {
+                idx: usize,
+                from: usize,
+                data: Vec<u8>,
+                spans: Vec<(usize, usize)>,
+                whole: bool,
+            },
         }
         let prep_one = |idx: usize, copy: &Shadow, page: usize| -> Prepared {
             let Some(t) = &copy.tracked else {
@@ -1603,11 +1582,17 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
             match saved {
                 None => {
                     if *host != title[..] {
+                        let spans = if copy_lazy {
+                            diff_runs(host, &title)
+                        } else {
+                            Vec::new()
+                        };
                         Prepared::WriteHost {
                             idx,
                             from,
                             len: n,
                             host_ptr: host.as_ptr() as usize,
+                            spans,
                             whole,
                         }
                     } else if whole {
@@ -1617,13 +1602,20 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
                     }
                 }
                 Some(before) => {
+                    let orig_title = if copy_lazy { title.clone() } else { Vec::new() };
                     let changed = merge_gpu_writes(&mut title, host, &before[from - page..to - page]);
                     crate::watch::Tracked::recycle_saved(before);
                     if changed {
+                        let spans = if copy_lazy {
+                            diff_runs(&title, &orig_title)
+                        } else {
+                            Vec::new()
+                        };
                         Prepared::WriteMerged {
                             idx,
                             from,
                             data: title,
+                            spans,
                             whole,
                         }
                     } else if whole {
@@ -1666,7 +1658,10 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
                 Prepared::Skip => {}
                 Prepared::CleanOnly { idx } => {
                     if let Some(t) = candidates[idx].0.tracked.as_ref() {
-                        synced.push((t, candidates[idx].1 / PAGE));
+                        let p = candidates[idx].1 / PAGE;
+                        if !copy_lazy || t.changed(p) {
+                            synced.push((t, p));
+                        }
                     }
                 }
                 Prepared::WriteHost { idx, whole, .. } => {
@@ -1689,13 +1684,33 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
         let mut written_bytes = 0u64;
         for res in &results {
             match res {
-                Prepared::WriteHost { from, len, host_ptr, .. } => {
-                    crate::host::write_mapped(*from as *mut u8, *host_ptr as *const u8, *len);
-                    written_bytes += *len as u64;
+                Prepared::WriteHost { from, len, host_ptr, spans, .. } => {
+                    if spans.is_empty() {
+                        crate::host::write_mapped(*from as *mut u8, *host_ptr as *const u8, *len);
+                        written_bytes += *len as u64;
+                    } else {
+                        for &(off, n) in spans {
+                            crate::host::write_mapped(
+                                (*from + off) as *mut u8,
+                                (*host_ptr + off) as *const u8,
+                                n,
+                            );
+                            written_bytes += n as u64;
+                        }
+                    }
                 }
-                Prepared::WriteMerged { from, data, .. } => {
-                    crate::host::write_mapped(*from as *mut u8, data.as_ptr(), data.len());
-                    written_bytes += data.len() as u64;
+                Prepared::WriteMerged { from, data, spans, .. } => {
+                    if spans.is_empty() {
+                        crate::host::write_mapped(*from as *mut u8, data.as_ptr(), data.len());
+                        written_bytes += data.len() as u64;
+                    } else {
+                        for &(off, n) in spans {
+                            // SAFETY: `off..off+n` lies inside `data`.
+                            let src = unsafe { data.as_ptr().add(off) };
+                            crate::host::write_mapped((*from + off) as *mut u8, src, n);
+                            written_bytes += n as u64;
+                        }
+                    }
                 }
                 Prepared::Skip | Prepared::CleanOnly { .. } => {}
             }
@@ -1717,13 +1732,7 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
         );
         return;
     }
-    for (copy, page) in pages {
-        if withheld
-            .iter()
-            .any(|(c, a, n)| Arc::ptr_eq(c, &copy) && *a < page + PAGE && page < a + n)
-        {
-            continue;
-        }
+    for (copy, page) in candidates {
         let written = copy.copy_back_marked(page);
         #[cfg(feature = "diagnostics")]
         {
@@ -1945,11 +1954,6 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         r
     };
     if let Some(removed) = removed {
-        if let Some(ref shadow) = removed.shadow
-            && crate::watch::has_gpu_owned()
-        {
-            crate::watch::materialize_gpu_owned_range(shadow.start as usize, shadow.len as usize);
-        }
         changed();
         if removed.shadow.is_some() {
             table_changed();
@@ -3042,11 +3046,6 @@ pub(crate) fn let_go_idle() {
     };
     if gone.is_empty() {
         return;
-    }
-    if crate::watch::has_gpu_owned() {
-        for s in &gone {
-            crate::watch::materialize_gpu_owned_range(s.start as usize, s.len as usize);
-        }
     }
     let bytes: u64 = gone.iter().map(|s| s.len).sum();
     LIVE[2].fetch_sub(bytes, Relaxed);

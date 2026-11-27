@@ -735,9 +735,9 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
     .flatten();
     // Copies the title has not written since they took it are passed by
     // without touching them (the table names every copy, ~4,700 in the world).
-    let fast = crate::watch::copy_fast();
+    let budget_on = crate::watch::copy_budget();
     for l in layout.iter() {
-        if !fast {
+        if !budget_on {
             for (c, bit) in l.copies.iter().zip(&l.bits) {
                 if !crate::watch::clean_bit(*bit) {
                     let (start, len) = c.range();
@@ -765,7 +765,9 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
                 continue;
             }
             let dirty_bytes = (dirty_pages as u64) * (crate::watch::PAGE as u64);
-            if dirty_bytes <= MEMORY_SMALL_LIMIT {
+            // Pace ONLY cold never-initialized large buffers (new-area bursts);
+            // already-live steady-state buffers and small buffers always refresh immediately.
+            if c.is_initialized() || dirty_bytes <= MEMORY_SMALL_LIMIT {
                 let (start, len) = c.range();
                 add(c, start as usize, len as usize);
                 continue;
@@ -786,9 +788,6 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
                 add(c, start as usize, len as usize);
                 next_cursor = (i + 1) % n;
             } else {
-                // Brand-new or heavily dirtied large buffer (e.g. 50-174 MiB):
-                // stream a contiguous slice of dirty pages within the frame budget
-                // (>= 4 MiB guaranteed progress) and resume from here next frame.
                 let max_pages = (rem / crate::watch::PAGE as u64).max(64) as usize;
                 if let Some((a, b)) = c.dirty_slice(max_pages) {
                     MEMORY_FRAME_BYTES.fetch_add(

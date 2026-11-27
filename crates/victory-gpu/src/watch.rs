@@ -329,20 +329,65 @@ pub(crate) fn hot_frames() -> u64 {
     }
 }
 
-/// Task L: combined fast copy switch (`VICTORY_COPY_FAST`, live `copy_fast`, default OFF).
-pub(crate) fn copy_fast() -> bool {
+/// Task L part 1: dirty sub-ranges only + exact withheld retake + AVX2 `copy_diff`
+/// (`copy_sub=1` or `copy_fast=1`, default OFF).
+pub(crate) fn copy_sub() -> bool {
     #[cfg(test)]
-    if let Some(v) = COPY_FAST_IN_TEST.get() {
+    if let Some(v) = COPY_SUB_IN_TEST.get() {
         return v;
     }
     #[cfg(feature = "diagnostics")]
     {
-        crate::live::copy_fast()
+        crate::live::copy_sub()
     }
     #[cfg(not(feature = "diagnostics"))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_FAST").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_COPY_SUB").is_some_and(|v| v == "1")
+                || std::env::var_os("VICTORY_COPY_FAST").is_some_and(|v| v == "1")
+        })
+    }
+}
+
+/// Task L part 2: parallel batched `land_fast` + sub-page exact-diff copy-back
+/// (`copy_lazy=1` or `copy_fast=1`, default OFF).
+pub(crate) fn copy_lazy() -> bool {
+    #[cfg(test)]
+    if let Some(v) = COPY_LAZY_IN_TEST.get() {
+        return v;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::copy_lazy()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_COPY_LAZY").is_some_and(|v| v == "1")
+                || std::env::var_os("VICTORY_COPY_FAST").is_some_and(|v| v == "1")
+        })
+    }
+}
+
+/// Task L part 3: per-frame new-area upload budgets (`copy_budget=1` or `copy_fast=1`, default OFF).
+pub(crate) fn copy_budget() -> bool {
+    #[cfg(test)]
+    if let Some(v) = COPY_BUDGET_IN_TEST.get() {
+        return v;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::copy_budget()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_COPY_BUDGET").is_some_and(|v| v == "1")
+                || std::env::var_os("VICTORY_COPY_FAST").is_some_and(|v| v == "1")
+        })
     }
 }
 
@@ -633,7 +678,9 @@ thread_local! {
     static HOT_REST_IN_TEST: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static GUARDS_SHARD_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static HOT_FRAMES_IN_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    static COPY_FAST_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static COPY_SUB_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static COPY_LAZY_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static COPY_BUDGET_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether a write fault opens only the faulting view and leaves alias views
@@ -804,293 +851,10 @@ static PROTECTED_SET: Blocks = Blocks::new();
 static BUSY_RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 static BUSY_RANGE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Task L (`copy_fast=1`): GPU-owned lazy copy-back state.
-/// Pages shaders wrote stay resident in their host `Shadow` copy with title
-/// memory set to `PAGE_NOACCESS`; CPU reads/writes/drops materialize the 64 KiB
-/// page on demand and promote CPU-read pages to eager copy-back (`CPU_READ_PAGES`).
-static GPU_OWNED_BITS: AtomicBits = AtomicBits::new();
-static GPU_OWNED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static CPU_READ_PAGES: AtomicBits = AtomicBits::new();
-static GPU_OWNED_SHARDS: [Mutex<Option<HashMap<usize, Arc<crate::shadow::Shadow>>>>; GUARD_SHARDS] =
-    [const { Mutex::new(None) }; GUARD_SHARDS];
-
-#[inline]
-pub(crate) fn has_gpu_owned() -> bool {
-    GPU_OWNED_COUNT.load(Ordering::Acquire) != 0
-}
-
-#[inline]
-pub(crate) fn is_cpu_read_page(page: usize) -> bool {
-    CPU_READ_PAGES.contains(page)
-}
-
-pub(crate) fn has_aliases(page: usize) -> bool {
-    let g = shard_read(shard_idx(page), GuardRole::BatchLand, 1, false);
-    g.alias_of.contains_key(&page)
-}
-
-pub(crate) fn is_gpu_owned_by(page: usize, shadow: &Arc<crate::shadow::Shadow>) -> bool {
-    if !GPU_OWNED_BITS.contains(page) {
-        return false;
-    }
-    let guard = GPU_OWNED_SHARDS[shard_idx(page)]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard
-        .as_ref()
-        .and_then(|m| m.get(&page))
-        .is_some_and(|s| Arc::ptr_eq(s, shadow))
-}
-
-/// Defers whole-page GPU writes to `GPU_OWNED` (`PAGE_NOACCESS` lazy copy-back).
-/// Returns sorted `page_idx`s successfully deferred; any omitted page falls back
-/// to eager CPU copy-back.
-pub(crate) fn defer_gpu_owned_pages(items: &[(Arc<crate::shadow::Shadow>, usize)]) -> Vec<usize> {
-    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let mut sorted: Vec<(usize, Arc<crate::shadow::Shadow>)> = items
-        .iter()
-        .map(|(s, p)| (*p, s.clone()))
-        .collect();
-    sorted.sort_unstable_by_key(|(p, _)| *p);
-    sorted.dedup_by_key(|(p, _)| *p);
-
-    let mut claims = Claims::none();
-    let mut ready: Vec<(usize, Arc<crate::shadow::Shadow>, bool)> = Vec::with_capacity(sorted.len());
-    for (p, shadow) in sorted {
-        if is_busy_page(p) || shadow.page_changed(p) || shadow.page_host_ptr(p).is_none() {
-            continue;
-        }
-        if !claims.try_one(p) {
-            continue;
-        }
-        if is_busy_page(p) || shadow.page_changed(p) {
-            continue;
-        }
-        let prev_existed = {
-            let mut g = GPU_OWNED_SHARDS[shard_idx(p)]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let map = g.get_or_insert_with(HashMap::new);
-            match map.get(&p) {
-                Some(old) if !Arc::ptr_eq(old, &shadow) => {
-                    // Owned by a different Shadow: fall back to eager copy-back.
-                    continue;
-                }
-                Some(_) => true,
-                None => {
-                    map.insert(p, shadow.clone());
-                    false
-                }
-            }
-        };
-        if !prev_existed {
-            GPU_OWNED_BITS.set(p);
-            GPU_OWNED_COUNT.fetch_add(1, Ordering::Release);
-            PROTECTED.set(p);
-            PROTECTED_SET.insert(p);
-        }
-        ready.push((p, shadow, prev_existed));
-    }
-    if ready.is_empty() {
-        return Vec::new();
-    }
-    let mut deferred = Vec::with_capacity(ready.len());
-    let mut i = 0;
-    while i < ready.len() {
-        if ready[i].2 {
-            // Already PAGE_NOACCESS.
-            deferred.push(ready[i].0);
-            i += 1;
-            continue;
-        }
-        let first = i;
-        while i + 1 < ready.len() && !ready[i + 1].2 && ready[i + 1].0 == ready[i].0 + 1 {
-            i += 1;
-        }
-        let run = &ready[first..=i];
-        i += 1;
-        let mut old = 0u32;
-        #[cfg(feature = "diagnostics")]
-        let t_vp = Instant::now();
-        // SAFETY: committed tracked title memory; protecting with PAGE_NOACCESS traps CPU reads/writes.
-        let ok = unsafe {
-            VirtualProtect(
-                (run[0].0 * PAGE) as *const _,
-                run.len() * PAGE,
-                PAGE_NOACCESS,
-                &mut old,
-            ) != 0
-        };
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::note_step_vp(t_vp.elapsed().as_micros() as u64);
-        if ok {
-            for &(p, _, _) in run {
-                deferred.push(p);
-            }
-        } else {
-            for &(p, _, _) in run {
-                let mut old1 = 0u32;
-                // SAFETY: per-page fallback on split/unmapped run.
-                let ok1 = unsafe { VirtualProtect((p * PAGE) as *const _, PAGE, PAGE_NOACCESS, &mut old1) != 0 };
-                if ok1 {
-                    deferred.push(p);
-                } else {
-                    // Roll back so caller copies back eagerly.
-                    let mut g = GPU_OWNED_SHARDS[shard_idx(p)]
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if g.as_mut().and_then(|m| m.remove(&p)).is_some() {
-                        GPU_OWNED_BITS.clear(p);
-                        GPU_OWNED_COUNT.fetch_sub(1, Ordering::AcqRel);
-                    }
-                }
-            }
-        }
-    }
-    deferred.sort_unstable();
-    deferred
-}
-
-/// Materializes one `GPU_OWNED` page into title memory while caller holds `Claims` for `page`.
-fn materialize_gpu_owned_page_claimed(page: usize, restore_ro: bool, mark_cpu_read: bool) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    let entry = {
-        let mut g = GPU_OWNED_SHARDS[shard_idx(page)]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        g.as_mut().and_then(|m| m.remove(&page))
-    };
-    let Some(shadow) = entry else {
-        return false;
-    };
-    GPU_OWNED_BITS.clear(page);
-    GPU_OWNED_COUNT.fetch_sub(1, Ordering::AcqRel);
-    if mark_cpu_read {
-        CPU_READ_PAGES.set(page);
-    }
-    if let Some(src) = shadow.page_host_ptr(page) {
-        let mut old = 0u32;
-        // SAFETY: title page previously set to PAGE_NOACCESS; fails harmlessly if unmapped.
-        let rw = unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) != 0 };
-        if rw {
-            // SAFETY: `src` is a live 64 KiB `Shadow` mapping, `page * PAGE` is now RW and claimed.
-            unsafe { std::ptr::copy_nonoverlapping(src, (page * PAGE) as *mut u8, PAGE) };
-            if restore_ro {
-                // SAFETY: restore read-only guard so future CPU writes still trap.
-                unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READONLY, &mut old) };
-            }
-        }
-    }
-    true
-}
-
-/// Flushes any `GPU_OWNED` pages overlapping `[at, at + len)` back into title memory
-/// (restoring `PAGE_READONLY` guards). O(1) atomic check when none exist.
-pub(crate) fn materialize_gpu_owned_range(at: usize, len: usize) {
-    if !has_gpu_owned() || len == 0 {
-        return;
-    }
-    let first = at / PAGE;
-    let last = at.saturating_add(len).div_ceil(PAGE);
-    if first >= last {
-        return;
-    }
-    let (shards, n) = range_shards(first, last);
-    let mut pages = Vec::new();
-    for &s in &shards[..n] {
-        let g = GPU_OWNED_SHARDS[s].lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = g.as_ref() {
-            for &p in m.keys() {
-                if p >= first && p < last {
-                    pages.push(p);
-                }
-            }
-        }
-    }
-    if pages.is_empty() {
-        return;
-    }
-    pages.sort_unstable();
-    for p in pages {
-        let _claims = Claims::wait_for(&[p]);
-        materialize_gpu_owned_page_claimed(p, true, false);
-    }
-}
-
-/// Materializes all `GPU_OWNED` pages back into title memory (used when `copy_fast` is toggled OFF).
-pub(crate) fn materialize_all_gpu_owned() {
-    if !has_gpu_owned() {
-        return;
-    }
-    let mut pages = Vec::new();
-    for shard in &GPU_OWNED_SHARDS {
-        let g = shard.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = g.as_ref() {
-            pages.extend(m.keys().copied());
-        }
-    }
-    pages.sort_unstable();
-    for p in pages {
-        let _claims = Claims::wait_for(&[p]);
-        materialize_gpu_owned_page_claimed(p, true, false);
-    }
-}
-
-/// Drops `GPU_OWNED` pages in `[first, last)` WITHOUT copying GPU bytes into title memory
-/// (used by `retake` / `title_memory_remapped`).
-fn discard_gpu_owned_range(first: usize, last: usize, restore_ro: bool) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    if !has_gpu_owned() || first >= last {
-        return;
-    }
-    let (shards, n) = range_shards(first, last);
-    let mut pages = Vec::new();
-    for &s in &shards[..n] {
-        let g = GPU_OWNED_SHARDS[s].lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = g.as_ref() {
-            for &p in m.keys() {
-                if p >= first && p < last {
-                    pages.push(p);
-                }
-            }
-        }
-    }
-    if pages.is_empty() {
-        return;
-    }
-    pages.sort_unstable();
-    for p in pages {
-        let _claims = Claims::wait_for(&[p]);
-        let removed = {
-            let mut g = GPU_OWNED_SHARDS[shard_idx(p)]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            g.as_mut().and_then(|m| m.remove(&p)).is_some()
-        };
-        if removed {
-            GPU_OWNED_BITS.clear(p);
-            GPU_OWNED_COUNT.fetch_sub(1, Ordering::AcqRel);
-            if restore_ro {
-                let mut old = 0u32;
-                // SAFETY: restoring PAGE_READONLY guard on previously PAGE_NOACCESS page.
-                unsafe { VirtualProtect((p * PAGE) as *const _, PAGE, PAGE_READONLY, &mut old) };
-            }
-        }
-    }
-}
-
-/// Called once per presented frame unconditionally (even without `diagnostics`):
-/// resets Task L per-frame upload budgets and materializes any `GPU_OWNED` pages
-/// if `copy_fast` was toggled off live.
+/// Called once per presented frame unconditionally: resets Task L per-frame upload budgets.
 pub(crate) fn on_frame_present() {
     crate::memory::reset_frame_budget();
     crate::bindless::reset_frame_budget();
-    if !copy_fast() && has_gpu_owned() {
-        materialize_all_gpu_owned();
-    }
 }
 /// Legacy global `GUARDS` gate — ONLY acquired when `guards_shard() == false`.
 /// Strict lock order: `GUARDS_GLOBAL` (outer, if taken) -> `SHARDS[s]` (inner,
@@ -1681,9 +1445,6 @@ impl Drop for Tracked {
     /// was set when that tracker took its page), and with it opened a write
     /// here went unseen there.
     fn drop(&mut self) {
-        if has_gpu_owned() {
-            materialize_gpu_owned_range(self.start, self.end.saturating_sub(self.start));
-        }
         let first = self.start / PAGE;
         let last = self.end.div_ceil(PAGE);
         let page_count = last.saturating_sub(first);
@@ -2261,16 +2022,6 @@ impl Tracked {
         let from = (first * PAGE).max(self.start);
         let to = ((last + 1) * PAGE).min(self.end);
         (from < to).then_some((from, to))
-    }
-
-    /// Whether page `page` currently has a pre-write snapshot stored in `saved.bytes`.
-    pub(crate) fn has_saved(&self, page: usize) -> bool {
-        self.changed
-            .1
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .bytes
-            .contains_key(&page)
     }
 
     /// Whether any tracked page in byte range `[from, to)` changed since it was
@@ -2902,9 +2653,6 @@ pub(crate) fn writing_batch(pages: &[usize]) -> BatchWriting {
     }
     for &(first, last) in &runs {
         HOLES.clear_range(first, last);
-        if has_gpu_owned() {
-            materialize_gpu_owned_range(first * PAGE, (last - first) * PAGE);
-        }
     }
     let sharded = guards_shard();
     let _g = (!sharded).then(|| guards_global(GuardRole::BatchLand, pages.len()));
@@ -3052,9 +2800,6 @@ pub fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     HOLES.clear_range(first, last);
-    if has_gpu_owned() {
-        materialize_gpu_owned_range(at, len);
-    }
     let sharded = guards_shard();
     let _g = (!sharded).then(|| guards_global(GuardRole::Writing, last.saturating_sub(first)));
     push_busy_range(first, last);
@@ -3071,9 +2816,6 @@ pub fn writing(at: usize, len: usize) -> Writing {
 pub fn title_memory_remapped(at: usize, len: usize) {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     HOLES.clear_range(first, last);
-    if has_gpu_owned() {
-        discard_gpu_owned_range(first, last, false);
-    }
     let sharded = guards_shard();
     let _g = (!sharded).then(|| guards_global(GuardRole::RemapAlias, last.saturating_sub(first)));
     // What it showed is gone already: nothing to keep.
@@ -3128,9 +2870,6 @@ pub(crate) fn retake(at: usize, len: usize) {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     if first >= last {
         return;
-    }
-    if has_gpu_owned() {
-        discard_gpu_owned_range(first, last, true);
     }
     let sharded = guards_shard();
     let _g_shared = (!sharded && port_guard())
@@ -3239,13 +2978,6 @@ pub(crate) fn install() {
         #[cfg(target_arch = "x86_64")]
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
         if r.ExceptionInformation[0] != WRITE {
-            let at = r.ExceptionInformation[1];
-            let page = at / PAGE;
-            if GPU_OWNED_BITS.contains(page) {
-                let _claims = Claims::wait_for(&[page]);
-                materialize_gpu_owned_page_claimed(page, true, true);
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
             #[cfg(target_arch = "x86_64")]
             if let Some(exit) = ours {
                 // SAFETY: valid x64 context in the vectored exception record.
@@ -3264,7 +2996,7 @@ pub(crate) fn install() {
         // re-guarded the page between checks.
         HOLES.clear(page);
         for _ in 0..3 {
-            if !PROTECTED.contains(page) && !GPU_OWNED_BITS.contains(page) && writable(at) {
+            if !PROTECTED.contains(page) && writable(at) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             let sharded = guards_shard();
@@ -3307,9 +3039,6 @@ pub(crate) fn install() {
                     claim_pages.dedup();
                     Claims::wait_for(&claim_pages)
                 };
-                if GPU_OWNED_BITS.contains(page) {
-                    materialize_gpu_owned_page_claimed(page, true, false);
-                }
                 if PROTECTED_SET.contains(page)
                     && mark_and_open_pages(
                         &[page],
@@ -3368,9 +3097,6 @@ pub(crate) fn install() {
                     claim_pages.dedup();
                     Claims::wait_for(&claim_pages)
                 };
-                if GPU_OWNED_BITS.contains(page) {
-                    materialize_gpu_owned_page_claimed(page, true, false);
-                }
                 if PROTECTED_SET.contains(page)
                     && mark_and_open_pages(
                         &[page],
@@ -3394,10 +3120,6 @@ pub(crate) fn install() {
                 drop(_g);
             } else {
                 let _g = guards_global(GuardRole::OnWrite, 1);
-                if GPU_OWNED_BITS.contains(page) {
-                    let _claims = Claims::wait_for(&[page]);
-                    materialize_gpu_owned_page_claimed(page, true, false);
-                }
                 if changed(page, page + 1, true, true, GuardRole::OnWrite, false) {
                     note_opened_page(page);
                     drop(_g);
@@ -4095,7 +3817,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn taskl_gpu_owned_lazy_copy_back_materializes_on_cpu_read_and_write() {
+    fn taskl_dirty_slice_and_initialized_track_cold_buffers() {
         let p = pool(4);
         let len = 4 * PAGE;
         crate::shadow::register(p, p as u64, len as u64);
@@ -4104,52 +3826,16 @@ pub(crate) mod tests {
             free(p);
             return; // no host GPU
         };
-        COPY_FAST_IN_TEST.set(Some(true));
-        GUARDS_SHARD_IN_TEST.set(Some(true));
-        // Initial take guards all 4 pages as PAGE_READONLY.
-        assert_eq!(copy.update(p, len), len);
+        assert!(!copy.is_initialized(), "fresh buffer starts uninitialized");
+        assert_eq!(copy.dirty_pages(), 4);
+        assert_eq!(copy.dirty_slice(2), Some((p, p + 2 * PAGE)));
+        assert_eq!(copy.update(p, 2 * PAGE), 2 * PAGE);
+        assert!(!copy.is_initialized(), "half-refreshed buffer still uninitialized");
+        assert_eq!(copy.dirty_pages(), 2);
+        assert_eq!(copy.dirty_slice(2), Some((p + 2 * PAGE, p + 4 * PAGE)));
+        assert_eq!(copy.update(p + 2 * PAGE, 2 * PAGE), 2 * PAGE);
         assert!(copy.clean());
-
-        // Simulate GPU shader writing 0xAA into page 0 and 0xBB into page 1 of host Shadow.
-        copy.write_host((p + 16) as u64, &[0xAA, 0x11, 0x22, 0x33]);
-        copy.write_host((p + PAGE + 32) as u64, &[0xBB, 0x44, 0x55, 0x66]);
-
-        // Defer pages 0 and 1 to GPU_OWNED (PAGE_NOACCESS; title memory NOT touched yet).
-        let p0 = p / PAGE;
-        let p1 = (p + PAGE) / PAGE;
-        CPU_READ_PAGES.clear(p0);
-        CPU_READ_PAGES.clear(p1);
-        let deferred = defer_gpu_owned_pages(&[(copy.clone(), p0), (copy.clone(), p1)]);
-        assert_eq!(deferred, vec![p0, p1]);
-        assert!(is_gpu_owned_by(p0, &copy) && is_gpu_owned_by(p1, &copy));
-        assert!(has_gpu_owned());
-
-        // CPU READ of page 0 traps on PAGE_NOACCESS -> materializes GPU bytes into title memory
-        // and promotes p0 to CPU_READ_PAGES while leaving p1 still GPU_OWNED!
-        // SAFETY: committed pool page; VEH materializes GPU bytes on read fault.
-        let read0 = unsafe { std::slice::from_raw_parts((p + 16) as *const u8, 4) };
-        assert_eq!(read0, &[0xAA, 0x11, 0x22, 0x33]);
-        assert!(!is_gpu_owned_by(p0, &copy));
-        assert!(is_cpu_read_page(p0), "CPU-read page promoted to eager copy-back");
-        assert!(is_gpu_owned_by(p1, &copy), "untouched page 1 stays GPU_OWNED");
-
-        // CPU WRITE to byte +0 of page 1 traps -> materializes GPU bytes at +32 first, then lands write!
-        // SAFETY: committed pool page; VEH materializes GPU bytes then opens RW on write fault.
-        unsafe { ((p + PAGE) as *mut u8).write_volatile(0x77) };
-        // SAFETY: page 1 is now RW.
-        let read1_gpu = unsafe { std::slice::from_raw_parts((p + PAGE + 32) as *const u8, 4) };
-        let read1_cpu = unsafe { ((p + PAGE) as *const u8).read_volatile() };
-        assert_eq!(read1_gpu, &[0xBB, 0x44, 0x55, 0x66], "GPU bytes preserved across partial CPU write");
-        assert_eq!(read1_cpu, 0x77, "CPU write landed");
-        assert!(!is_gpu_owned_by(p1, &copy));
-        assert!(copy.page_changed(p1), "page 1 marked dirty for next refresh");
-
-        // Verify dirty_slice caps to requested page budget.
-        assert_eq!(copy.dirty_pages(), 1);
-        assert_eq!(copy.dirty_slice(1), Some((p + PAGE, p + 2 * PAGE)));
-
-        COPY_FAST_IN_TEST.set(None);
-        GUARDS_SHARD_IN_TEST.set(None);
+        assert!(copy.is_initialized(), "fully refreshed buffer marked initialized");
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         free(p);

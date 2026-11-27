@@ -277,13 +277,14 @@ pub(crate) fn copy_diff_on() -> bool {
         let enabled = {
             #[cfg(feature = "diagnostics")]
             {
-                crate::live::copy_diff() || crate::live::copy_fast()
+                crate::live::copy_diff() || crate::live::copy_sub()
             }
             #[cfg(not(feature = "diagnostics"))]
             {
                 static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 *ON.get_or_init(|| {
                     std::env::var_os("VICTORY_COPY_DIFF").is_some_and(|v| v != "0")
+                        || std::env::var_os("VICTORY_COPY_SUB").is_some_and(|v| v == "1")
                         || std::env::var_os("VICTORY_COPY_FAST").is_some_and(|v| v == "1")
                 })
             }

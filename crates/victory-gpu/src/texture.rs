@@ -836,6 +836,11 @@ impl Staging {
         (self.memory as usize, self.layout.size as usize)
     }
 
+    /// Whether this texture has not been uploaded to the GPU yet (cold new-area asset).
+    pub(crate) fn is_first_upload(&self) -> bool {
+        self.uploads.load(std::sync::atomic::Ordering::Relaxed) == 0
+    }
+
     /// A staging buffer with the texture memory detiled into it if it
     /// changed since the last time (and is mapped at all), and the
     /// subresources that changed (only those are detiled and to be copied).

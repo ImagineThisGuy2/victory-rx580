@@ -314,7 +314,7 @@ pub(crate) fn uploads(
             work.push((staging.clone(), copy.clone()));
         }
     }
-    let budget_on = crate::watch::copy_fast();
+    let budget_on = crate::watch::copy_budget();
     let mut heap_work: Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>, u64)> =
         Vec::new();
     let mut done = std::collections::HashSet::new();
@@ -344,7 +344,9 @@ pub(crate) fn uploads(
                     && staging.maybe_changed()
                     && staged.insert(Arc::as_ptr(&staging))
                 {
-                    if budget_on {
+                    // Pace only cold first-time uploads (new-area bursts); already-live
+                    // dynamic textures (UI/Bink/updates) always upload immediately.
+                    if budget_on && staging.is_first_upload() {
                         let bytes = staging.memory_range().1 as u64;
                         heap_work.push((staging, texture, bytes));
                     } else {
