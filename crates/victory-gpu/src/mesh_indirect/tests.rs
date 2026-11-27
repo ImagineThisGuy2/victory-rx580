@@ -280,3 +280,140 @@ fn the_buffer_fits_its_regions() {
         assert_eq!(r.index_bytes, i);
     }
 }
+
+#[test]
+fn merged_run_packs_direct_indirect_counted_and_user_data() {
+    let Some(device) = device() else {
+        eprintln!("no D3D12 device; skipped");
+        return;
+    };
+    let c = make_source(&device, SOURCE_MERGE, s!("mesh_indirect_merge"))
+        .expect("merge pass compiles and device accepts PSO");
+    let lay = layout(0);
+    let reg = regions(&lay);
+    let data = 0x2_0000_0000u64;
+    // 4 records across 3 items:
+    // rec 0: indirect item A rec 0 (g=3, gy=1, gz=1) in buf0 @ offset 0
+    // rec 1: indirect item A rec 1 (g=9, but count=1 in buf0 @ offset 32 -> culled to 0)
+    // rec 2: direct DispatchMesh(4)
+    // rec 3: indirect item B rec 0 (g=2, gy=1, gz=1) in buf1 @ offset 16
+    let total_records = 4u32;
+    let cs_ud = 4u32;
+    let gfx_ud = 4u32;
+    let cs_stride = cs_ud * 4 + COMPUTE_STRIDE; // 56 bytes (14 dwords)
+    let gfx_stride = gfx_ud * 4 + DRAW_INDEXED_STRIDE; // 36 bytes (9 dwords)
+    let draws_off = (total_records * cs_stride).next_multiple_of(256);
+    let out_bytes = u64::from(draws_off + total_records * gfx_stride).next_multiple_of(256);
+    let out_dwords = (out_bytes / 4) as usize;
+
+    let buf0_words: [u32; 9] = [3, 1, 1, 0, 9, 1, 1, 0, 1]; // count=1 at byte 32
+    let buf1_words: [u32; 8] = [0, 0, 0, 0, 2, 1, 1, 0]; // g=2 at byte 16
+
+    // Build meta: 4 * 4 header dwords + 4 * 4 cs_ud dwords + 4 * 4 gfx_ud dwords
+    let flags_ind_counted = 2u32 | 4u32 | 8u32 | 16u32; // counted + clamp + gy + gz, args=0, count=0
+    let flags_direct = 1u32;
+    let flags_buf1 = 4u32 | 8u32 | 16u32 | (1u32 << 8); // clamp + gy + gz, args_slot=1
+    let mut meta_words: Vec<u32> = vec![
+        flags_ind_counted, 0, 32, 2,
+        flags_ind_counted | (1u32 << 24), 16, 32, 2,
+        flags_direct, 4, 0, 1,
+        flags_buf1, 16, 0, 1,
+    ];
+    for r in 0..total_records {
+        meta_words.extend([0xA0 + r, 0xB0 + r, 0xC0 + r, 0xD0 + r]);
+    }
+    for r in 0..total_records {
+        meta_words.extend([0x10 + r, 0x20 + r, 0x30 + r, 0x40 + r]);
+    }
+
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let upload_from = |words: &[u32]| {
+        let bytes = (words.len() * 4).max(256) as u64;
+        let up = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(words.as_ptr(), p.cast::<u32>(), words.len());
+            up.Unmap(0, None);
+        }
+        (up, bytes)
+    };
+    let (meta_up, _) = upload_from(&meta_words);
+    let (b0_up, b0_len) = upload_from(&buf0_words);
+    let (b1_up, b1_len) = upload_from(&buf1_words);
+    let b0_gpu_buf = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, b0_len, uav, D3D12_RESOURCE_STATE_COPY_DEST);
+    let b1_gpu_buf = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, b1_len, uav, D3D12_RESOURCE_STATE_COPY_DEST);
+    let out = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, out_bytes, uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let readback = buffer(&device, D3D12_HEAP_TYPE_READBACK, out_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    let words = unsafe {
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+            .unwrap();
+        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        list.CopyBufferRegion(&b0_gpu_buf, 0, &b0_up, 0, b0_len);
+        list.CopyBufferRegion(&b1_gpu_buf, 0, &b1_up, 0, b1_len);
+        list.ResourceBarrier(&[
+            transition(&b0_gpu_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            transition(&b1_gpu_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+        let constants = plan_merge(total_records, &lay, &reg, data, draws_off, cs_ud, gfx_ud);
+        let bufs = [b0_gpu_buf.GetGPUVirtualAddress(), b1_gpu_buf.GetGPUVirtualAddress()];
+        record_merge(
+            &list,
+            &c,
+            &constants,
+            meta_up.GetGPUVirtualAddress(),
+            out.GetGPUVirtualAddress(),
+            None,
+            &bufs,
+            true,
+        );
+        list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyResource(&readback, &out);
+        list.Close().unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&fence, 1).unwrap();
+        while fence.GetCompletedValue() < 1 {
+            device.GetDeviceRemovedReason().unwrap();
+            std::thread::yield_now();
+        }
+        let mut p = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut p)).unwrap();
+        let v = std::slice::from_raw_parts(p.cast::<u32>(), out_dwords).to_vec();
+        readback.Unmap(0, None);
+        v
+    };
+
+    let expected_g = [3u64, 0, 4, 2];
+    let [vb, ib, pb] = lay.bytes(1);
+    let mut used = 0u64;
+    let address = |w: &[u32]| u64::from(w[0]) | (u64::from(w[1]) << 32);
+    for (r, &g) in expected_g.iter().enumerate() {
+        let c = &words[r * 14..r * 14 + 14];
+        let ru = r as u32;
+        assert_eq!(c[0..4], [0xA0 + ru, 0xB0 + ru, 0xC0 + ru, 0xD0 + ru], "rec {r} cs_ud");
+        assert_eq!(address(&c[4..6]), data + used * vb, "rec {r} u0");
+        assert_eq!(address(&c[6..8]), data + reg.indices + used * ib, "rec {r} u1");
+        assert_eq!(address(&c[8..10]), data + reg.prims + used * pb, "rec {r} u2");
+        assert_eq!(c[10..13], [g as u32, 1, 1], "rec {r} dispatch");
+
+        let d_base = (draws_off / 4) as usize + r * 9;
+        let d = &words[d_base..d_base + 9];
+        assert_eq!(d[0..4], [0x10 + ru, 0x20 + ru, 0x30 + ru, 0x40 + ru], "rec {r} gfx_ud");
+        assert_eq!(
+            d[4..9],
+            [
+                32 * 3 * g as u32,
+                1,
+                (used * 32 * 3) as u32,
+                (used * 64) as u32,
+                0,
+            ],
+            "rec {r} DrawIndexed args (StartIndexLocation + BaseVertexLocation)"
+        );
+        used += g;
+    }
+}

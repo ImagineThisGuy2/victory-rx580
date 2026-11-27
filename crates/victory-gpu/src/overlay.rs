@@ -22,9 +22,9 @@ const SLOTS: [(&str, &[&str]); 9] = [
     ("mesh_batch", &["8", "32"]),
     ("mesh_pool_mb", &["8", "16", "32", "64"]),
     ("mirror_fast", &["0", "all"]),
-    ("skip_draw_viewed", &["0", "1"]),
-    ("port_guard", &["0", "1"]),
-    ("exact_parent_pages", &["0", "1"]),
+    ("ei_merge", &["0", "1", "2"]),
+    ("async_mesh", &["0", "1"]),
+    ("ms_vs", &["0", "1"]),
     ("async_submit", &["0", "1"]),
     ("gpu_timing", &["0", "1"]),
 ];
@@ -32,7 +32,7 @@ const SLOTS: [(&str, &[&str]); 9] = [
 const BOX_W: i32 = 420;
 const LINE_H: i32 = 18;
 const PAD: i32 = 8;
-const LINES: i32 = 23;
+const LINES: i32 = 26;
 const BOX_H: i32 = PAD * 2 + LINES * LINE_H;
 
 const WHITE: u32 = 0x00E8_E8E8;
@@ -411,6 +411,19 @@ fn lines() -> Vec<Vec<(String, u32)>> {
             line.push((format!("{at} {n}  "), WHITE));
         }
         out.push(line);
+    }
+    {
+        let mode = crate::live::ei_merge();
+        let (calls, eis, pipe_runs) = crate::draw::take_ei_merge_box();
+        if mode > 0 || calls > 0 {
+            out.push(vec![
+                (format!("ei_merge({mode}): "), CYAN),
+                (format!("{calls} calls -> {eis} EIs "), GREEN),
+                (format!("(pipe {pipe_runs})"), GRAY),
+            ]);
+        } else {
+            out.push(vec![("ei_merge: off".into(), GRAY)]);
+        }
     }
     if crate::live::gpu_timing() {
         // The costliest GPU commands (kind + pipeline), from the last timing line.

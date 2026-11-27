@@ -4932,6 +4932,17 @@ impl Meter {
                         avg
                     );
                 }
+                let [em_calls, em_eis, em_pipe, em_direct] = crate::draw::take_ei_merge_log();
+                if crate::live::ei_merge() > 0 || em_calls > 0 {
+                    tracing::info!(
+                        "ei_merge (mode={}): {:.0} calls/frame -> {:.0} EIs/frame (pipe_runs {:.0}/frame, direct {:.0}/frame)",
+                        crate::live::ei_merge(),
+                        em_calls as f64 / frames,
+                        em_eis as f64 / frames,
+                        em_pipe as f64 / frames,
+                        em_direct as f64 / frames,
+                    );
+                }
                 let (jb_in, jb_out) = rec::take_stats();
                 let (sip_changed, sip_scanned) = crate::descriptor::host::take_sync_in_place_stats();
                 let skip_tabled = crate::descriptor::host::take_skip_tabled();

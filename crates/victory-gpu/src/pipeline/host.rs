@@ -804,6 +804,8 @@ impl HostPipeline {
                 outputs,
                 inputs[0],
                 f.expanded,
+                bound.first().and_then(|s| s.user_data),
+                bound.get(1).and_then(|s| s.user_data),
             );
             if let Err(e) = &signatures {
                 tracing::warn!(error = %e, ?shaders, "no mesh fallback command signatures");

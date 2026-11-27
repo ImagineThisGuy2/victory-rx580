@@ -99,6 +99,12 @@ static GPU_TIMING: AtomicBool = AtomicBool::new(false);
 static BATCH_STATE: AtomicBool = AtomicBool::new(false);
 /// Mesh fallback pool budget per list and pool in MiB (`mesh_pool_mb`, 1..=256; 0 = env/default).
 static MESH_POOL_MB: AtomicU64 = AtomicU64::new(0);
+/// Merge compatible mesh-fallback items into one `ExecuteIndirect` per run (`ei_merge`: 0 off, 1 same-roots, 2 +user_data).
+static EI_MERGE: AtomicU32 = AtomicU32::new(0);
+/// Run mesh-fallback Phase 1+2 compute passes on an async compute queue (`async_mesh`).
+static ASYNC_MESH: AtomicBool = AtomicBool::new(false);
+/// Draw eligible mesh programs directly as vertex shaders (`ms_vs`).
+static MS_VS: AtomicBool = AtomicBool::new(false);
 /// Enable per-call `mirror_diag` / `prepare_diag` QPC timers (default true; 0 cuts QPC overhead).
 static DIAG_TIMERS: AtomicBool = AtomicBool::new(true);
 static SHOT_PENDING: AtomicBool = AtomicBool::new(false);
@@ -263,6 +269,17 @@ pub(crate) fn init() {
         let diag_timers = std::env::var("VICTORY_DIAG_TIMERS")
             .map_or(true, |v| parse_bool(&v).unwrap_or(true));
         DIAG_TIMERS.store(diag_timers, Relaxed);
+        let ei_merge = std::env::var("VICTORY_EI_MERGE")
+            .ok()
+            .and_then(|v| parse_ei_merge(&v))
+            .unwrap_or(0);
+        EI_MERGE.store(ei_merge, Relaxed);
+        let async_mesh = std::env::var("VICTORY_ASYNC_MESH")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        ASYNC_MESH.store(async_mesh, Relaxed);
+        let ms_vs = std::env::var("VICTORY_MS_VS")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        MS_VS.store(ms_vs, Relaxed);
         let path = default_path();
         tracing::info!(path = %path.display(), "live tuning file watching");
         let _ = POLL.set(Mutex::new(PollState {
@@ -538,6 +555,21 @@ pub(crate) fn mesh_pool_mb() -> Option<u64> {
 pub(crate) fn batch_state() -> bool {
     init();
     BATCH_STATE.load(Relaxed)
+}
+
+pub(crate) fn ei_merge() -> u32 {
+    init();
+    EI_MERGE.load(Relaxed)
+}
+
+pub(crate) fn async_mesh() -> bool {
+    init();
+    ASYNC_MESH.load(Relaxed)
+}
+
+pub(crate) fn ms_vs() -> bool {
+    init();
+    MS_VS.load(Relaxed)
 }
 
 pub(crate) fn gpu_timing() -> bool {
@@ -1071,6 +1103,36 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid batch_state ignored");
                 }
             }
+            "ei_merge" => {
+                if let Some(next) = parse_ei_merge(val) {
+                    let prev = EI_MERGE.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: ei_merge={next} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid ei_merge ignored (0|1|2)");
+                }
+            }
+            "async_mesh" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = ASYNC_MESH.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: async_mesh={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid async_mesh ignored");
+                }
+            }
+            "ms_vs" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = MS_VS.swap(next, Relaxed);
+                    if prev != next {
+                        tracing::info!("live: ms_vs={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid ms_vs ignored");
+                }
+            }
             "gpu_timing" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = GPU_TIMING.swap(next, Relaxed);
@@ -1247,6 +1309,15 @@ fn parse_mesh_batch(s: &str) -> Option<u32> {
         "0" | "off" | "false" | "no" => Some(0),
         "1" | "on" | "true" | "yes" => Some(4),
         _ => t.parse::<u32>().ok().filter(|&n| (2..=32).contains(&n)),
+    }
+}
+
+fn parse_ei_merge(s: &str) -> Option<u32> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0),
+        "1" | "on" | "true" | "yes" | "same" => Some(1),
+        "2" | "all" | "roots" => Some(2),
+        _ => None,
     }
 }
 

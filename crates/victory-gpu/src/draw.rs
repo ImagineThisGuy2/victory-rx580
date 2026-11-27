@@ -24,7 +24,7 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
 /// A root argument as the title set it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Root {
     #[default]
     None,
@@ -158,20 +158,23 @@ fn declare_once_on() -> bool {
     }
 }
 
-/// One queued indirect mesh fallback call awaiting a batched flush.
+/// One queued indirect (or direct, under `ei_merge`) mesh fallback call awaiting a batched flush.
 struct BatchedMesh {
     pipeline: usize,
     heaps: [usize; 2],
     graphics: Vec<Root>,
     args_gpu: u64,
+    args_buf: Option<ID3D12Resource>,
     count_gpu: Option<u64>,
+    count_buf: Option<ID3D12Resource>,
     stride: u32,
     records: u32,
+    direct_groups: Option<u32>,
     regions: crate::mesh_indirect::Regions,
     draws32: u32,
     index_bytes: u32,
-    data: crate::host::ScratchRegion,
-    commands: crate::host::ScratchRegion,
+    data: Option<crate::host::ScratchRegion>,
+    commands: Option<crate::host::ScratchRegion>,
     /// (rx580-main-fps, `batch_state`) The fixed-function state the call was
     /// made with, set again before its draw so state changes need not end
     /// the batch.
@@ -239,12 +242,123 @@ fn batch_state() -> bool {
 }
 
 static MESH_BATCH_STATS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Per-present counters for the overlay box: `[calls, merged_eis, pipe_runs]`.
+static EI_MERGE_BOX: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// Per-5s counters for `run.log`: `[calls, merged_eis, pipe_runs, direct_calls]`.
+static EI_MERGE_LOG: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 pub(crate) fn take_mesh_batch_stats() -> (u64, u64) {
     (
         MESH_BATCH_STATS[0].swap(0, Ordering::Relaxed),
         MESH_BATCH_STATS[1].swap(0, Ordering::Relaxed),
     )
+}
+
+pub(crate) fn take_ei_merge_box() -> (u64, u64, u64) {
+    (
+        EI_MERGE_BOX[0].swap(0, Ordering::Relaxed),
+        EI_MERGE_BOX[1].swap(0, Ordering::Relaxed),
+        EI_MERGE_BOX[2].swap(0, Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn take_ei_merge_log() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| EI_MERGE_LOG[i].swap(0, Ordering::Relaxed))
+}
+
+fn ei_merge_mode() -> u32 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::ei_merge()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            std::env::var("VICTORY_EI_MERGE")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+        })
+    }
+}
+
+struct MergeRun {
+    pipeline: usize,
+    heaps: [usize; 2],
+    state: ItemState,
+    regions: crate::mesh_indirect::Regions,
+    index_bytes: u32,
+    total_records: u32,
+    direct_groups_sum: u32,
+    all_same_roots: bool,
+    cs_ud_dwords: u32,
+    gfx_ud_dwords: u32,
+    draws_off: u32,
+    commands_len: u64,
+    buf_slots: Vec<(usize, u64)>,
+    items: Vec<BatchedMesh>,
+    data: Option<crate::host::ScratchRegion>,
+    commands: Option<crate::host::ScratchRegion>,
+    meta_ptr: usize,
+}
+
+fn buf_span_fits_u32(buf: &ID3D12Resource, gpu_va: u64, span: u64) -> bool {
+    // SAFETY: a live buffer.
+    let base = unsafe { buf.GetGPUVirtualAddress() };
+    gpu_va
+        .checked_sub(base)
+        .and_then(|off| off.checked_add(span))
+        .is_some_and(|end| end <= u64::from(u32::MAX))
+}
+
+fn can_merge_ud_pipeline(
+    p: &HostPipeline,
+    f: &crate::pipeline::host::MeshFallback,
+) -> bool {
+    let Some(sigs) = &f.signatures else {
+        return false;
+    };
+    let ms_ok = p
+        .stages
+        .first()
+        .and_then(|s| s.user_data)
+        .is_none_or(|(_, d)| d == 0 || sigs.compute_ud.is_some());
+    let ps_ok = p
+        .stages
+        .get(1)
+        .and_then(|s| s.user_data)
+        .is_none_or(|(_, d)| d == 0 || sigs.draw_ud.is_some());
+    ms_ok && ps_ok
+}
+
+fn same_non_ud_roots(p: &HostPipeline, a: &[Root], b: &[Root]) -> bool {
+    fn at(r: &[Root], slot: u8) -> &Root {
+        r.get(usize::from(slot)).unwrap_or(&Root::None)
+    }
+    for stage in &p.stages {
+        for &(slot, _) in &stage.root_cbvs {
+            if at(a, slot) != at(b, slot) {
+                return false;
+            }
+        }
+        for &(slot, _) in &stage.root_srvs {
+            if slot != victory_shader::emit::VIEW_STRIDES && at(a, slot) != at(b, slot) {
+                return false;
+            }
+        }
+        for &(slot, _) in &stage.root_uavs {
+            if at(a, slot) != at(b, slot) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// (rx580-main-fps) Where non-empty mesh batches were flushed (caller
@@ -1805,7 +1919,9 @@ impl State {
         &mut self,
         list: &HostList,
         f: &crate::pipeline::host::MeshFallback,
+        args_buf: &ID3D12Resource,
         (args_gpu, stride, records): (u64, u32, u32),
+        count_buf: Option<&ID3D12Resource>,
         count_gpu: Option<u64>,
         batch_max: u32,
     ) -> Option<bool> {
@@ -1818,6 +1934,65 @@ impl State {
         }
         if f.signatures.is_none() || crate::mesh_indirect::convert().is_none() {
             return None;
+        }
+        let merge = ei_merge_mode();
+        if merge > 0 {
+            // Expanded items stay on the unbatched path; merged runs share one
+            // indexed region + `BaseVertexLocation` per run.
+            if f.expanded
+                || f.signatures
+                    .as_ref()
+                    .and_then(|s| s.draw_merged.as_ref())
+                    .is_none()
+                || crate::mesh_indirect::convert_merge().is_none()
+                || count_gpu.is_some_and(|c| !c.is_multiple_of(4))
+            {
+                return None;
+            }
+            if !buf_span_fits_u32(args_buf, args_gpu, u64::from(records) * u64::from(stride)) {
+                return None;
+            }
+            if let (Some(cb), Some(cg)) = (count_buf, count_gpu)
+                && !buf_span_fits_u32(cb, cg, 4)
+            {
+                return None;
+            }
+            let regions = crate::mesh_indirect::regions(&f.layout);
+            let Ok(index_bytes) = u32::try_from(regions.index_bytes) else {
+                return None;
+            };
+            let cap = batch_max.max(256) as usize;
+            if self.mesh_batch.len() >= cap
+                || self.mesh_batch.first().is_some_and(|it| it.data.is_some())
+            {
+                self.flush_mesh_batch(list);
+            }
+            list.keep(args_buf);
+            if let Some(cb) = count_buf {
+                list.keep(cb);
+            }
+            self.mesh_batch.push(BatchedMesh {
+                pipeline: self.pipeline,
+                heaps: self.heaps,
+                graphics: self.graphics.clone(),
+                args_gpu,
+                args_buf: Some(args_buf.clone()),
+                count_gpu,
+                count_buf: count_buf.cloned(),
+                stride,
+                records,
+                direct_groups: None,
+                regions,
+                draws32: 0,
+                index_bytes,
+                data: None,
+                commands: None,
+                state: ItemState::of(&self.fixed),
+            });
+            return Some(true);
+        }
+        if self.mesh_batch.first().is_some_and(|it| it.data.is_none()) {
+            self.flush_mesh_batch(list);
         }
         // Keep the full `mesh_indirect::regions(&f.layout)` capacity (same as
         // unbatched `indirect_mesh_fallback`) so large character/vehicle meshes
@@ -1903,14 +2078,67 @@ impl State {
             heaps: self.heaps,
             graphics: self.graphics.clone(),
             args_gpu,
+            args_buf: None,
             count_gpu,
+            count_buf: None,
             stride,
             records,
+            direct_groups: None,
             regions,
             draws32,
             index_bytes,
-            data,
-            commands,
+            data: Some(data),
+            commands: Some(commands),
+            state: ItemState::of(&self.fixed),
+        });
+        Some(true)
+    }
+
+    fn enqueue_direct_mesh_fallback(
+        &mut self,
+        list: &HostList,
+        f: &crate::pipeline::host::MeshFallback,
+        x: u32,
+        batch_max: u32,
+    ) -> Option<bool> {
+        if f.expanded
+            || f.signatures
+                .as_ref()
+                .and_then(|s| s.draw_merged.as_ref())
+                .is_none()
+            || crate::mesh_indirect::convert_merge().is_none()
+        {
+            return None;
+        }
+        let regions = crate::mesh_indirect::regions(&f.layout);
+        if x > regions.capacity {
+            return None;
+        }
+        let Ok(index_bytes) = u32::try_from(regions.index_bytes) else {
+            return None;
+        };
+        let cap = batch_max.max(256) as usize;
+        if self.mesh_batch.len() >= cap
+            || self.mesh_batch.first().is_some_and(|it| it.data.is_some())
+        {
+            self.flush_mesh_batch(list);
+        }
+        self.mesh_batch.push(BatchedMesh {
+            pipeline: self.pipeline,
+            heaps: self.heaps,
+            graphics: self.graphics.clone(),
+            args_gpu: 0,
+            args_buf: None,
+            count_gpu: None,
+            count_buf: None,
+            stride: 12,
+            records: 1,
+            direct_groups: Some(x),
+            regions,
+            draws32: 0,
+            index_bytes,
+            data: None,
+            commands: None,
             state: ItemState::of(&self.fixed),
         });
         Some(true)
@@ -1943,6 +2171,10 @@ impl State {
         let mut batch = std::mem::take(&mut self.mesh_batch);
         MESH_BATCH_STATS[0].fetch_add(batch.len() as u64, Ordering::Relaxed);
         MESH_BATCH_STATS[1].fetch_add(1, Ordering::Relaxed);
+        if batch.iter().any(|it| it.data.is_none()) {
+            self.flush_mesh_batch_merged(list, batch);
+            return;
+        }
         let Some(convert) = crate::mesh_indirect::convert() else {
             return;
         };
@@ -1973,19 +2205,22 @@ impl State {
         let mut data_bufs: Vec<usize> = Vec::new();
         let mut data_idx: Vec<usize> = Vec::new();
         for (i, item) in batch.iter().enumerate() {
-            let dp = item.data.buffer.as_raw() as usize;
-            if item.data.first && !first_seen.contains(&dp) {
+            let (Some(d), Some(c)) = (&item.data, &item.commands) else {
+                continue;
+            };
+            let dp = d.buffer.as_raw() as usize;
+            if d.first && !first_seen.contains(&dp) {
                 first_seen.push(dp);
-                init_barriers.push(transition(&item.data.buffer, common, uav));
+                init_barriers.push(transition(&d.buffer, common, uav));
             }
             if !data_bufs.contains(&dp) {
                 data_bufs.push(dp);
                 data_idx.push(i);
             }
-            let cp = item.commands.buffer.as_raw() as usize;
-            if item.commands.first && !first_seen.contains(&cp) {
+            let cp = c.buffer.as_raw() as usize;
+            if c.first && !first_seen.contains(&cp) {
                 first_seen.push(cp);
-                init_barriers.push(transition(&item.commands.buffer, common, uav));
+                init_barriers.push(transition(&c.buffer, common, uav));
             }
             if !cmd_bufs.contains(&cp) {
                 cmd_bufs.push(cp);
@@ -2003,11 +2238,14 @@ impl State {
                 continue;
             };
             let Some(f) = &p.fallback else { continue };
+            let (Some(d), Some(c)) = (&item.data, &item.commands) else {
+                continue;
+            };
             // SAFETY: live scratch buffers.
             let (base, commands_gpu) = unsafe {
                 (
-                    item.data.buffer.GetGPUVirtualAddress() + item.data.offset,
-                    item.commands.buffer.GetGPUVirtualAddress() + item.commands.offset,
+                    d.buffer.GetGPUVirtualAddress() + d.offset,
+                    c.buffer.GetGPUVirtualAddress() + c.offset,
                 )
             };
             let plan = crate::mesh_indirect::plan(
@@ -2038,7 +2276,7 @@ impl State {
         // Barrier A: all unique command buffers UAV -> INDIRECT_ARGUMENT.
         let cmd_to_arg: Vec<_> = cmd_idx
             .iter()
-            .map(|&i| transition(&batch[i].commands.buffer, uav, argument))
+            .filter_map(|&i| batch[i].commands.as_ref().map(|c| transition(&c.buffer, uav, argument)))
             .collect();
         // SAFETY: an open list and live buffers.
         unsafe { l.ResourceBarrier(&cmd_to_arg) };
@@ -2058,6 +2296,7 @@ impl State {
             };
             let Some(f) = &p.fallback else { continue };
             let Some(signatures) = &f.signatures else { continue };
+            let Some(c) = &item.commands else { continue };
             self.pipeline = item.pipeline;
             self.heaps = item.heaps;
             std::mem::swap(&mut self.graphics, &mut item.graphics);
@@ -2078,8 +2317,8 @@ impl State {
                     l.ExecuteIndirect(
                         &signatures.compute,
                         item.records,
-                        &item.commands.buffer,
-                        item.commands.offset,
+                        &c.buffer,
+                        c.offset,
                         None,
                         0,
                     );
@@ -2094,7 +2333,7 @@ impl State {
         // Barrier B: all unique data buffers UAV -> READ.
         let data_to_read: Vec<_> = data_idx
             .iter()
-            .map(|&i| transition(&batch[i].data.buffer, uav, read))
+            .filter_map(|&i| batch[i].data.as_ref().map(|d| transition(&d.buffer, uav, read)))
             .collect();
         // SAFETY: an open list and live buffers.
         unsafe { l.ResourceBarrier(&data_to_read) };
@@ -2113,6 +2352,9 @@ impl State {
             };
             let Some(f) = &p.fallback else { continue };
             let Some(signatures) = &f.signatures else { continue };
+            let (Some(d), Some(c)) = (&item.data, &item.commands) else {
+                continue;
+            };
             if per_item_state {
                 item.state.apply(l, applied.as_ref());
                 applied = Some(item.state.clone());
@@ -2129,7 +2371,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 let t_p3e = std::time::Instant::now();
                 // SAFETY: live scratch buffer.
-                let base = unsafe { item.data.buffer.GetGPUVirtualAddress() } + item.data.offset;
+                let base = unsafe { d.buffer.GetGPUVirtualAddress() } + d.offset;
                 // SAFETY: an open list with the draw bound.
                 unsafe {
                     for (param, at) in f
@@ -2157,8 +2399,8 @@ impl State {
                     l.ExecuteIndirect(
                         &signatures.draw,
                         item.records,
-                        &item.commands.buffer,
-                        item.commands.offset + u64::from(item.draws32),
+                        &c.buffer,
+                        c.offset + u64::from(item.draws32),
                         None,
                         0,
                     );
@@ -2185,22 +2427,768 @@ impl State {
         let mut restore: Vec<D3D12_RESOURCE_BARRIER> =
             Vec::with_capacity(data_idx.len() + cmd_idx.len());
         for &i in &data_idx {
-            restore.push(transition(&batch[i].data.buffer, read, uav));
+            if let Some(d) = &batch[i].data {
+                restore.push(transition(&d.buffer, read, uav));
+            }
         }
         for &i in &cmd_idx {
-            restore.push(transition(&batch[i].commands.buffer, argument, uav));
+            if let Some(c) = &batch[i].commands {
+                restore.push(transition(&c.buffer, argument, uav));
+            }
         }
         // SAFETY: an open list and live buffers.
         unsafe { l.ResourceBarrier(&restore) };
     }
 
+    fn flush_mesh_batch_merged(&mut self, list: &HostList, batch: Vec<BatchedMesh>) {
+        use crate::mesh_indirect::{
+            COMPUTE_STRIDE, DRAW_INDEXED_STRIDE, MAX_MERGE_BUFS, MAX_MERGE_RECORDS,
+        };
+        if batch.is_empty() {
+            return;
+        }
+        let Some(convert_m) = crate::mesh_indirect::convert_merge() else {
+            return;
+        };
+        let mode = ei_merge_mode().max(1);
+        let per_item_state = batch_state();
+        let total_calls = batch.len() as u64;
+        let direct_calls = batch.iter().filter(|it| it.direct_groups.is_some()).count() as u64;
+
+        // Count consecutive same-(pipeline, heaps, state) runs for diagnostics.
+        let mut pipe_runs = 0u64;
+        for (i, it) in batch.iter().enumerate() {
+            if i == 0
+                || it.pipeline != batch[i - 1].pipeline
+                || it.heaps != batch[i - 1].heaps
+                || (per_item_state && it.state != batch[i - 1].state)
+            {
+                pipe_runs += 1;
+            }
+        }
+
+        let try_add_bufs = |slots: &[(usize, u64)],
+                            ab: Option<&ID3D12Resource>,
+                            cb: Option<&ID3D12Resource>|
+         -> Option<Vec<(usize, u64)>> {
+            let mut out = slots.to_vec();
+            for b in [ab, cb].into_iter().flatten() {
+                let raw = b.as_raw() as usize;
+                if !out.iter().any(|&(r, _)| r == raw) {
+                    if out.len() >= MAX_MERGE_BUFS {
+                        return None;
+                    }
+                    // SAFETY: live buffer kept on `list`.
+                    out.push((raw, unsafe { b.GetGPUVirtualAddress() }));
+                }
+            }
+            Some(out)
+        };
+
+        let mut runs: Vec<MergeRun> = Vec::new();
+        for item in batch {
+            let Some(p) = crate::pipeline::host_pipeline(item.pipeline as This) else {
+                continue;
+            };
+            let Some(f) = &p.fallback else { continue };
+            let can_append = if let Some(last) = runs.last() {
+                let prev = last.items.last().unwrap();
+                let same_pipe = item.pipeline == last.pipeline
+                    && item.heaps == last.heaps
+                    && (!per_item_state || item.state == last.state);
+                let fits_rec = (last.total_records + item.records) as usize <= MAX_MERGE_RECORDS;
+                let fits_dir =
+                    last.direct_groups_sum + item.direct_groups.unwrap_or(0) <= item.regions.capacity;
+                if same_pipe && fits_rec && fits_dir {
+                    let same_gfx = item.graphics == prev.graphics;
+                    let roots_ok = same_gfx
+                        || (mode >= 2
+                            && can_merge_ud_pipeline(p, f)
+                            && same_non_ud_roots(p, &prev.graphics, &item.graphics));
+                    if roots_ok {
+                        try_add_bufs(
+                            &last.buf_slots,
+                            item.args_buf.as_ref(),
+                            item.count_buf.as_ref(),
+                        )
+                        .map(|slots| (same_gfx, slots))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((same_gfx, new_slots)) = can_append {
+                let last = runs.last_mut().unwrap();
+                last.total_records += item.records;
+                last.direct_groups_sum += item.direct_groups.unwrap_or(0);
+                if !same_gfx {
+                    last.all_same_roots = false;
+                }
+                last.buf_slots = new_slots;
+                last.items.push(item);
+            } else {
+                let slots = try_add_bufs(
+                    &[],
+                    item.args_buf.as_ref(),
+                    item.count_buf.as_ref(),
+                )
+                .unwrap_or_default();
+                runs.push(MergeRun {
+                    pipeline: item.pipeline,
+                    heaps: item.heaps,
+                    state: item.state.clone(),
+                    regions: item.regions,
+                    index_bytes: item.index_bytes,
+                    total_records: item.records,
+                    direct_groups_sum: item.direct_groups.unwrap_or(0),
+                    all_same_roots: true,
+                    cs_ud_dwords: 0,
+                    gfx_ud_dwords: 0,
+                    draws_off: 0,
+                    commands_len: 0,
+                    buf_slots: slots,
+                    items: vec![item],
+                    data: None,
+                    commands: None,
+                    meta_ptr: 0,
+                });
+            }
+        }
+
+        let merged_eis = runs.len() as u64;
+        EI_MERGE_BOX[0].fetch_add(total_calls, Ordering::Relaxed);
+        EI_MERGE_BOX[1].fetch_add(merged_eis, Ordering::Relaxed);
+        EI_MERGE_BOX[2].fetch_add(pipe_runs, Ordering::Relaxed);
+        EI_MERGE_LOG[0].fetch_add(total_calls, Ordering::Relaxed);
+        EI_MERGE_LOG[1].fetch_add(merged_eis, Ordering::Relaxed);
+        EI_MERGE_LOG[2].fetch_add(pipe_runs, Ordering::Relaxed);
+        EI_MERGE_LOG[3].fetch_add(direct_calls, Ordering::Relaxed);
+
+        for run in &mut runs {
+            if !run.all_same_roots
+                && let Some(p) = crate::pipeline::host_pipeline(run.pipeline as This)
+            {
+                run.cs_ud_dwords = p.stages.first().and_then(|s| s.user_data).map_or(0, |(_, d)| d);
+                run.gfx_ud_dwords = p.stages.get(1).and_then(|s| s.user_data).map_or(0, |(_, d)| d);
+            }
+            let cs_stride = run.cs_ud_dwords * 4 + COMPUTE_STRIDE;
+            let gfx_stride = run.gfx_ud_dwords * 4 + DRAW_INDEXED_STRIDE;
+            run.draws_off = (run.total_records * cs_stride).next_multiple_of(256);
+            run.commands_len = u64::from(run.draws_off + run.total_records * gfx_stride);
+        }
+
+        // Allocate one Data + one Commands scratch region per MergeRun, flushing
+        // earlier runs in a sub-batch if the pool chunk needs to wrap.
+        let mut sub_runs: Vec<MergeRun> = Vec::with_capacity(runs.len());
+        for mut run in runs {
+            let allow_wrap = sub_runs.is_empty();
+            #[cfg(feature = "diagnostics")]
+            let t0 = std::time::Instant::now();
+            let first_try = list
+                .mesh_scratch_batch(run.regions.bytes, ScratchPool::Data, 32 << 20, allow_wrap)
+                .and_then(|d| {
+                    let c = if allow_wrap {
+                        list.mesh_scratch(run.commands_len, ScratchPool::Commands)
+                    } else {
+                        list.mesh_scratch_no_wrap(run.commands_len, ScratchPool::Commands)
+                    };
+                    c.map(|c| (d, c))
+                });
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::MeshScratch, t0);
+
+            let pair = match first_try {
+                Some(pair) => Some(pair),
+                None if !sub_runs.is_empty() => {
+                    self.execute_merged_subbatch(list, convert_m, &mut sub_runs);
+                    sub_runs.clear();
+                    #[cfg(feature = "diagnostics")]
+                    let t1 = std::time::Instant::now();
+                    let retry = list
+                        .mesh_scratch_batch(run.regions.bytes, ScratchPool::Data, 32 << 20, true)
+                        .and_then(|d| {
+                            list.mesh_scratch(run.commands_len, ScratchPool::Commands)
+                                .map(|c| (d, c))
+                        });
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::indirect_step(crate::copystat::IndirectStep::MeshScratch, t1);
+                    retry
+                }
+                None => None,
+            };
+            let Some((data, commands)) = pair else {
+                continue;
+            };
+            list.keep(&data.buffer);
+            list.keep(&commands.buffer);
+            run.data = Some(data);
+            run.commands = Some(commands);
+            sub_runs.push(run);
+        }
+        if !sub_runs.is_empty() {
+            self.execute_merged_subbatch(list, convert_m, &mut sub_runs);
+        }
+    }
+
+    fn execute_merged_subbatch(
+        &mut self,
+        list: &HostList,
+        convert_m: &crate::mesh_indirect::Convert,
+        runs: &mut [MergeRun],
+    ) {
+        #[cfg(feature = "diagnostics")]
+        let t_p1 = std::time::Instant::now();
+        let do_clamp = crate::indirect::clamp_enabled();
+        let l = &list.list;
+        let read =
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        let (common, uav, argument) = (
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        );
+        let mut first_seen: Vec<usize> = Vec::new();
+        let mut init_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(1 + runs.len() * 2);
+        init_barriers.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        });
+        let mut cmd_bufs: Vec<usize> = Vec::new();
+        let mut cmd_idx: Vec<usize> = Vec::new();
+        let mut data_bufs: Vec<usize> = Vec::new();
+        let mut data_idx: Vec<usize> = Vec::new();
+        for (i, run) in runs.iter().enumerate() {
+            let (Some(d), Some(c)) = (&run.data, &run.commands) else {
+                continue;
+            };
+            let dp = d.buffer.as_raw() as usize;
+            if d.first && !first_seen.contains(&dp) {
+                first_seen.push(dp);
+                init_barriers.push(transition(&d.buffer, common, uav));
+            }
+            if !data_bufs.contains(&dp) {
+                data_bufs.push(dp);
+                data_idx.push(i);
+            }
+            let cp = c.buffer.as_raw() as usize;
+            if c.first && !first_seen.contains(&cp) {
+                first_seen.push(cp);
+                init_barriers.push(transition(&c.buffer, common, uav));
+            }
+            if !cmd_bufs.contains(&cp) {
+                cmd_bufs.push(cp);
+                cmd_idx.push(i);
+            }
+        }
+        // SAFETY: an open list and live buffers kept on `list`.
+        unsafe { l.ResourceBarrier(&init_barriers) };
+
+        // Phase 1: one `ConvertMerge` dispatch per MergeRun.
+        let budget = list.budget();
+        let mut first_bind = true;
+        for run in runs.iter_mut() {
+            let Some(p) = crate::pipeline::host_pipeline(run.pipeline as This) else {
+                continue;
+            };
+            let Some(f) = &p.fallback else { continue };
+            let (Some(d), Some(c)) = (&run.data, &run.commands) else {
+                continue;
+            };
+            let meta_dwords =
+                (run.total_records * (4 + run.cs_ud_dwords + run.gfx_ud_dwords)) as usize;
+            let Some((meta_gpu, meta_raw)) = list.scratch((meta_dwords * 4) as u64) else {
+                continue;
+            };
+            run.meta_ptr = meta_raw as usize;
+            // Write the 4-dword per-record headers into mapped upload memory;
+            // Phase 2/3 fill `cs_ud`/`gfx_ud` slices (if any) before submission.
+            let mut cursor = 0usize;
+            for item in &run.items {
+                for rec_idx in 0..item.records {
+                    let hdr = if let Some(x) = item.direct_groups {
+                        [1u32, x, 0, 1]
+                    } else {
+                        let ab = item.args_buf.as_ref().unwrap();
+                        let a_raw = ab.as_raw() as usize;
+                        let a_slot = run
+                            .buf_slots
+                            .iter()
+                            .position(|&(r, _)| r == a_raw)
+                            .unwrap_or(0);
+                        let a_off = (item.args_gpu - run.buf_slots[a_slot].1) as u32
+                            + rec_idx * item.stride;
+                        let (counted_bit, c_slot, c_off) = match (&item.count_buf, item.count_gpu) {
+                            (Some(cb), Some(cg)) => {
+                                let c_raw = cb.as_raw() as usize;
+                                let s = run
+                                    .buf_slots
+                                    .iter()
+                                    .position(|&(r, _)| r == c_raw)
+                                    .unwrap_or(0);
+                                (2u32, s as u32, (cg - run.buf_slots[s].1) as u32)
+                            }
+                            _ => (0u32, 0u32, 0u32),
+                        };
+                        let clamp_bits = if do_clamp {
+                            4u32 | (u32::from(item.stride >= 8) << 3)
+                                | (u32::from(item.stride >= 12) << 4)
+                        } else {
+                            0u32
+                        };
+                        let flags = counted_bit
+                            | clamp_bits
+                            | ((a_slot as u32) << 8)
+                            | (c_slot << 16)
+                            | (rec_idx << 24);
+                        [flags, a_off, c_off, item.records]
+                    };
+                    // SAFETY: `meta_raw` has `meta_dwords` u32s in mapped upload memory.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            hdr.as_ptr(),
+                            (meta_raw as *mut u32).add(cursor * 4),
+                            4,
+                        );
+                    }
+                    cursor += 1;
+                }
+            }
+            // SAFETY: live scratch buffers.
+            let (base, commands_gpu) = unsafe {
+                (
+                    d.buffer.GetGPUVirtualAddress() + d.offset,
+                    c.buffer.GetGPUVirtualAddress() + c.offset,
+                )
+            };
+            let plan = crate::mesh_indirect::plan_merge(
+                run.total_records,
+                &f.layout,
+                &run.regions,
+                base,
+                run.draws_off,
+                run.cs_ud_dwords,
+                run.gfx_ud_dwords,
+            );
+            let buf_gpus: Vec<u64> = run.buf_slots.iter().map(|&(_, g)| g).collect();
+            crate::mesh_indirect::record_merge(
+                l,
+                convert_m,
+                &plan,
+                meta_gpu,
+                commands_gpu,
+                budget,
+                &buf_gpus,
+                first_bind,
+            );
+            first_bind = false;
+        }
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+
+        // Barrier A: unique command buffers UAV -> INDIRECT_ARGUMENT.
+        let cmd_to_arg: Vec<_> = cmd_idx
+            .iter()
+            .filter_map(|&i| runs[i].commands.as_ref().map(|c| transition(&c.buffer, uav, argument)))
+            .collect();
+        // SAFETY: an open list and live buffers.
+        unsafe { l.ResourceBarrier(&cmd_to_arg) };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP1, t_p1);
+
+        let saved_pipeline = self.pipeline;
+        let saved_heaps = self.heaps;
+        let saved_graphics = std::mem::take(&mut self.graphics);
+
+        // Phase 2: one compute `ExecuteIndirect` per MergeRun.
+        let mut ran = vec![false; runs.len()];
+        for (idx, run) in runs.iter_mut().enumerate() {
+            if run.meta_ptr == 0 {
+                continue;
+            }
+            let Some(p) = crate::pipeline::host_pipeline(run.pipeline as This) else {
+                continue;
+            };
+            let Some(f) = &p.fallback else { continue };
+            let Some(signatures) = &f.signatures else { continue };
+            let Some(c) = &run.commands else { continue };
+
+            self.pipeline = run.pipeline;
+            self.heaps = run.heaps;
+            std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+            #[cfg(feature = "diagnostics")]
+            let t_p2b = std::time::Instant::now();
+            let bound = self.bind_as(list, p, &f.compute, &p.stages[..1], false, true);
+            std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+
+            if bound && !run.all_same_roots && run.cs_ud_dwords > 0 {
+                let cs_base_words = (run.total_records * 4) as usize;
+                let mut rec_at = 0usize;
+                for item in &mut run.items {
+                    std::mem::swap(&mut self.graphics, &mut item.graphics);
+                    let resolved = self.resolve_stage_user_data(
+                        list,
+                        p,
+                        &f.compute,
+                        &p.stages[0],
+                        run.cs_ud_dwords,
+                        true,
+                    );
+                    std::mem::swap(&mut self.graphics, &mut item.graphics);
+                    for _ in 0..item.records {
+                        // SAFETY: mapped upload buffer `run.meta_ptr` sized for `meta_dwords`.
+                        unsafe {
+                            let dst = (run.meta_ptr as *mut u32)
+                                .add(cs_base_words + rec_at * run.cs_ud_dwords as usize);
+                            match &resolved {
+                                Some(vals) => {
+                                    std::ptr::copy_nonoverlapping(
+                                        vals.as_ptr(),
+                                        dst,
+                                        run.cs_ud_dwords as usize,
+                                    );
+                                }
+                                None => {
+                                    std::ptr::write_bytes(dst, 0, run.cs_ud_dwords as usize);
+                                    let hdr_flags = (run.meta_ptr as *mut u32).add(rec_at * 4);
+                                    *hdr_flags |= 32u32;
+                                }
+                            }
+                        }
+                        rec_at += 1;
+                    }
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP2Bind, t_p2b);
+
+            if bound {
+                let sig = if !run.all_same_roots && run.cs_ud_dwords > 0 {
+                    signatures.compute_ud.as_ref().map(|(s, _)| s)
+                } else {
+                    Some(&signatures.compute)
+                };
+                if let Some(sig) = sig {
+                    #[cfg(feature = "diagnostics")]
+                    let t_p2e = std::time::Instant::now();
+                    std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| {
+                        self.op_text(
+                            format!("indirect mesh {} as compute", run.total_records),
+                            false,
+                        )
+                    });
+                    std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                    // SAFETY: an open list with compute pass bound and commands in INDIRECT_ARGUMENT.
+                    unsafe {
+                        l.ExecuteIndirect(
+                            sig,
+                            run.total_records,
+                            &c.buffer,
+                            c.offset,
+                            None,
+                            0,
+                        );
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::indirect_step(
+                        crate::copystat::IndirectStep::BatchP2Exec,
+                        t_p2e,
+                    );
+                    ran[idx] = true;
+                }
+            }
+        }
+
+        // Barrier B: unique data buffers UAV -> READ.
+        let data_to_read: Vec<_> = data_idx
+            .iter()
+            .filter_map(|&i| runs[i].data.as_ref().map(|d| transition(&d.buffer, uav, read)))
+            .collect();
+        // SAFETY: an open list and live buffers.
+        unsafe { l.ResourceBarrier(&data_to_read) };
+
+        // Phase 3: one graphics draw `ExecuteIndirect` per MergeRun, with `t0`-`t2`
+        // and `IASetIndexBuffer` bound once for the run (`BaseVertexLocation` shifts `t0`).
+        let mut set_topo = false;
+        let per_item_state = batch_state();
+        let mut applied: Option<ItemState> = None;
+        for (idx, run) in runs.iter_mut().enumerate() {
+            if !ran[idx] {
+                continue;
+            }
+            let Some(p) = crate::pipeline::host_pipeline(run.pipeline as This) else {
+                continue;
+            };
+            let Some(f) = &p.fallback else { continue };
+            let Some(signatures) = &f.signatures else { continue };
+            let (Some(d), Some(c)) = (&run.data, &run.commands) else {
+                continue;
+            };
+            if per_item_state {
+                run.state.apply(l, applied.as_ref());
+                applied = Some(run.state.clone());
+            }
+            self.pipeline = run.pipeline;
+            self.heaps = run.heaps;
+            std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+            #[cfg(feature = "diagnostics")]
+            let t_p3p = std::time::Instant::now();
+            let prepared = self.prepare_for(list, false, true);
+            std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+
+            if prepared && !run.all_same_roots && run.gfx_ud_dwords > 0 && p.stages.len() > 1 {
+                let gfx_base_words = (run.total_records * (4 + run.cs_ud_dwords)) as usize;
+                let mut rec_at = 0usize;
+                for item in &mut run.items {
+                    std::mem::swap(&mut self.graphics, &mut item.graphics);
+                    let resolved = self.resolve_stage_user_data(
+                        list,
+                        p,
+                        &p.pso,
+                        &p.stages[1],
+                        run.gfx_ud_dwords,
+                        false,
+                    );
+                    std::mem::swap(&mut self.graphics, &mut item.graphics);
+                    for _ in 0..item.records {
+                        // SAFETY: mapped upload buffer `run.meta_ptr` sized for `meta_dwords`.
+                        unsafe {
+                            let dst = (run.meta_ptr as *mut u32)
+                                .add(gfx_base_words + rec_at * run.gfx_ud_dwords as usize);
+                            match &resolved {
+                                Some(vals) => {
+                                    std::ptr::copy_nonoverlapping(
+                                        vals.as_ptr(),
+                                        dst,
+                                        run.gfx_ud_dwords as usize,
+                                    );
+                                }
+                                None => {
+                                    std::ptr::write_bytes(dst, 0, run.gfx_ud_dwords as usize);
+                                    let hdr_flags = (run.meta_ptr as *mut u32).add(rec_at * 4);
+                                    *hdr_flags |= 32u32;
+                                }
+                            }
+                        }
+                        rec_at += 1;
+                    }
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::indirect_step(crate::copystat::IndirectStep::BatchP3Prep, t_p3p);
+
+            if prepared {
+                let sig = if !run.all_same_roots && run.gfx_ud_dwords > 0 {
+                    signatures.draw_ud.as_ref().map(|(s, _)| s)
+                } else {
+                    signatures.draw_merged.as_ref()
+                };
+                if let Some(sig) = sig {
+                    #[cfg(feature = "diagnostics")]
+                    let t_p3e = std::time::Instant::now();
+                    // SAFETY: live scratch buffer.
+                    let base = unsafe { d.buffer.GetGPUVirtualAddress() } + d.offset;
+                    // SAFETY: an open list with the draw bound.
+                    unsafe {
+                        for (param, at) in f
+                            .inputs
+                            .into_iter()
+                            .zip([0, run.regions.indices, run.regions.prims])
+                        {
+                            l.SetGraphicsRootShaderResourceView(param, base + at);
+                        }
+                        if !set_topo {
+                            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                            set_topo = true;
+                        }
+                        l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                            BufferLocation: base + run.regions.indices,
+                            SizeInBytes: run.index_bytes,
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                        }));
+                        std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                        #[cfg(feature = "diagnostics")]
+                        list.note_op(|| {
+                            self.op_text(format!("indirect mesh {} drawn", run.total_records), false)
+                        });
+                        std::mem::swap(&mut self.graphics, &mut run.items[0].graphics);
+                        l.ExecuteIndirect(
+                            sig,
+                            run.total_records,
+                            &c.buffer,
+                            c.offset + u64::from(run.draws_off),
+                            None,
+                            0,
+                        );
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::indirect_step(
+                        crate::copystat::IndirectStep::BatchP3Exec,
+                        t_p3e,
+                    );
+                }
+            }
+        }
+
+        if let Some(was) = &applied {
+            ItemState::of(&self.fixed).apply(l, Some(was));
+        }
+        self.pipeline = saved_pipeline;
+        self.heaps = saved_heaps;
+        self.graphics = saved_graphics;
+        if set_topo {
+            self.set_topology_raw(list, self.topology);
+        }
+
+        // Barrier C: restore unique data (READ->UAV) and command (ARGUMENT->UAV) buffers.
+        let mut restore: Vec<D3D12_RESOURCE_BARRIER> =
+            Vec::with_capacity(data_idx.len() + cmd_idx.len());
+        for &i in &data_idx {
+            if let Some(d) = &runs[i].data {
+                restore.push(transition(&d.buffer, read, uav));
+            }
+        }
+        for &i in &cmd_idx {
+            if let Some(c) = &runs[i].commands {
+                restore.push(transition(&c.buffer, argument, uav));
+            }
+        }
+        // SAFETY: an open list and live buffers.
+        unsafe { l.ResourceBarrier(&restore) };
+    }
+
+    /// Resolves `stage`'s `tables()` + `user_data` dwords for `self.graphics`
+    /// without rebinding the PSO/root signature (unless a depth-twin copy ran).
+    fn resolve_stage_user_data(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pso: &ID3D12PipelineState,
+        stage: &crate::pipeline::host::Stage,
+        dwords: u32,
+        compute: bool,
+    ) -> Option<Vec<u32>> {
+        let _writer = list.writer_uses_memory(stage.memory.is_some());
+        let t = stage.translated();
+        self.table_failed = false;
+        let made = self.tables(list, &t.used, false);
+        if list.take_rebind() {
+            let root = p.root.as_raw() as usize;
+            // SAFETY: an open list, live root signature and PSO.
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootSignature(&p.root);
+                }
+                list.list.SetPipelineState(pso);
+            }
+            self.host_pipeline = pso.as_raw() as usize;
+            self.host_roots[1] = if compute { root } else { 0 };
+        }
+        if self.table_failed {
+            return None;
+        }
+        let mut values = vec![0u32; dwords as usize];
+        let mut roots = Vec::new();
+        for u in &t.host.user_data {
+            if u.root == RootType::Descriptor
+                && u.dword == 0
+                && let Some(Root::View(address)) = self.graphics.get(usize::from(u.slot))
+                && let Some(shadow) = crate::shadow::find(*address, 1)
+            {
+                let uav = t.used.iter().any(|r| {
+                    r.slot == u.slot
+                        && r.root == RootType::Descriptor
+                        && r.kind == ResourceType::Uav
+                });
+                roots.push((*address, uav.then_some(shadow)));
+            }
+            let fresh = made
+                .iter()
+                .find(|m| m.0 == u.slot && u.root == RootType::Table);
+            values[u.index as usize] = match fresh {
+                Some(&(_, offset)) => offset,
+                None if u.dword == victory_shader::emit::ROOT_VIEW_OFFSET => {
+                    let root = self.graphics.get(usize::from(u.slot));
+                    let offset = match root {
+                        Some(&Root::View(address)) => crate::shadow::find(address, 1)
+                            .and_then(|s| u32::try_from(s.offset(address)).ok()),
+                        _ => None,
+                    };
+                    match offset {
+                        Some(offset) => offset,
+                        None => {
+                            note_missing_root_view(&p.name, u.slot, root, "offset");
+                            if root_view_lenient() {
+                                0
+                            } else {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                None if is_root_view(u) => {
+                    let uav = u.dword == victory_shader::emit::ROOT_UAV_VIEW;
+                    match self.root_view(list, false, u.slot, uav, &p.name) {
+                        Some((slot, _)) => slot,
+                        None => return None,
+                    }
+                }
+                None => self.user_value(false, u.slot, u.root, u.dword),
+            };
+        }
+        if stage.memory.is_some() {
+            for (address, shadow) in &roots {
+                if let (Some(shadow), Some((_, map))) = (shadow, &self.memory) {
+                    let len = shadow.left(*address).min(1 << 20);
+                    shadow.refresh(list, *address, len);
+                    shadow.gpu_writes(list, *address, len, false);
+                    map.precise(*address, len);
+                }
+            }
+        }
+        Some(values)
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        self.flush_mesh_batch(list);
-        self.end_window(list);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if ei_merge_mode() > 0
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+        {
+            if !mesh_allowed(p) {
+                return;
+            }
+            if let Some(f) = &p.fallback {
+                if x == 0 {
+                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let batch_max = mesh_batch_max();
+                if batch_max > 0
+                    && let Some(ran) = self.enqueue_direct_mesh_fallback(list, f, x, batch_max)
+                {
+                    if ran {
+                        DRAWN.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return;
+                }
+            }
+        }
+        self.flush_mesh_batch(list);
+        self.end_window(list);
         if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
             && !mesh_allowed(p)
         {
@@ -2840,9 +3828,16 @@ impl State {
             && let Some(f) = &host_p.fallback
         {
             let count_gpu = counter.as_ref().map(|(s, at)| s.gpu(*at));
-            if let Some(ran) =
-                self.enqueue_mesh_fallback(list, f, (args.gpu(arguments), stride, max), count_gpu, batch_max)
-            {
+            let count_buf = counter.as_ref().map(|(s, _)| &s.buffer);
+            if let Some(ran) = self.enqueue_mesh_fallback(
+                list,
+                f,
+                &args.buffer,
+                (args.gpu(arguments), stride, max),
+                count_buf,
+                count_gpu,
+                batch_max,
+            ) {
                 if ran {
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                 }

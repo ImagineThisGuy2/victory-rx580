@@ -51,6 +51,13 @@ pub(crate) fn bytes() -> u64 {
 /// Bytes per compute command: three root UAV addresses, a dispatch, and
 /// padding to keep addresses 8-byte aligned.
 pub(crate) const COMPUTE_STRIDE: u32 = 40;
+/// Bytes per merged indexed draw command (`D3D12_DRAW_INDEXED_ARGUMENTS` only;
+/// `t0` stays bound at the run's base and `BaseVertexLocation` shifts indices).
+pub(crate) const DRAW_INDEXED_STRIDE: u32 = 20;
+/// Max indirect/direct mesh records merged into one `ConvertMerge` + `ExecuteIndirect` run.
+pub(crate) const MAX_MERGE_RECORDS: usize = 64;
+/// Max distinct `ID3D12Resource` buffers (`args`/`count`) bound in one `ConvertMerge` run.
+pub(crate) const MAX_MERGE_BUFS: usize = 6;
 /// Bytes per draw command: a root SRV address and an indexed draw (padded)
 /// or an unindexed one.
 pub(crate) const fn draw_stride(expanded: bool) -> u32 {
@@ -140,6 +147,161 @@ void main() {
 }
 "#;
 
+const SOURCE_MERGE: &str = r#"
+#define RS_MERGE "RootConstants(num32BitConstants=16, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7)"
+cbuffer MergePlan : register(b0) {
+    uint total_records; uint capacity; uint vertex_bytes; uint max_vertices;
+    uint primitives; uint prim_bytes; uint vertices_lo; uint vertices_hi;
+    uint indices_lo; uint indices_hi; uint prims_lo; uint prims_hi;
+    uint draws_offset; uint flags; uint cs_ud_dwords; uint gfx_ud_dwords;
+};
+ByteAddressBuffer meta : register(t0);
+RWByteAddressBuffer commands : register(u0);
+RWByteAddressBuffer budget : register(u1);
+RWByteAddressBuffer buf0 : register(u2);
+RWByteAddressBuffer buf1 : register(u3);
+RWByteAddressBuffer buf2 : register(u4);
+RWByteAddressBuffer buf3 : register(u5);
+RWByteAddressBuffer buf4 : register(u6);
+RWByteAddressBuffer buf5 : register(u7);
+static const uint BUDGET = 1u << 27;
+
+uint load_buf(uint slot, uint off) {
+    [branch] switch (slot) {
+        case 0u: return buf0.Load(off);
+        case 1u: return buf1.Load(off);
+        case 2u: return buf2.Load(off);
+        case 3u: return buf3.Load(off);
+        case 4u: return buf4.Load(off);
+        default: return buf5.Load(off);
+    }
+}
+
+uint2 at(uint2 base, uint offset) {
+    uint lo = base.x + offset;
+    return uint2(lo, base.y + (lo < base.x ? 1u : 0u));
+}
+
+groupshared uint gs_g[64];
+groupshared uint gs_charge[64];
+groupshared uint gs_used[64];
+
+[RootSignature(RS_MERGE)]
+[numthreads(64, 1, 1)]
+void main(uint tid : SV_GroupIndex) {
+    uint g = 0u;
+    uint charge = 0u;
+    if (tid < total_records) {
+        uint4 m = meta.Load4(tid * 16u);
+        uint rec_flags = m.x;
+        if ((rec_flags & 32u) == 0u) {
+            if ((rec_flags & 1u) != 0u) {
+                g = m.y;
+            } else {
+                uint args_slot = (rec_flags >> 8u) & 0xffu;
+                uint count_slot = (rec_flags >> 16u) & 0xffu;
+                uint rec_idx = rec_flags >> 24u;
+                bool active = true;
+                if ((rec_flags & 2u) != 0u) {
+                    uint n = min(load_buf(count_slot, m.z), m.w);
+                    active = rec_idx < n;
+                }
+                if (active) {
+                    g = load_buf(args_slot, m.y);
+                    if ((rec_flags & 4u) != 0u) {
+                        uint gy = (rec_flags & 8u) != 0u ? load_buf(args_slot, m.y + 4u) : 1u;
+                        uint gz = (rec_flags & 16u) != 0u ? load_buf(args_slot, m.y + 8u) : 1u;
+                        if (g > 65535u || gy == 0u || gz == 0u) {
+                            g = 0u;
+                        } else {
+                            charge = 1u;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    gs_g[tid] = g;
+    gs_charge[tid] = charge;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid == 0u) {
+        uint has_budget = flags & 1u;
+        uint used = 0u;
+        uint cap_refused = 0u;
+        uint budget_refused = 0u;
+        uint biggest = 0u;
+        for (uint i = 0u; i < total_records; i++) {
+            uint gi = gs_g[i];
+            if (has_budget != 0u && gs_charge[i] != 0u && gi > 0u) {
+                uint cost = gi * 128u;
+                biggest = max(biggest, cost);
+                uint prev = 0u;
+                budget.InterlockedAdd(0, cost, prev);
+                if (prev >= BUDGET || cost > BUDGET - prev) {
+                    budget_refused += 1u;
+                    gi = 0u;
+                }
+            }
+            if (gi > capacity - used) {
+                if (gi > 0u) {
+                    cap_refused += 1u;
+                }
+                gi = 0u;
+            }
+            gs_used[i] = used;
+            gs_g[i] = gi;
+            used += gi;
+        }
+        if (has_budget != 0u) {
+            uint told;
+            if (cap_refused > 0u) {
+                budget.InterlockedAdd(20, cap_refused, told);
+            }
+            if (budget_refused > 0u) {
+                budget.InterlockedAdd(12, budget_refused, told);
+            }
+            if (biggest >= (1u << 22)) {
+                budget.InterlockedMax(16, biggest, told);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid < total_records) {
+        uint used = gs_used[tid];
+        uint gi = gs_g[tid];
+        uint2 vbase = uint2(vertices_lo, vertices_hi);
+        uint2 ibase = uint2(indices_lo, indices_hi);
+        uint2 pbase = uint2(prims_lo, prims_hi);
+
+        uint cs_stride = cs_ud_dwords * 4u + 40u;
+        uint c = tid * cs_stride;
+        uint cs_meta_base = (total_records * 4u + tid * cs_ud_dwords) * 4u;
+        for (uint k = 0u; k < cs_ud_dwords; k += 4u) {
+            commands.Store4(c + k * 4u, meta.Load4(cs_meta_base + k * 4u));
+        }
+        uint cu = c + cs_ud_dwords * 4u;
+        commands.Store2(cu, at(vbase, used * vertex_bytes));
+        commands.Store2(cu + 8u, at(ibase, used * primitives * 12u));
+        commands.Store2(cu + 16u, at(pbase, used * prim_bytes));
+        commands.Store3(cu + 24u, uint3(gi, 1u, 1u));
+
+        uint gfx_stride = gfx_ud_dwords * 4u + 20u;
+        uint d = draws_offset + tid * gfx_stride;
+        uint gfx_meta_base = (total_records * (4u + cs_ud_dwords) + tid * gfx_ud_dwords) * 4u;
+        for (uint j = 0u; j < gfx_ud_dwords; j += 4u) {
+            commands.Store4(d + j * 4u, meta.Load4(gfx_meta_base + j * 4u));
+        }
+        uint dd = d + gfx_ud_dwords * 4u;
+        uint first_idx = used * primitives * 3u;
+        uint base_vtx = used * max_vertices;
+        commands.Store4(dd, uint4(primitives * 3u * gi, 1u, first_idx, base_vtx));
+        commands.Store(dd + 16u, 0u);
+    }
+}
+"#;
+
 pub(crate) struct Convert {
     pub(crate) root: ID3D12RootSignature,
     pub(crate) pso: ID3D12PipelineState,
@@ -167,15 +329,40 @@ pub(crate) fn convert() -> Option<&'static Convert> {
         .as_ref()
 }
 
+/// The merged-run conversion pass (`ei_merge`) on the host device, made once.
+pub(crate) fn convert_merge() -> Option<&'static Convert> {
+    static CONVERT_MERGE: std::sync::OnceLock<Option<Convert>> = std::sync::OnceLock::new();
+    CONVERT_MERGE
+        .get_or_init(|| {
+            let device = &crate::host::host()?.device;
+            match make_source(device, SOURCE_MERGE, s!("mesh_indirect_merge")) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no merged mesh fallback argument pass: ei_merge falls back");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 fn make(device: &ID3D12Device) -> windows::core::Result<Convert> {
+    make_source(device, SOURCE, s!("mesh_indirect"))
+}
+
+fn make_source(
+    device: &ID3D12Device,
+    src: &str,
+    source_name: windows::core::PCSTR,
+) -> windows::core::Result<Convert> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("mesh_indirect"),
+            src.as_ptr().cast(),
+            src.len(),
+            source_name,
             None,
             None,
             s!("main"),
@@ -226,14 +413,23 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Convert> {
 pub(crate) struct Signatures {
     pub(crate) compute: ID3D12CommandSignature,
     pub(crate) draw: ID3D12CommandSignature,
+    /// Indexed draw without root changes (`BaseVertexLocation` shifts `t0`), stride 20.
+    pub(crate) draw_merged: Option<ID3D12CommandSignature>,
+    /// Compute command signature with per-command Stage-0 `user_data` constants + `u0..u2` + `Dispatch`.
+    pub(crate) compute_ud: Option<(ID3D12CommandSignature, u32)>,
+    /// Indexed draw command signature with per-command Stage-1 `user_data` constants + `DrawIndexed`.
+    pub(crate) draw_ud: Option<(ID3D12CommandSignature, u32)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn signatures(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     outputs: [u32; 3],
     vertices: u32,
     expanded: bool,
+    ms_user_data: Option<(u32, u32)>,
+    ps_user_data: Option<(u32, u32)>,
 ) -> windows::core::Result<Signatures> {
     let uav = |index| D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
@@ -242,6 +438,16 @@ pub(crate) fn signatures(
                 RootParameterIndex: index,
             },
         },
+    };
+    let constant = |param: u32, dwords: u32| {
+        let mut c = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            ..Default::default()
+        };
+        c.Anonymous.Constant.RootParameterIndex = param;
+        c.Anonymous.Constant.DestOffsetIn32BitValues = 0;
+        c.Anonymous.Constant.Num32BitValuesToSet = dwords;
+        c
     };
     let plain = |kind| D3D12_INDIRECT_ARGUMENT_DESC {
         Type: kind,
@@ -268,7 +474,7 @@ pub(crate) fn signatures(
             D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
         }),
     ];
-    let make = |args: &[D3D12_INDIRECT_ARGUMENT_DESC], stride| {
+    let make = |args: &[D3D12_INDIRECT_ARGUMENT_DESC], stride, with_root: bool| {
         let desc = D3D12_COMMAND_SIGNATURE_DESC {
             ByteStride: stride,
             NumArgumentDescs: args.len() as u32,
@@ -276,13 +482,60 @@ pub(crate) fn signatures(
             NodeMask: 0,
         };
         let mut signature: Option<ID3D12CommandSignature> = None;
-        // SAFETY: the description points at live arguments.
-        unsafe { device.CreateCommandSignature(&desc, root, &mut signature)? };
+        // SAFETY: the description points at live arguments; rootless signatures
+        // (DRAW_INDEXED alone) pass None as D3D12 requires.
+        unsafe {
+            if with_root {
+                device.CreateCommandSignature(&desc, root, &mut signature)?;
+            } else {
+                device.CreateCommandSignature(&desc, None, &mut signature)?;
+            }
+        }
         signature.ok_or_else(windows::core::Error::empty)
     };
+    let draw_merged = (!expanded)
+        .then(|| {
+            make(
+                &[plain(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)],
+                DRAW_INDEXED_STRIDE,
+                false,
+            )
+            .ok()
+        })
+        .flatten();
+    let compute_ud = (!expanded)
+        .then(|| {
+            let (param, dwords) = ms_user_data.filter(|&(_, d)| d > 0)?;
+            let args = [
+                constant(param, dwords),
+                uav(outputs[0]),
+                uav(outputs[1]),
+                uav(outputs[2]),
+                plain(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH),
+            ];
+            make(&args, dwords * 4 + COMPUTE_STRIDE, true)
+                .ok()
+                .map(|s| (s, dwords))
+        })
+        .flatten();
+    let draw_ud = (!expanded)
+        .then(|| {
+            let (param, dwords) = ps_user_data.filter(|&(_, d)| d > 0)?;
+            let args = [
+                constant(param, dwords),
+                plain(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED),
+            ];
+            make(&args, dwords * 4 + DRAW_INDEXED_STRIDE, true)
+                .ok()
+                .map(|s| (s, dwords))
+        })
+        .flatten();
     Ok(Signatures {
-        compute: make(&compute, COMPUTE_STRIDE)?,
-        draw: make(&draw, draw_stride(expanded))?,
+        compute: make(&compute, COMPUTE_STRIDE, true)?,
+        draw: make(&draw, draw_stride(expanded), true)?,
+        draw_merged,
+        compute_ud,
+        draw_ud,
     })
 }
 
@@ -401,6 +654,76 @@ pub(crate) fn record_with(
         list.SetComputeRootUnorderedAccessView(2, count.unwrap_or(args));
         list.SetComputeRootUnorderedAccessView(3, commands);
         list.SetComputeRootUnorderedAccessView(4, budget.unwrap_or(commands));
+        list.Dispatch(1, 1, 1);
+    }
+}
+
+/// Root constants for [`record_merge`] (`MergePlan` in `SOURCE_MERGE`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_merge(
+    total_records: u32,
+    layout: &victory_shader::emit::MeshLayout,
+    regions: &Regions,
+    data: u64,
+    draws_offset: u32,
+    cs_ud_dwords: u32,
+    gfx_ud_dwords: u32,
+) -> [u32; 16] {
+    let split = |a: u64| [a as u32, (a >> 32) as u32];
+    let [v, _, p] = layout.bytes(1);
+    let [vl, vh] = split(data);
+    let [il, ih] = split(data + regions.indices);
+    let [pl, ph] = split(data + regions.prims);
+    [
+        total_records,
+        regions.capacity,
+        v as u32,
+        layout.max_vertices,
+        layout.max_primitives,
+        p as u32,
+        vl,
+        vh,
+        il,
+        ih,
+        pl,
+        ph,
+        draws_offset,
+        0,
+        cs_ud_dwords,
+        gfx_ud_dwords,
+    ]
+}
+
+/// Records one merged-run conversion dispatch (`[numthreads(64, 1, 1)]`)
+/// packing up to 64 indirect/direct records into `commands` with region-global
+/// `StartIndexLocation` and `BaseVertexLocation`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_merge(
+    list: &ID3D12GraphicsCommandList,
+    c: &Convert,
+    plan: &[u32; 16],
+    meta_gpu: u64,
+    commands_gpu: u64,
+    budget_gpu: Option<u64>,
+    buf_gpus: &[u64],
+    bind_pso: bool,
+) {
+    let mut constants = *plan;
+    constants[13] = u32::from(budget_gpu.is_some());
+    // SAFETY: an open list; our root signature and pipeline, and buffers kept alive on `list`.
+    unsafe {
+        if bind_pso {
+            list.SetComputeRootSignature(&c.root);
+            list.SetPipelineState(&c.pso);
+        }
+        list.SetComputeRoot32BitConstants(0, 16, constants.as_ptr().cast(), 0);
+        list.SetComputeRootShaderResourceView(1, meta_gpu);
+        list.SetComputeRootUnorderedAccessView(2, commands_gpu);
+        list.SetComputeRootUnorderedAccessView(3, budget_gpu.unwrap_or(commands_gpu));
+        for s in 0..MAX_MERGE_BUFS {
+            let addr = buf_gpus.get(s).copied().unwrap_or(commands_gpu);
+            list.SetComputeRootUnorderedAccessView(4 + s as u32, addr);
+        }
         list.Dispatch(1, 1, 1);
     }
 }
