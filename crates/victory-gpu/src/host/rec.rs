@@ -43,18 +43,41 @@ pub(crate) fn take_stats() -> (u64, u64) {
 }
 
 pub(crate) struct Rec {
-    list: ID3D12GraphicsCommandList,
+    list: std::cell::UnsafeCell<ID3D12GraphicsCommandList>,
     any: AtomicBool,
     held: Mutex<Held>,
 }
 
+// SAFETY: `swap_list` is only called on the single recording thread of a `HostList`
+// while no `Deref` reference is live; D3D12 command lists are free-threaded objects.
+unsafe impl Send for Rec {}
+// SAFETY: as above.
+unsafe impl Sync for Rec {}
+
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         Self {
-            list,
+            list: std::cell::UnsafeCell::new(list),
             any: AtomicBool::new(false),
             held: Mutex::new(Held(Vec::new())),
         }
+    }
+
+    /// Flushes any held barriers and replaces the active command list with `next`,
+    /// returning the previous (still open) command list.
+    ///
+    /// # Safety
+    /// Caller must be on the single recording thread of this `HostList` with no
+    /// live `&ID3D12GraphicsCommandList` borrow derived from `self`.
+    pub(crate) unsafe fn swap_list(
+        &self,
+        next: ID3D12GraphicsCommandList,
+    ) -> ID3D12GraphicsCommandList {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        // SAFETY: caller guarantees exclusive single-threaded access with no live borrow.
+        unsafe { std::mem::replace(&mut *self.list.get(), next) }
     }
 
     /// Records `barriers` immediately (when off) or appends them to the held
@@ -72,13 +95,13 @@ impl Rec {
                 self.flush();
             }
             // SAFETY: caller's contract.
-            unsafe { self.list.ResourceBarrier(barriers) };
+            unsafe { (*self.list.get()).ResourceBarrier(barriers) };
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if conflicts(&held.0, barriers) {
             // SAFETY: open list, live resources in `held`.
-            unsafe { self.list.ResourceBarrier(&held.0) };
+            unsafe { (*self.list.get()).ResourceBarrier(&held.0) };
             held.0.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
@@ -97,7 +120,7 @@ impl Rec {
             return;
         }
         // SAFETY: open list, live resources recorded in order.
-        unsafe { self.list.ResourceBarrier(&held.0) };
+        unsafe { (*self.list.get()).ResourceBarrier(&held.0) };
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
     }
@@ -112,7 +135,8 @@ impl Rec {
     /// Underlying command list without flushing held barriers (for `Reset` and
     /// closed-list DRED identity inspection).
     pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
-        &self.list
+        // SAFETY: no concurrent `swap_list` while resetting or inspecting closed lists.
+        unsafe { &*self.list.get() }
     }
 }
 
@@ -158,6 +182,7 @@ impl std::ops::Deref for Rec {
         if self.any.load(Relaxed) {
             self.flush();
         }
-        &self.list
+        // SAFETY: no concurrent `swap_list` while recording commands.
+        unsafe { &*self.list.get() }
     }
 }

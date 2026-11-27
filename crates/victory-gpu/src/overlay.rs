@@ -425,6 +425,21 @@ fn lines() -> Vec<Vec<(String, u32)>> {
             out.push(vec![("ei_merge: off".into(), GRAY)]);
         }
     }
+    {
+        let on = crate::live::async_mesh();
+        let (batches, overlapped) = crate::draw::take_async_mesh_box();
+        if on && crate::live::gpu_timing() {
+            out.push(vec![("async_mesh: paused while gpu_timing=1".into(), YELLOW)]);
+        } else if on || batches > 0 {
+            out.push(vec![
+                ("async_mesh: ".into(), CYAN),
+                (format!("{batches} batches "), GREEN),
+                (format!("({overlapped} overlapped)"), WHITE),
+            ]);
+        } else {
+            out.push(vec![("async_mesh: off".into(), GRAY)]);
+        }
+    }
     if crate::live::gpu_timing() {
         // The costliest GPU commands (kind + pipeline), from the last timing line.
         let (total, top) = crate::host::GPU_TOP.lock().unwrap_or_else(|e| e.into_inner()).clone();

@@ -1152,6 +1152,94 @@ struct Arguments {
     readable: bool,
 }
 
+/// One async-compute mesh-fallback batch split inside a [`HostList`] (`async_mesh`).
+pub(crate) struct AsyncStep {
+    /// Closed `DIRECT` command list holding work recorded before this async batch.
+    pub(crate) direct_before: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    /// Whether `direct_before` recorded any GPU buffer/UAV write, dispatch, or clear.
+    pub(crate) had_uav_write: bool,
+    /// Closed `COMPUTE` command list holding Phase 1 (`ConvertMerge`) + Phase 2 (`f.compute`).
+    pub(crate) compute: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    /// Scratch buffers `(resource, size)` dedicated to this async batch, returned on reset/drop.
+    pub(crate) bufs: Vec<(ID3D12Resource, u64)>,
+}
+
+struct PooledCmdList(ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+// SAFETY: D3D12 command allocators and closed command lists are free-threaded when idle.
+unsafe impl Send for PooledCmdList {}
+
+static ASYNC_DIRECT_POOL: Mutex<Vec<PooledCmdList>> = Mutex::new(Vec::new());
+static ASYNC_COMPUTE_POOL: Mutex<Vec<PooledCmdList>> = Mutex::new(Vec::new());
+const ASYNC_CMD_POOL_CAP: usize = 96;
+
+struct AsyncQueues {
+    compute_queue: ID3D12CommandQueue,
+    d2c_fence: ID3D12Fence,
+    d2c_val: std::sync::atomic::AtomicU64,
+    c2d_fence: ID3D12Fence,
+    c2d_val: std::sync::atomic::AtomicU64,
+}
+// SAFETY: D3D12 queues and fences are free-threaded.
+unsafe impl Send for AsyncQueues {}
+// SAFETY: as above.
+unsafe impl Sync for AsyncQueues {}
+
+/// Whether GPU command timing is currently active (live or env).
+pub(crate) fn timing_active() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        timing()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        false
+    }
+}
+
+/// Takes a power-of-two UAV buffer (`>= 64 KiB`) in `COMMON` state for an `async_mesh`
+/// sub-batch, reusing `MESH_SPARE` chunks when sharing is active.
+pub(crate) fn take_async_uav_buffer(len: u64) -> Option<(ID3D12Resource, u64)> {
+    let size = len.max(64 << 10).next_power_of_two();
+    if mesh_share()
+        && let Some(c) = MESH_SPARE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(size)
+    {
+        return Some((c.0, size));
+    }
+    let buffer = host()?.uav_buffer(size)?;
+    name(&buffer, || format!("async mesh scratch {size:#x}"));
+    MESH_SCRATCH_TOTAL.fetch_add(size, Ordering::Relaxed);
+    Some((buffer, size))
+}
+
+pub(crate) fn give_async_uav_buffers(bufs: Vec<(ID3D12Resource, u64)>) {
+    if bufs.is_empty() {
+        return;
+    }
+    if !mesh_share() {
+        let freed: u64 = bufs.iter().map(|(_, s)| *s).sum();
+        drop(bufs);
+        MESH_SCRATCH_TOTAL.fetch_sub(freed, Ordering::Relaxed);
+        return;
+    }
+    let most = mesh_spare_most();
+    let mut freed = 0u64;
+    let mut dropped = Vec::new();
+    {
+        let mut spare = MESH_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in bufs {
+            if let Some(back) = spare.give(SpareMeshChunk(chunk), size, most) {
+                freed += size;
+                dropped.push(back);
+            }
+        }
+    }
+    drop(dropped);
+    MESH_SCRATCH_TOTAL.fetch_sub(freed, Ordering::Relaxed);
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     /// Replaced on reset when large or after [`allocator_renew_every`] resets,
@@ -1208,6 +1296,13 @@ pub(crate) struct HostList {
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted.
     budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// Separate budget word for `COMPUTE`-queue `async_mesh` passes so `DIRECT`
+    /// and `COMPUTE` never touch the same UAV resource concurrently.
+    async_budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// Whether the current open `DIRECT` piece recorded any GPU UAV write/dispatch/clear.
+    uav_written: std::sync::atomic::AtomicBool,
+    /// Ordered `async_mesh` split steps recorded into this list.
+    async_steps: Mutex<Vec<AsyncStep>>,
     /// Clamped indirect arguments (`crate::indirect`), reused by each
     /// execution in turn; replaced by a bigger one when too small.
     arguments: Mutex<Arguments>,
@@ -1318,6 +1413,7 @@ fn allocator_renew_every() -> u64 {
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        self.recycle_async_steps();
         LISTS_ALIVE.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -1726,6 +1822,8 @@ struct Deferred {
     waits: Vec<crate::hold::ValueWait>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// Whether a submission's deferred `Host` zeroed the async budget buffer.
+    async_budget_zeroed: bool,
     /// Work done once the list has run, before the bottom-of-pipe writes
     /// (title memory shaders wrote at addresses they computed goes back).
     after: Vec<Box<dyn Fn() + Send>>,
@@ -1863,6 +1961,9 @@ impl Host {
                 pipelines: Mutex::default(),
                 id,
                 budget: OnceLock::new(),
+                async_budget: OnceLock::new(),
+                uav_written: false.into(),
+                async_steps: Mutex::default(),
                 arguments: Mutex::default(),
                 kept_pipeline: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(feature = "diagnostics")]
@@ -1873,6 +1974,207 @@ impl Host {
                 stamps: OnceLock::new(),
             })
         }
+    }
+
+    /// Lazy `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue and cross-queue fences (`async_mesh`).
+    fn async_queues(&self) -> Option<&'static AsyncQueues> {
+        static QUEUES: OnceLock<Option<AsyncQueues>> = OnceLock::new();
+        QUEUES
+            .get_or_init(|| {
+                // SAFETY: plain queue and fence creation on our device.
+                unsafe {
+                    let compute_queue: ID3D12CommandQueue =
+                        self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                            ..Default::default()
+                        }).ok()?;
+                    let d2c_fence: ID3D12Fence =
+                        self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                    let c2d_fence: ID3D12Fence =
+                        self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                    tracing::info!("async compute queue ready (async_mesh)");
+                    Some(AsyncQueues {
+                        compute_queue,
+                        d2c_fence,
+                        d2c_val: std::sync::atomic::AtomicU64::new(0),
+                        c2d_fence,
+                        c2d_val: std::sync::atomic::AtomicU64::new(0),
+                    })
+                }
+            })
+            .as_ref()
+    }
+
+    pub(crate) fn ensure_async_queues(&self) -> bool {
+        self.async_queues().is_some()
+    }
+
+    fn take_async_cmd_list(
+        &self,
+        pool: &Mutex<Vec<PooledCmdList>>,
+        kind: D3D12_COMMAND_LIST_TYPE,
+        label: impl FnOnce() -> String,
+    ) -> Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+        if let Some(PooledCmdList(alloc, list)) =
+            pool.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        {
+            // SAFETY: idle pooled allocator and closed command list.
+            let ok = unsafe { alloc.Reset().and_then(|()| list.Reset(&alloc, None)) }.is_ok();
+            if ok {
+                name(&list, label);
+                return Some((alloc, list));
+            }
+        }
+        // SAFETY: plain D3D12 allocator and command list creation.
+        unsafe {
+            let alloc: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind).ok()?;
+            let list: ID3D12GraphicsCommandList =
+                self.device.CreateCommandList(0, kind, &alloc, None).ok()?;
+            name(&list, label);
+            Some((alloc, list))
+        }
+    }
+
+    /// Submits `runs` interleaving `async_mesh` `COMPUTE` lists on `compute_queue`
+    /// overlapped with Phase 3 graphics lists on `self.queue`. Consecutive async
+    /// steps with no intervening GPU UAV write share a single `d2c_fence` wait so
+    /// GCN's ACE runs Phase 1+2 ahead while GFX rasterizes Phase 3.
+    fn submit_runs_with_async_mesh(
+        &self,
+        runs: &[&HostList],
+        preludes: &[Option<ID3D12CommandList>],
+    ) {
+        enum Piece {
+            Direct {
+                list: ID3D12CommandList,
+                had_uav: bool,
+            },
+            Async {
+                compute: ID3D12CommandList,
+            },
+        }
+        let Some(aq) = self.async_queues() else {
+            return;
+        };
+        let mut pieces: Vec<Piece> = Vec::with_capacity(runs.len() * 4);
+        for (r, prelude) in runs.iter().zip(preludes) {
+            if let Some(p) = prelude {
+                pieces.push(Piece::Direct {
+                    list: p.clone(),
+                    had_uav: false,
+                });
+            }
+            {
+                let steps = r.async_steps.lock().unwrap_or_else(|e| e.into_inner());
+                for s in steps.iter() {
+                    if let Ok(dl) = s.direct_before.1.cast::<ID3D12CommandList>() {
+                        pieces.push(Piece::Direct {
+                            list: dl,
+                            had_uav: s.had_uav_write,
+                        });
+                    }
+                    if let Ok(cl) = s.compute.1.cast::<ID3D12CommandList>() {
+                        pieces.push(Piece::Async { compute: cl });
+                    }
+                }
+            }
+            if let Ok(tail) = r.list.cast::<ID3D12CommandList>() {
+                pieces.push(Piece::Direct {
+                    list: tail,
+                    had_uav: r.uav_written.load(Ordering::Relaxed),
+                });
+            }
+        }
+
+        let mut pending_direct: Vec<Option<ID3D12CommandList>> = Vec::new();
+        // Always fence before the first async compute batch in a submission so
+        // uploads, buffer copies, and prior submissions on `self.queue` settle first.
+        let mut dirty_since_d2c = true;
+        let mut total_batches = 0u64;
+        let mut overlapped = 0u64;
+        let mut idx = 0usize;
+        while idx < pieces.len() {
+            match &pieces[idx] {
+                Piece::Direct { list, had_uav } => {
+                    pending_direct.push(Some(list.clone()));
+                    if *had_uav {
+                        dirty_since_d2c = true;
+                    }
+                    idx += 1;
+                }
+                Piece::Async { compute: first_cs } => {
+                    // Greedily gather `Async_0, [Directs_0], Async_1, ...` while no
+                    // intervening `Direct` piece wrote a UAV/dispatch/clear.
+                    let mut cs_group: Vec<ID3D12CommandList> = vec![first_cs.clone()];
+                    let mut between_directs: Vec<Vec<Option<ID3D12CommandList>>> = Vec::new();
+                    let mut scan = idx + 1;
+                    loop {
+                        let mut cur_directs: Vec<Option<ID3D12CommandList>> = Vec::new();
+                        let mut hit_uav = false;
+                        let mut cur = scan;
+                        while let Some(Piece::Direct { list, had_uav }) = pieces.get(cur) {
+                            if *had_uav {
+                                hit_uav = true;
+                                break;
+                            }
+                            cur_directs.push(Some(list.clone()));
+                            cur += 1;
+                        }
+                        if !hit_uav
+                            && let Some(Piece::Async { compute }) = pieces.get(cur)
+                        {
+                            between_directs.push(cur_directs);
+                            cs_group.push(compute.clone());
+                            scan = cur + 1;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    total_batches += cs_group.len() as u64;
+                    if cs_group.len() > 1 {
+                        overlapped += (cs_group.len() - 1) as u64;
+                    }
+
+                    // SAFETY: closed lists and valid queues/fences on `self.device`.
+                    unsafe {
+                        if !pending_direct.is_empty() {
+                            self.queue.ExecuteCommandLists(&pending_direct);
+                            pending_direct.clear();
+                        }
+                        if dirty_since_d2c {
+                            let d_val = aq.d2c_val.fetch_add(1, Ordering::Relaxed) + 1;
+                            let _ = self.queue.Signal(&aq.d2c_fence, d_val);
+                            let _ = aq.compute_queue.Wait(&aq.d2c_fence, d_val);
+                            dirty_since_d2c = false;
+                        }
+                        let mut c_vals: Vec<u64> = Vec::with_capacity(cs_group.len());
+                        for cs in &cs_group {
+                            aq.compute_queue.ExecuteCommandLists(&[Some(cs.clone())]);
+                            let c_val = aq.c2d_val.fetch_add(1, Ordering::Relaxed) + 1;
+                            let _ = aq.compute_queue.Signal(&aq.c2d_fence, c_val);
+                            c_vals.push(c_val);
+                        }
+                        for (j, c_val) in c_vals.into_iter().enumerate() {
+                            let _ = self.queue.Wait(&aq.c2d_fence, c_val);
+                            if let Some(ds) = between_directs.get(j)
+                                && !ds.is_empty()
+                            {
+                                self.queue.ExecuteCommandLists(ds);
+                            }
+                        }
+                    }
+                    idx = scan;
+                }
+            }
+        }
+        if !pending_direct.is_empty() {
+            // SAFETY: closed direct command lists.
+            unsafe {
+                self.queue.ExecuteCommandLists(&pending_direct);
+            }
+        }
+        crate::draw::note_async_overlapped(total_batches, overlapped);
     }
 
     /// The card's clock (`CARD_CLOCK_US`), created on first submission.
@@ -2044,9 +2346,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         drop(uploading);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * (segments.len() + 1));
+        let mut preludes: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(segments.len() + 1);
         let mut batch = Batch::default();
         let mut flight_writes: Vec<(usize, usize, usize)> = Vec::new();
-        {
+        let has_async = {
             let runs: Vec<&HostList> = uploads
                 .as_ref()
                 .map(|u| u.list())
@@ -2066,13 +2369,15 @@ impl Host {
                 }
                 #[cfg(feature = "diagnostics")]
                 let _timed = crate::watch::Timed(Instant::now(), crate::copystat::C::PreludeUs);
-                if let Some(prelude) = list.prelude() {
-                    lists.push(Some(prelude));
+                let prelude = list.prelude();
+                if let Some(p) = &prelude {
+                    lists.push(Some(p.clone()));
                 }
+                preludes.push(prelude);
                 lists.push(list.list.cast().ok());
             }
-        }
-        drop(seg_refs);
+            runs.iter().any(|l| l.has_async_steps())
+        };
         batch.flush();
         if vram_shadow_enabled() {
             let vram_uploads = crate::shadow::take_vram_uploads();
@@ -2091,11 +2396,22 @@ impl Host {
         crate::resource::life::note(0, crate::resource::life::SUBMITTED, target, 0);
         // SAFETY: closed lists; `Flight` keeps `segments` and `uploads` alive until GPU finishes.
         unsafe {
-            self.queue.ExecuteCommandLists(&lists);
+            if has_async {
+                let runs: Vec<&HostList> = uploads
+                    .as_ref()
+                    .map(|u| u.list())
+                    .into_iter()
+                    .chain(seg_refs.iter().copied())
+                    .collect();
+                self.submit_runs_with_async_mesh(&runs, &preludes);
+            } else {
+                self.queue.ExecuteCommandLists(&lists);
+            }
             if let Err(e) = self.queue.Signal(&self.fence, target) {
                 tracing::warn!(error = %e, "one_flight signal failed");
             }
         }
+        drop(seg_refs);
         self.card_sent();
         drop(submitted);
         drop(_work);
@@ -2209,6 +2525,7 @@ impl Host {
             }
         }
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+        let mut preludes: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch::default();
@@ -2217,9 +2534,11 @@ impl Host {
             firsts.push(lists.len());
             #[cfg(feature = "diagnostics")]
             let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::PreludeUs);
-            if let Some(prelude) = list.prelude() {
-                lists.push(Some(prelude));
+            let prelude = list.prelude();
+            if let Some(p) = &prelude {
+                lists.push(Some(p.clone()));
             }
+            preludes.push(prelude);
             lists.push(list.list.cast().ok());
         }
         batch.flush();
@@ -2230,9 +2549,10 @@ impl Host {
         let prepared = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::FaultsPrep, crate::copystat::page_faults().saturating_sub(faults));
+        let has_async = !timing_active() && runs.iter().any(|l| l.has_async_steps());
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() && !has_async {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
@@ -2251,7 +2571,11 @@ impl Host {
             crate::resource::life::note(0, crate::resource::life::SUBMITTED, *submitted, 0);
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                if has_async {
+                    self.submit_runs_with_async_mesh(runs, &preludes);
+                } else {
+                    self.queue.ExecuteCommandLists(group);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -2733,9 +3057,143 @@ impl HostList {
                 }),
             )
         };
-        let (pointers, name) = (identities(self.list.raw()), list_name(self.id));
+        let mut pointers = identities(self.list.raw());
+        {
+            let steps = self.async_steps.lock().unwrap_or_else(|e| e.into_inner());
+            for s in steps.iter() {
+                pointers.extend(identities(&s.direct_before.1));
+                pointers.extend(identities(&s.compute.1));
+            }
+        }
+        let name = list_name(self.id);
         node_is_list(pointer, wide.as_deref(), &pointers, &name)
             || node_is_list(None, ansi.as_deref(), &pointers, &name)
+    }
+
+    pub(crate) fn note_uav_write(&self) {
+        self.uav_written.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_async_steps(&self) -> bool {
+        !self
+            .async_steps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// Closes the active `DIRECT` piece onto a fresh `DIRECT` list and opens a
+    /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` list for an `async_mesh` sub-batch.
+    pub(crate) fn split_for_async_mesh(
+        &self,
+    ) -> Option<(
+        (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+        bool,
+        (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    )> {
+        let host = host()?;
+        if !host.ensure_async_queues() {
+            return None;
+        }
+        // Return any kept indirect-arguments buffer to COMMON before closing `old_d_list`.
+        {
+            let mut arguments = self.arguments.lock().unwrap_or_else(|e| e.into_inner());
+            if let (true, Some((buffer, _))) =
+                (std::mem::take(&mut arguments.readable), &arguments.buffer)
+            {
+                // SAFETY: an open list and a live buffer in `INDIRECT_ARGUMENT`.
+                unsafe {
+                    self.list.ResourceBarrier(&[transition(
+                        buffer,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )])
+                };
+            }
+        }
+        let (new_d_alloc, new_d_list) = host.take_async_cmd_list(
+            &ASYNC_DIRECT_POOL,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            || list_name(self.id),
+        )?;
+        let (c_alloc, c_list) = match host.take_async_cmd_list(
+            &ASYNC_COMPUTE_POOL,
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            || format!("{} (async cs)", list_name(self.id)),
+        ) {
+            Some(pair) => pair,
+            None => {
+                let _ = unsafe { new_d_list.Close() };
+                return None;
+            }
+        };
+        // SAFETY: recording thread of `self`, no live borrow of `self.list`.
+        let old_d_list = unsafe { self.list.swap_list(new_d_list) };
+        if let Err(e) = unsafe { old_d_list.Close() } {
+            fail(format_args!(
+                "a host direct list did not close before async_mesh split ({e})"
+            ));
+        }
+        let old_d_alloc = {
+            let mut a = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *a, new_d_alloc)
+        };
+        let had_uav = self.uav_written.swap(false, Ordering::Relaxed);
+        self.kept_pipeline.store(0, Ordering::Relaxed);
+        Some(((old_d_alloc, old_d_list), had_uav, (c_alloc, c_list)))
+    }
+
+    pub(crate) fn push_async_step(&self, step: AsyncStep) {
+        self.async_steps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(step);
+    }
+
+    pub(crate) fn park_unused_async_compute(
+        pair: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    ) {
+        let _ = unsafe { pair.1.Close() };
+        let mut c_pool = ASYNC_COMPUTE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if c_pool.len() < ASYNC_CMD_POOL_CAP {
+            c_pool.push(PooledCmdList(pair.0, pair.1));
+        }
+    }
+
+    fn recycle_async_steps(&self) {
+        let steps: Vec<AsyncStep> = std::mem::take(
+            &mut *self.async_steps.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        if steps.is_empty() {
+            return;
+        }
+        let mut bufs = Vec::new();
+        let mut d_ret = Vec::new();
+        let mut c_ret = Vec::new();
+        for mut s in steps {
+            bufs.append(&mut s.bufs);
+            d_ret.push(PooledCmdList(s.direct_before.0, s.direct_before.1));
+            c_ret.push(PooledCmdList(s.compute.0, s.compute.1));
+        }
+        give_async_uav_buffers(bufs);
+        {
+            let mut d_pool = ASYNC_DIRECT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            for item in d_ret {
+                if d_pool.len() >= ASYNC_CMD_POOL_CAP {
+                    break;
+                }
+                d_pool.push(item);
+            }
+        }
+        {
+            let mut c_pool = ASYNC_COMPUTE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            for item in c_ret {
+                if c_pool.len() >= ASYNC_CMD_POOL_CAP {
+                    break;
+                }
+                c_pool.push(item);
+            }
+        }
     }
 
     pub(crate) fn close(&self) {
@@ -2797,6 +3255,8 @@ impl HostList {
 
     fn reset_inner(&self, force_renew: bool) {
         self.list.clear();
+        self.uav_written.store(false, Ordering::Relaxed);
+        self.recycle_async_steps();
         self.detached.store(false, Ordering::Relaxed);
         self.state_epoch.fetch_add(1, Ordering::Relaxed);
         self.arguments
@@ -3267,6 +3727,7 @@ impl HostList {
         len: usize,
         marked: bool,
     ) {
+        self.uav_written.store(true, Ordering::Relaxed);
         let memory = self.memory_writer.load(Ordering::Relaxed);
         let mut deferred = self.deferred();
         if declare_once() {
@@ -3471,6 +3932,47 @@ impl HostList {
             let at = *data;
             // SAFETY: the list's own mapped 256-byte buffer, zeroed before it runs
             // and read back once the submission finishes.
+            deferred.copies.push(Step::Host(Box::new(move || unsafe {
+                let words = at as *mut u32;
+                for i in 0..6 {
+                    words.add(i).write_volatile(0);
+                }
+            })));
+            deferred.after.push(Box::new(move || unsafe {
+                let words = at as *const u32;
+                let refused = words.add(3).read_volatile();
+                let biggest = words.add(4).read_volatile();
+                let mesh_cap = words.add(5).read_volatile();
+                if refused > 0 {
+                    INDIRECT_BUDGET_REFUSED.fetch_add(u64::from(refused), Ordering::Relaxed);
+                    INDIRECT_LISTS_OVER_BUDGET.fetch_add(1, Ordering::Relaxed);
+                }
+                if biggest > 0 {
+                    INDIRECT_BUDGET_BIGGEST.fetch_max(u64::from(biggest), Ordering::Relaxed);
+                }
+                if mesh_cap > 0 {
+                    INDIRECT_MESH_CAP_REFUSED.fetch_add(u64::from(mesh_cap), Ordering::Relaxed);
+                }
+            }));
+        }
+        // SAFETY: a live buffer.
+        Some(unsafe { buffer.GetGPUVirtualAddress() })
+    }
+
+    /// Separate indirect-work budget buffer for `COMPUTE`-queue `async_mesh` passes.
+    pub(crate) fn async_budget(&self) -> Option<u64> {
+        let (buffer, data) = self
+            .async_budget
+            .get_or_init(|| {
+                let (b, d) = host()?.shared_buffer(256)?;
+                Some((b, d as usize))
+            })
+            .as_ref()?;
+        let mut deferred = self.deferred();
+        if !deferred.async_budget_zeroed {
+            deferred.async_budget_zeroed = true;
+            let at = *data;
+            // SAFETY: this list's own mapped 256-byte async budget buffer.
             deferred.copies.push(Step::Host(Box::new(move || unsafe {
                 let words = at as *mut u32;
                 for i in 0..6 {
@@ -4941,6 +5443,15 @@ impl Meter {
                         em_eis as f64 / frames,
                         em_pipe as f64 / frames,
                         em_direct as f64 / frames,
+                    );
+                }
+                let [am_batches, am_overlapped, am_sync_fb] = crate::draw::take_async_mesh_log();
+                if crate::live::async_mesh() || am_batches > 0 || am_sync_fb > 0 {
+                    tracing::info!(
+                        "async_mesh: {:.1} batches/frame ({:.1} overlapped/frame, {:.1} sync_fallback/frame)",
+                        am_batches as f64 / frames,
+                        am_overlapped as f64 / frames,
+                        am_sync_fb as f64 / frames,
                     );
                 }
                 let (jb_in, jb_out) = rec::take_stats();

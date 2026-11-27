@@ -417,3 +417,198 @@ fn merged_run_packs_direct_indirect_counted_and_user_data() {
         used += g;
     }
 }
+
+/// Verifies `async_mesh` multi-engine execution on RX 580: `ConvertMerge` +
+/// `ExecuteIndirect(&signatures.compute)` with a mixed graphics/compute root
+/// signature (`ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT` + `VISIBILITY_VERTEX`/`PIXEL`/`ALL`)
+/// runs cleanly on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue, hands off via `COMMON`
+/// + fence to a `D3D12_COMMAND_LIST_TYPE_DIRECT` queue, and produces exact output.
+#[test]
+fn async_compute_queue_runs_convert_and_indirect_dispatch_with_graphics_rootsig() {
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::core::Interface;
+
+    let Some(device) = (|| -> Option<ID3D12Device> {
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter1 = factory.EnumAdapters1(0).ok()?;
+            let mut dev: Option<ID3D12Device> = None;
+            D3D12CreateDevice(
+                &adapter,
+                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+                &mut dev,
+            )
+            .ok()?;
+            dev
+        }
+    })() else {
+        return;
+    };
+
+    let c = make_source(&device, SOURCE_MERGE, s!("mesh_indirect_merge")).expect("ConvertMerge PSO");
+    // Build a compute shader + mixed graphics/compute root signature mirroring `HostPipeline`
+    // (`u0-u2` ALL, `t0-t2` VERTEX, `b0` PIXEL, `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`).
+    let worker_hlsl = r#"
+#define WRS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), RootConstants(num32BitConstants=4, b0, space=8, visibility=SHADER_VISIBILITY_ALL), RootConstants(num32BitConstants=4, b0, space=0, visibility=SHADER_VISIBILITY_PIXEL), UAV(u0, space=99, visibility=SHADER_VISIBILITY_ALL), UAV(u1, space=99, visibility=SHADER_VISIBILITY_ALL), UAV(u2, space=99, visibility=SHADER_VISIBILITY_ALL), SRV(t0, space=99, visibility=SHADER_VISIBILITY_VERTEX), SRV(t1, space=99, visibility=SHADER_VISIBILITY_VERTEX), SRV(t2, space=99, visibility=SHADER_VISIBILITY_VERTEX)"
+cbuffer Ud : register(b0, space8) { uint4 ud; };
+RWByteAddressBuffer out_v : register(u0, space99);
+RWByteAddressBuffer out_i : register(u1, space99);
+RWByteAddressBuffer out_p : register(u2, space99);
+[RootSignature(WRS)]
+[numthreads(1, 1, 1)]
+void main(uint3 gid : SV_GroupID) {
+    out_v.Store(gid.x * 16u, ud.x + gid.x + 1u);
+    out_i.Store(gid.x * 12u, ud.y + gid.x * 3u);
+}
+"#;
+    let worker = make_source(&device, worker_hlsl, s!("async_worker")).expect("worker PSO");
+    let sigs = signatures(&device, &worker.root, [2, 3, 4], 5, false, Some((0, 4)), None)
+        .expect("indirect signatures");
+
+    let lay = victory_shader::emit::MeshLayout {
+        threads: 64,
+        max_vertices: 4,
+        max_primitives: 1,
+        vertex_dwords: 4,
+        primitive_dwords: 0,
+    };
+    let reg = regions_capped(&lay, 64 << 10);
+    let draws_off = (2 * COMPUTE_STRIDE).next_multiple_of(256);
+
+    unsafe {
+        let mk_buf = |heap: D3D12_HEAP_TYPE, bytes: u64, uav: bool, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: bytes,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut r,
+                )
+                .unwrap();
+            r.unwrap()
+        };
+
+        // Two direct-style records (`g = 3` and `g = 2`).
+        let meta_words: [u32; 8] = [1, 3, 0, 1, 1, 2, 0, 1];
+        let meta_up = mk_buf(D3D12_HEAP_TYPE_UPLOAD, 256, false, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut p = std::ptr::null_mut();
+        meta_up.Map(0, None, Some(&mut p)).unwrap();
+        std::ptr::copy_nonoverlapping(meta_words.as_ptr(), p.cast::<u32>(), meta_words.len());
+        meta_up.Unmap(0, None);
+
+        let data_buf = mk_buf(D3D12_HEAP_TYPE_DEFAULT, reg.bytes.max(4096), true, D3D12_RESOURCE_STATE_COMMON);
+        let cmd_buf = mk_buf(D3D12_HEAP_TYPE_DEFAULT, 4096, true, D3D12_RESOURCE_STATE_COMMON);
+        let readback = mk_buf(D3D12_HEAP_TYPE_READBACK, reg.bytes.max(4096), false, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        let direct_q: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+            .unwrap();
+        let compute_q: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() })
+            .unwrap();
+        let c2d_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let done_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+
+        let c_alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+        let c_list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &c_alloc, None).unwrap();
+
+        let transition = |r: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        };
+
+        c_list.ResourceBarrier(&[
+            transition(&data_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            transition(&cmd_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+        let plan = plan_merge(2, &lay, &reg, data_buf.GetGPUVirtualAddress(), draws_off, 0, 0);
+        record_merge(
+            &c_list,
+            &c,
+            &plan,
+            meta_up.GetGPUVirtualAddress(),
+            cmd_buf.GetGPUVirtualAddress(),
+            None,
+            &[],
+            true,
+        );
+        c_list.ResourceBarrier(&[transition(&cmd_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+
+        c_list.SetComputeRootSignature(&worker.root);
+        c_list.SetPipelineState(&worker.pso);
+        let ud: [u32; 4] = [100, 200, 0, 0];
+        c_list.SetComputeRoot32BitConstants(0, 4, ud.as_ptr().cast(), 0);
+        c_list.ExecuteIndirect(&sigs.compute, 2, &cmd_buf, 0, None, 0);
+
+        c_list.ResourceBarrier(&[
+            transition(&data_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+            transition(&cmd_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+        ]);
+        c_list.Close().expect("COMPUTE command list must close cleanly");
+
+        let d_alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let d_list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &d_alloc, None).unwrap();
+        let read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        d_list.ResourceBarrier(&[
+            transition(&data_buf, D3D12_RESOURCE_STATE_COMMON, read_state),
+            transition(&cmd_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+        ]);
+        d_list.ResourceBarrier(&[
+            transition(&data_buf, read_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(&cmd_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+        ]);
+        d_list.CopyBufferRegion(&readback, 0, &data_buf, 0, reg.bytes);
+        d_list.ResourceBarrier(&[transition(&data_buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        d_list.Close().expect("DIRECT command list must close cleanly");
+
+        compute_q.ExecuteCommandLists(&[Some(c_list.cast().unwrap())]);
+        compute_q.Signal(&c2d_fence, 1).unwrap();
+        direct_q.Wait(&c2d_fence, 1).unwrap();
+        direct_q.ExecuteCommandLists(&[Some(d_list.cast().unwrap())]);
+        direct_q.Signal(&done_fence, 1).unwrap();
+        while done_fence.GetCompletedValue() < 1 {
+            device.GetDeviceRemovedReason().unwrap();
+            std::thread::yield_now();
+        }
+        device.GetDeviceRemovedReason().unwrap();
+
+        let mut rp = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut rp)).unwrap();
+        let words = std::slice::from_raw_parts(rp.cast::<u32>(), (reg.bytes / 4) as usize);
+        // Record 0 (`g = 3`, `used = 0`): groups 0, 1, 2 at byte offsets 0, 16, 32 (4 vertices * 16 bytes = 64 bytes/group!)
+        // Wait: lay.bytes(1)[0] = 4 * 4 * 4 = 64 bytes (16 dwords) per group; worker wrote gid.x * 16u bytes (4 dwords)!
+        assert_eq!(words[0], 101, "rec0 gid0 vtx");
+        assert_eq!(words[4], 102, "rec0 gid1 vtx");
+        assert_eq!(words[8], 103, "rec0 gid2 vtx");
+        // Record 1 (`g = 2`, `used = 3` -> base + 3 * 64 bytes = dword 48):
+        assert_eq!(words[48], 101, "rec1 gid0 vtx");
+        assert_eq!(words[52], 102, "rec1 gid1 vtx");
+        let ib_dword = (reg.indices / 4) as usize;
+        assert_eq!(words[ib_dword], 200, "rec0 gid0 idx");
+        assert_eq!(words[ib_dword + 3], 203, "rec0 gid1 idx");
+        assert_eq!(words[ib_dword + 9], 200, "rec1 gid0 idx");
+        assert_eq!(words[ib_dword + 12], 203, "rec1 gid1 idx");
+        readback.Unmap(0, None);
+    }
+}
