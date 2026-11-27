@@ -5245,6 +5245,21 @@ impl Host {
             width = width.max(d.Width as u32);
             height = height.max(d.Height);
         }
+        // (rx580-main-fps) Optional cap on host swapchain/compositor/FrameGen
+        // resolution (`VICTORY_SWAPCHAIN_MAX=WIDTHxHEIGHT`, e.g. `1280x720`) so
+        // a 4K UI overlay plane does not force 4K Frame Generation on an 8 GB GPU.
+        static SWAP_MAX: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+        if let Some((mw, mh)) = *SWAP_MAX.get_or_init(|| {
+            let raw = std::env::var("VICTORY_SWAPCHAIN_MAX").ok()?;
+            let (w, h) = raw.trim().split_once(['x', 'X'])?;
+            let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+            (w >= 320 && h >= 240).then_some((w, h))
+        }) {
+            width = width.min(mw);
+            height = height.min(mh);
+        }
+        let need_compositor =
+            planes.len() > 1 || width != primary_desc.Width as u32 || height != primary_desc.Height;
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
@@ -5286,7 +5301,7 @@ impl Host {
             }
         }
         // Leave the copy list closed if compositor initialization fails.
-        let compositor = if planes.len() > 1 {
+        let compositor = if need_compositor {
             if p.compositor.as_ref().is_none_or(|c| c.format != format) {
                 match create_compositor(&self.device, format) {
                     Ok(c) => p.compositor = Some(c),
@@ -5312,7 +5327,7 @@ impl Host {
             let live_shot = crate::live::take_shot_name();
             #[cfg(feature = "diagnostics")]
             let want_frame = crate::capture::wanted(frame);
-            let (capture, probe) = if planes.len() == 1 {
+            let (capture, probe) = if !need_compositor {
                 let (texture, state) = planes[0];
                 let state = D3D12_RESOURCE_STATES(state as i32);
                 let mut before = Vec::with_capacity(2);
