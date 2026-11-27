@@ -378,6 +378,12 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                 {
                                     let _ = victory_gpu::shader_cache::mesh_fallback(container);
                                 }
+                                if done
+                                    .as_ref()
+                                    .is_ok_and(|h| h.stage == HwStage::Ps && !h.user_data.is_empty())
+                                {
+                                    let _ = victory_gpu::shader_cache::flat_pixel(container);
+                                }
                                 let k = if cached {
                                     0
                                 } else if done.is_ok() {

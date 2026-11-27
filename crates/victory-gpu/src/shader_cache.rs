@@ -120,6 +120,22 @@ pub fn mesh_fallback(container: &[u8]) -> Result<MeshFallback, String> {
     }
 }
 
+/// A pixel shader translated for `ei_flat=1` (`user_data` read from `t3` via
+/// `VICTORY_REC` with `NonUniformResourceIndex`), cached in its own kind.
+pub fn flat_pixel(container: &[u8]) -> Result<HostShader, String> {
+    let options = victory_shader::emit::Options {
+        view_marks: true,
+        ..Default::default()
+    };
+    let translate = |c: &[u8]| {
+        victory_shader::emit::translate_flat_pixel_with(c, options).map_err(|e| e.to_string())
+    };
+    match CACHE.get() {
+        Some(cache) => cached_as(cache, build(), container, &FLAT_PIXEL, translate).0,
+        None => translate(container),
+    }
+}
+
 /// How one kind of entry is named and written (a refusal included).
 struct Kind<T> {
     id: &'static str,
@@ -137,6 +153,12 @@ const MESH_FALLBACK: Kind<MeshFallback> = Kind {
     id: "shader.mesh-fallback",
     encode: encode_fallback,
     decode: decode_fallback,
+};
+
+const FLAT_PIXEL: Kind<HostShader> = Kind {
+    id: "shader.flat-ps",
+    encode,
+    decode,
 };
 
 /// The cache entry's converter: the build and the container in, the
@@ -401,13 +423,14 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
     }))
 }
 
-const FALLBACK_MAGIC: &[u8; 4] = b"VMF2";
+const FALLBACK_MAGIC: &[u8; 4] = b"VMF3";
 /// A mesh program that does not run as compute: the reason follows.
 const FALLBACK_REFUSED: &[u8; 4] = b"VMFE";
 
-/// The compute, fallback vertex, optional direct vertex, and optional index
-/// compute shaders as [`encode`]s, length-prefixed (`0` when `None`), then
-/// `expanded` and the layout's words; a refusal is its reason's text.
+/// The compute, fallback vertex, optional direct vertex, optional index
+/// compute, optional flat compute, and optional flat vertex shaders as
+/// [`encode`]s, length-prefixed (`0` when `None`), then `expanded` and the
+/// layout's words; a refusal is its reason's text.
 fn encode_fallback(fallback: &Result<MeshFallback, String>) -> Vec<u8> {
     let f = match fallback {
         Ok(f) => f,
@@ -419,7 +442,7 @@ fn encode_fallback(fallback: &Result<MeshFallback, String>) -> Vec<u8> {
         out.extend((bytes.len() as u32).to_le_bytes());
         out.extend(bytes);
     }
-    for opt in [&f.direct_vs, &f.index_compute] {
+    for opt in [&f.direct_vs, &f.index_compute, &f.flat_compute, &f.flat_vertex] {
         match opt {
             Some(s) => {
                 let bytes = encode(&Ok(s.clone()));
@@ -470,6 +493,18 @@ fn decode_fallback(bytes: &[u8]) -> Option<Result<MeshFallback, String>> {
     } else {
         Some(decode(take(n)?)?.ok()?)
     };
+    let n = word(take(4)?)? as usize;
+    let flat_compute = if n == 0 {
+        None
+    } else {
+        Some(decode(take(n)?)?.ok()?)
+    };
+    let n = word(take(4)?)? as usize;
+    let flat_vertex = if n == 0 {
+        None
+    } else {
+        Some(decode(take(n)?)?.ok()?)
+    };
     let mut words = [0u32; 6];
     for w in &mut words {
         *w = word(take(4)?)?;
@@ -487,6 +522,8 @@ fn decode_fallback(bytes: &[u8]) -> Option<Result<MeshFallback, String>> {
         vertex,
         direct_vs,
         index_compute,
+        flat_compute,
+        flat_vertex,
         expanded: expanded == 1,
         layout: MeshLayout {
             threads,
@@ -550,6 +587,14 @@ mod tests {
                 stage: HwStage::Ms,
                 ..shader()
             }),
+            flat_compute: Some(HostShader {
+                stage: HwStage::Ms,
+                ..shader()
+            }),
+            flat_vertex: Some(HostShader {
+                stage: HwStage::Vs,
+                ..shader()
+            }),
             expanded: true,
             layout: MeshLayout {
                 threads: 128,
@@ -564,6 +609,8 @@ mod tests {
         let f_none = MeshFallback {
             direct_vs: None,
             index_compute: None,
+            flat_compute: None,
+            flat_vertex: None,
             ..f.clone()
         };
         let bytes_none = encode_fallback(&Ok(f_none.clone()));

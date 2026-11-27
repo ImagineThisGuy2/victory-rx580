@@ -612,3 +612,151 @@ void main(uint3 gid : SV_GroupID) {
         readback.Unmap(0, None);
     }
 }
+
+/// Verifies `ConvertFlat` (`SOURCE_FLAT`, `ei_flat=1`) on the host GPU:
+/// packs 4 records (groups 2, 0, 5, skipped=3 -> total 7) with distinct
+/// `cs_ud` (8 dwords) and `gfx_ud` (4 dwords) into 1 `Dispatch`, 1 `DrawIndexed`,
+/// `end[0..64]` (padded with `u32::MAX`), `start[0..64]`, `cs_ud` at +512,
+/// and `gfx_ud` at +8704.
+#[test]
+fn convert_flat_writes_single_dispatch_draw_and_table_layout() {
+    let Some(device) = device() else {
+        eprintln!("no D3D12 device; skipped");
+        return;
+    };
+    let c = make_source(&device, SOURCE_FLAT, s!("mesh_indirect_flat"))
+        .expect("SOURCE_FLAT compiles");
+    let lay = layout(0); // 64 vtx, 32 prims
+    let reg = regions(&lay);
+    let total_records = 4u32;
+    let cs_ud_dwords = 8u32;
+    let gfx_ud_dwords = 4u32;
+    let out_bytes = flat_commands_len(total_records, cs_ud_dwords, gfx_ud_dwords);
+    assert_eq!(out_bytes, 256 + 8704 + 4 * 128);
+
+    // 4 records: direct g=2, direct g=0, direct g=5, direct g=3 with skip bit 32 set.
+    let mut meta: Vec<u32> = vec![
+        1, 2, 0, 1,
+        1, 0, 0, 1,
+        1, 5, 0, 1,
+        1 | 32, 3, 0, 1,
+    ];
+    for r in 0..total_records {
+        for k in 0..cs_ud_dwords {
+            meta.push(0x1000 + r * 0x100 + k);
+        }
+    }
+    for r in 0..total_records {
+        for j in 0..gfx_ud_dwords {
+            meta.push(0x2000 + r * 0x100 + j);
+        }
+    }
+    let meta_bytes = (meta.len() * 4) as u64;
+    let meta_up = buffer(
+        &device,
+        D3D12_HEAP_TYPE_UPLOAD,
+        meta_bytes,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    );
+    let out = buffer(
+        &device,
+        D3D12_HEAP_TYPE_DEFAULT,
+        out_bytes,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let readback = buffer(
+        &device,
+        D3D12_HEAP_TYPE_READBACK,
+        out_bytes,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        meta_up.Map(0, None, Some(&mut p)).unwrap();
+        std::ptr::copy_nonoverlapping(meta.as_ptr(), p.cast::<u32>(), meta.len());
+        meta_up.Unmap(0, None);
+
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .unwrap();
+        let alloc: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .unwrap();
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+            .unwrap();
+        let plan = plan_flat(total_records, &lay, &reg, cs_ud_dwords, gfx_ud_dwords);
+        record_flat(
+            &list,
+            &c,
+            &plan,
+            meta_up.GetGPUVirtualAddress(),
+            out.GetGPUVirtualAddress(),
+            None,
+            &[],
+            true,
+        );
+        list.ResourceBarrier(&[transition(
+            &out,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        list.CopyResource(&readback, &out);
+        list.Close().unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&fence, 1).unwrap();
+        while fence.GetCompletedValue() < 1 {
+            device.GetDeviceRemovedReason().unwrap();
+            std::thread::yield_now();
+        }
+        let mut rp = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut rp)).unwrap();
+        let words = std::slice::from_raw_parts(rp.cast::<u32>(), (out_bytes / 4) as usize);
+
+        // Offset 0: Dispatch(7, 1, 1)
+        assert_eq!(&words[0..3], &[7, 1, 1], "single flattened dispatch");
+        // Offset 16 (dword 4): DrawIndexed(32 * 3 * 7 = 672, 1, 0, 0, 0)
+        assert_eq!(&words[4..9], &[672, 1, 0, 0, 0], "single flattened draw");
+
+        // Flat table at byte offset 256 (dword 64):
+        let tbl = 64usize;
+        // end[0..4] = [2, 2, 7, 7], end[4..64] = u32::MAX
+        assert_eq!(&words[tbl..tbl + 4], &[2, 2, 7, 7], "end prefix sums");
+        assert!(
+            words[tbl + 4..tbl + 64].iter().all(|&v| v == u32::MAX),
+            "end padding must be u32::MAX"
+        );
+        // start[0..4] = [0, 2, 2, 7], start[4..64] = 0
+        assert_eq!(
+            &words[tbl + 64..tbl + 68],
+            &[0, 2, 2, 7],
+            "start prefix sums"
+        );
+        assert!(
+            words[tbl + 68..tbl + 128].iter().all(|&v| v == 0),
+            "start padding must be 0"
+        );
+        // cs_ud at tbl + 128 + r * 32
+        for r in 0..total_records as usize {
+            let base = tbl + 128 + r * 32;
+            for k in 0..cs_ud_dwords as usize {
+                assert_eq!(words[base + k], 0x1000 + (r as u32) * 0x100 + k as u32);
+            }
+        }
+        // gfx_ud at tbl + 2176 + r * 32 (8704 / 4 = 2176)
+        for r in 0..total_records as usize {
+            let base = tbl + 2176 + r * 32;
+            for j in 0..gfx_ud_dwords as usize {
+                assert_eq!(words[base + j], 0x2000 + (r as u32) * 0x100 + j as u32);
+            }
+        }
+        readback.Unmap(0, None);
+    }
+}

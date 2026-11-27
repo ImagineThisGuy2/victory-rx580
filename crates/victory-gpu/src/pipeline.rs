@@ -66,6 +66,9 @@ pub(crate) struct Shader {
     /// A mesh program run as compute (hosts without mesh shaders).
     #[cfg(windows)]
     mesh_fallback: OnceLock<Option<victory_shader::emit::MeshFallback>>,
+    /// A pixel program reading `user_data` from `t3` (`ei_flat=1`).
+    #[cfg(windows)]
+    flat_pixel: OnceLock<Option<Translated>>,
     /// Whether its mesh program outputs more than D3D12 allows a mesh shader.
     #[cfg(windows)]
     mesh_over_limit: OnceLock<bool>,
@@ -101,6 +104,8 @@ impl Shader {
             translated: OnceLock::new(),
             #[cfg(windows)]
             mesh_fallback: OnceLock::new(),
+            #[cfg(windows)]
+            flat_pixel: OnceLock::new(),
             #[cfg(windows)]
             mesh_over_limit: OnceLock::new(),
         }
@@ -172,6 +177,25 @@ impl Shader {
                         error = %e,
                         "mesh shader does not translate as compute"
                     ),
+                }
+                done.ok()
+            })
+            .as_ref()
+    }
+
+    /// Flattened pixel shader (`ei_flat=1`: `user_data` from `t3` via
+    /// `VICTORY_REC`), translated/cached lazily on first use.
+    pub(crate) fn flat_pixel(&self) -> Option<&Translated> {
+        self.flat_pixel
+            .get_or_init(|| {
+                let done = crate::shader_cache::flat_pixel(&self.container)
+                    .and_then(|host| with_resources(&self.container, host));
+                if let Err(e) = &done {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "pixel shader does not translate for ei_flat"
+                    );
                 }
                 done.ok()
             })

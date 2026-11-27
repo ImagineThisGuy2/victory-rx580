@@ -118,6 +118,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_with_mode(parts, mode, false)
 }
 
+#[cfg(test)]
 pub(crate) fn lower_mesh_mode(parts: &Parts, mode: MeshMode) -> Result<Lowered, ShaderError> {
     lower_with_mode(parts, mode, mode == MeshMode::FlatCompute)
 }

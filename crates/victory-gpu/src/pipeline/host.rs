@@ -9,8 +9,8 @@ use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
 use victory_shader::emit::{
-    MEMORY_SPACE, MESH_COMPUTE_SPACES, MESH_OUT_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE,
-    USER_DATA_SPACE,
+    MEMORY_SPACE, MESH_COMPUTE_SPACES, MESH_FLAT_TABLE, MESH_OUT_SPACE, ROOT_CBV_SPACE,
+    SAMPLER_SPACE, USER_DATA_SPACE,
 };
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -494,6 +494,373 @@ fn ms_vs_worker_loop(id: u32) {
     }
 }
 
+/// Ready flattened compute + graphics pipeline pair (`ei_flat=1`) under its own
+/// compact root signature (no `b0` user-data root constants; adds `t3` in
+/// `MESH_OUT_SPACE` with `VISIBILITY_ALL`).
+pub(crate) struct FlatPipeline {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) compute: ID3D12PipelineState,
+    pub(crate) graphics: ID3D12PipelineState,
+    /// Non-user-data bindings matching `self.root` (`user_data` is `None`).
+    pub(crate) stages: Vec<Stage>,
+    pub(crate) marks: Option<(u32, u32)>,
+    pub(crate) mesh_marks: Option<(u32, u32)>,
+    /// Root parameters of `u0..u2` in `MESH_OUT_SPACE`.
+    pub(crate) outputs: [u32; 3],
+    /// Root parameters of `t0..t2` in `MESH_OUT_SPACE`.
+    pub(crate) inputs: [u32; 3],
+    /// Root parameter of `t3` (`MESH_FLAT_TABLE`) in `MESH_OUT_SPACE` (`VISIBILITY_ALL`).
+    pub(crate) table: u32,
+}
+// SAFETY: D3D12 objects and Arc<Shader> are Send + Sync.
+unsafe impl Send for FlatPipeline {}
+// SAFETY: as above.
+unsafe impl Sync for FlatPipeline {}
+
+struct FlatJob {
+    mesh_shader: Arc<Shader>,
+    ps_shader: Option<Arc<Shader>>,
+    state_desc: String,
+    blend: D3D12_BLEND_DESC,
+    sample_mask: u32,
+    rasterizer: D3D12_RASTERIZER_DESC,
+    depth: D3D12_DEPTH_STENCIL_DESC,
+    num_rts: u32,
+    rt_formats: [DXGI_FORMAT; 8],
+    depth_format: DXGI_FORMAT,
+    samples: DXGI_SAMPLE_DESC,
+    aniso_point_mip_supported: bool,
+    label: String,
+}
+// SAFETY: owned POD D3D12 state descriptions + Arc<Shader>.
+unsafe impl Send for FlatJob {}
+
+pub(crate) struct FlatSlot {
+    /// `0` = not started, `1` = queued/compiling, `2` = ready, `3` = refused.
+    state: std::sync::atomic::AtomicU8,
+    ready: std::sync::OnceLock<FlatPipeline>,
+    job: std::sync::Mutex<Option<FlatJob>>,
+}
+
+static FLAT_MAKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FLAT_QUEUE: std::sync::Mutex<std::collections::VecDeque<Arc<FlatSlot>>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+static FLAT_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+static FLAT_WORKERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn flat_making() -> u64 {
+    FLAT_MAKING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn spawn_flat_worker() {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::thread::Builder::new()
+        .name(format!("victory-flat-{n}"))
+        .spawn(|| {
+            // SAFETY: plain Win32 query.
+            let id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            FLAT_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+            flat_worker_loop(id);
+        });
+}
+
+/// Respawns a `victory-flat` compile worker if `library.rs` parked/abandoned it
+/// after an AMD driver compiler crash or hang.
+pub(super) fn flat_worker_lost(id: u32) -> bool {
+    {
+        let mut w = FLAT_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = w.iter().position(|&t| t == id) else { return false };
+        w.swap_remove(i);
+    }
+    FLAT_MAKING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::warn!(thread = id, "ei_flat: compile worker lost to the driver, starting another");
+    spawn_flat_worker();
+    true
+}
+
+fn enqueue_flat_slot(slot: Arc<FlatSlot>) {
+    static WORKERS: std::sync::Once = std::sync::Once::new();
+    WORKERS.call_once(|| {
+        for _ in 0..2 {
+            spawn_flat_worker();
+        }
+    });
+    FLAT_MAKING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    FLAT_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(slot);
+    FLAT_WAKE.notify_one();
+}
+
+fn flat_worker_loop(id: u32) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    loop {
+        if !FLAT_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) {
+            return;
+        }
+        let slot = {
+            let mut q = FLAT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(s) = q.pop_front() {
+                    break s;
+                }
+                q = FLAT_WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let built = (|| -> Option<FlatPipeline> {
+            let host = host()?;
+            let job = slot.job.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+            let fb = job.mesh_shader.mesh_fallback()?;
+            let flat_cs = fb.flat_compute.as_ref()?;
+            let flat_vs = fb.flat_vertex.as_ref()?;
+
+            let ps_stage_info: Option<(&victory_shader::emit::HostShader, &[u8])> =
+                match &job.ps_shader {
+                    None => None,
+                    Some(ps) => {
+                        let norm = &ps.translated()?.host;
+                        if norm.user_data.is_empty() {
+                            Some((norm, norm.dxil.as_slice()))
+                        } else {
+                            let flat = &ps.flat_pixel()?.host;
+                            if flat.root_cbvs != norm.root_cbvs
+                                || flat.root_srvs != norm.root_srvs
+                                || flat.root_uavs != norm.root_uavs
+                                || flat.static_samplers != norm.static_samplers
+                                || flat.memory != norm.memory
+                                || flat.memory_writes != norm.memory_writes
+                                || flat.view_addresses != norm.view_addresses
+                                || flat.view_marks != norm.view_marks
+                            {
+                                return None;
+                            }
+                            Some((flat, flat.dxil.as_slice()))
+                        }
+                    }
+                };
+
+            let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+            let mut samplers = Vec::new();
+            let mut bound = Vec::new();
+
+            let mut stage_entries: Vec<(&Arc<Shader>, &victory_shader::emit::HostShader, D3D12_SHADER_VISIBILITY, u32)> =
+                vec![(&job.mesh_shader, flat_cs, D3D12_SHADER_VISIBILITY_ALL, MESH_COMPUTE_SPACES)];
+            if let (Some(ps_s), Some((ps_h, _))) = (&job.ps_shader, ps_stage_info) {
+                stage_entries.push((ps_s, ps_h, D3D12_SHADER_VISIBILITY_PIXEL, 0));
+            }
+
+            for &(shader, t, visibility, shift) in &stage_entries {
+                let mut stage = Stage {
+                    shader: shader.clone(),
+                    user_data: None,
+                    root_cbvs: Vec::new(),
+                    root_srvs: Vec::new(),
+                    root_uavs: Vec::new(),
+                    memory: None,
+                    memory_dirty: None,
+                    view_addresses: None,
+                };
+                for (slots, kind, out) in [
+                    (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut stage.root_cbvs),
+                    (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, &mut stage.root_srvs),
+                    (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, &mut stage.root_uavs),
+                ] {
+                    for &slot in slots {
+                        out.push((slot, params.len() as u32));
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: kind,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                    ShaderRegister: u32::from(slot),
+                                    RegisterSpace: ROOT_CBV_SPACE + shift,
+                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                },
+                            },
+                            ShaderVisibility: visibility,
+                        });
+                    }
+                }
+                for (used, kind, register, out) in [
+                    (t.memory, D3D12_ROOT_PARAMETER_TYPE_SRV, 0, &mut stage.memory),
+                    (t.memory_writes, D3D12_ROOT_PARAMETER_TYPE_UAV, 0, &mut stage.memory_dirty),
+                    (t.view_addresses, D3D12_ROOT_PARAMETER_TYPE_SRV, 1, &mut stage.view_addresses),
+                ] {
+                    if used {
+                        *out = Some(params.len() as u32);
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: kind,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                    ShaderRegister: register,
+                                    RegisterSpace: MEMORY_SPACE + shift,
+                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                },
+                            },
+                            ShaderVisibility: visibility,
+                        });
+                    }
+                }
+                for (n, s) in t.static_samplers.iter().enumerate() {
+                    samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                        Filter: D3D12_FILTER(
+                            s.filter_for_host(job.aniso_point_mip_supported) as i32,
+                        ),
+                        AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                        AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                        AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                        MipLODBias: s.mip_lod_bias,
+                        MaxAnisotropy: s.max_anisotropy,
+                        ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                        BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                        MinLOD: s.min_lod,
+                        MaxLOD: s.max_lod,
+                        ShaderRegister: n as u32,
+                        RegisterSpace: SAMPLER_SPACE + shift,
+                        ShaderVisibility: visibility,
+                    });
+                }
+                bound.push(stage);
+            }
+
+            let pair = |params: &mut Vec<D3D12_ROOT_PARAMETER1>, space: u32| {
+                let first = params.len() as u32;
+                for (kind, register) in [
+                    (D3D12_ROOT_PARAMETER_TYPE_SRV, victory_shader::emit::VIEW_MARKS),
+                    (D3D12_ROOT_PARAMETER_TYPE_UAV, victory_shader::emit::VIEW_WRITES),
+                ] {
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: kind,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: register,
+                                RegisterSpace: space,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                            },
+                        },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                    });
+                }
+                (first, first + 1)
+            };
+            let mesh_marks = flat_cs
+                .view_marks
+                .then(|| pair(&mut params, MEMORY_SPACE + MESH_COMPUTE_SPACES));
+            let marks = ps_stage_info
+                .is_some_and(|(h, _)| h.view_marks)
+                .then(|| pair(&mut params, MEMORY_SPACE));
+
+            let first = params.len() as u32;
+            let (uav, srv) = (D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER_TYPE_SRV);
+            let (all, vertex) = (D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_VERTEX);
+            for (register, kind, visibility) in [
+                (0, uav, all),
+                (1, uav, all),
+                (2, uav, all),
+                (0, srv, vertex),
+                (1, srv, vertex),
+                (2, srv, vertex),
+                (MESH_FLAT_TABLE, srv, all),
+            ] {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: kind,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: register,
+                            RegisterSpace: MESH_OUT_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+            let outputs = [first, first + 1, first + 2];
+            let inputs = [first + 3, first + 4, first + 5];
+            let table = first + 6;
+
+            let (root, root_blob) = root_signature(&host.device, &params, &samplers, false).ok()?;
+            let bytes = |dxil: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: dxil.as_ptr().cast(),
+                BytecodeLength: dxil.len(),
+            };
+            let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: borrowed pointer outliving the call.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                CS: bytes(&flat_cs.dxil),
+                ..Default::default()
+            };
+            let cs_name = super::library::name("mesh-flat-cs", &root_blob, &[&flat_cs.dxil], "");
+            let compute = super::library::pipeline(
+                &cs_name,
+                |library, name| unsafe { library.LoadComputePipeline(name, &cs_desc) },
+                || unsafe { host.device.CreateComputePipelineState(&cs_desc) },
+            )
+            .ok()?;
+
+            let ps_dxil = ps_stage_info.map_or(&[][..], |(_, b)| b);
+            let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                // SAFETY: borrowed pointer outliving the call.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                VS: bytes(&flat_vs.dxil),
+                PS: if ps_dxil.is_empty() {
+                    D3D12_SHADER_BYTECODE::default()
+                } else {
+                    bytes(ps_dxil)
+                },
+                BlendState: job.blend,
+                SampleMask: job.sample_mask,
+                RasterizerState: job.rasterizer,
+                DepthStencilState: job.depth,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: job.num_rts,
+                RTVFormats: job.rt_formats,
+                DSVFormat: job.depth_format,
+                SampleDesc: job.samples,
+                ..Default::default()
+            };
+            let gfx_name = super::library::name(
+                "mesh-flat",
+                &root_blob,
+                &[&flat_vs.dxil, ps_dxil],
+                &job.state_desc,
+            );
+            let graphics = super::library::pipeline(
+                &gfx_name,
+                |library, name| unsafe { library.LoadGraphicsPipeline(name, &gfx_desc) },
+                || unsafe { host.device.CreateGraphicsPipelineState(&gfx_desc) },
+            )
+            .ok()?;
+            crate::host::name(&compute, || format!("{} flat cs", job.label));
+            crate::host::name(&graphics, || format!("{} flat gfx", job.label));
+            Some(FlatPipeline {
+                root,
+                compute,
+                graphics,
+                stages: bound,
+                marks,
+                mesh_marks,
+                outputs,
+                inputs,
+                table,
+            })
+        })();
+        match built {
+            Some(pair) => {
+                let _ = slot.ready.set(pair);
+                slot.state.store(2, Release);
+            }
+            None => {
+                slot.state.store(3, Release);
+            }
+        }
+        if !FLAT_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) {
+            return;
+        }
+        FLAT_MAKING.fetch_sub(1, Relaxed);
+    }
+}
+
 /// A mesh pipeline drawn without mesh shaders (issue #3): its mesh program
 /// runs as compute ([`victory_shader::emit::MeshFallback`]) under the
 /// pipeline's root signature, then [`HostPipeline::pso`] (the fallback
@@ -502,6 +869,7 @@ fn ms_vs_worker_loop(id: u32) {
 pub(crate) struct MeshFallback {
     pub(crate) compute: ID3D12PipelineState,
     pub(crate) ms_vs: Option<Arc<MsVsSlot>>,
+    pub(crate) flat: Option<Arc<FlatSlot>>,
     pub(crate) layout: victory_shader::emit::MeshLayout,
     /// Root parameters of `u0`, `u1` and `u2` in `MESH_OUT_SPACE`.
     pub(crate) outputs: [u32; 3],
@@ -531,6 +899,30 @@ impl MeshFallback {
             }
             _ => None,
         }
+    }
+
+    /// Returns the flattened `(flat_root, flat_cs, flat_gfx)` pipeline if ready;
+    /// queues background compilation on first query so `ei_flat=1` never stalls.
+    pub(crate) fn flat_pipeline(&self) -> Option<&FlatPipeline> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        let slot = self.flat.as_ref()?;
+        match slot.state.load(Acquire) {
+            2 => slot.ready.get(),
+            0 => {
+                if slot.state.compare_exchange(0, 1, AcqRel, Relaxed).is_ok() {
+                    enqueue_flat_slot(slot.clone());
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Non-blocking check whether the flattened pipeline is already compiled.
+    pub(crate) fn flat_ready(&self) -> bool {
+        self.flat
+            .as_ref()
+            .is_some_and(|s| s.state.load(std::sync::atomic::Ordering::Acquire) == 2)
     }
 }
 
@@ -1036,12 +1428,35 @@ impl HostPipeline {
                 })),
                 _ => None,
             };
+            let flat = match (&f.flat_compute, &f.flat_vertex) {
+                (Some(_), Some(_)) if !f.expanded => Some(Arc::new(FlatSlot {
+                    state: std::sync::atomic::AtomicU8::new(0),
+                    ready: std::sync::OnceLock::new(),
+                    job: std::sync::Mutex::new(Some(FlatJob {
+                        mesh_shader: stages[0].0.clone(),
+                        ps_shader: stages.get(1).map(|&(s, _)| s.clone()),
+                        state_desc: state.clone(),
+                        blend: g.blend,
+                        sample_mask: g.sample_mask,
+                        rasterizer: g.rasterizer,
+                        depth: g.depth,
+                        num_rts: g.targets.NumRenderTargets,
+                        rt_formats: g.targets.RTFormats,
+                        depth_format: g.depth_format,
+                        samples: g.samples,
+                        aniso_point_mip_supported,
+                        label: format!("{shaders:?}"),
+                    })),
+                })),
+                _ => None,
+            };
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 fallback: Some(MeshFallback {
                     compute: compute_pso,
                     ms_vs,
+                    flat,
                     layout: f.layout,
                     outputs,
                     inputs,

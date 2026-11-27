@@ -58,6 +58,27 @@ pub(crate) const DRAW_INDEXED_STRIDE: u32 = 20;
 pub(crate) const MAX_MERGE_RECORDS: usize = 64;
 /// Max distinct `ID3D12Resource` buffers (`args`/`count`) bound in one `ConvertMerge` run.
 pub(crate) const MAX_MERGE_BUFS: usize = 6;
+/// Byte offset of the 1-record `D3D12_DISPATCH_ARGUMENTS` written by `ConvertFlat`.
+pub(crate) const FLAT_DISPATCH_OFF: u32 = 0;
+/// Byte offset of the 1-record `D3D12_DRAW_INDEXED_ARGUMENTS` written by `ConvertFlat`.
+pub(crate) const FLAT_DRAW_OFF: u32 = 16;
+/// Byte offset of the per-run flat table (`t3` in `MESH_OUT_SPACE`) inside `commands`.
+pub(crate) const FLAT_TABLE_OFF: u32 = 256;
+
+/// Bytes required in `ScratchPool::Commands` for a flattened run (`ei_flat=1`).
+pub(crate) fn flat_commands_len(total_records: u32, cs_ud_dwords: u32, gfx_ud_dwords: u32) -> u64 {
+    let n = u64::from(total_records.min(MAX_MERGE_RECORDS as u32));
+    let table = if gfx_ud_dwords > 0 {
+        u64::from(victory_shader::emit::MESH_FLAT_GFX_UD_OFF)
+            + n * u64::from(victory_shader::emit::MESH_FLAT_UD_STRIDE)
+    } else if cs_ud_dwords > 0 {
+        u64::from(victory_shader::emit::MESH_FLAT_CS_UD_OFF)
+            + n * u64::from(victory_shader::emit::MESH_FLAT_UD_STRIDE)
+    } else {
+        u64::from(victory_shader::emit::MESH_FLAT_CS_UD_OFF)
+    };
+    u64::from(FLAT_TABLE_OFF) + table
+}
 /// Bytes per draw command: a root SRV address and an indexed draw (padded)
 /// or an unindexed one.
 pub(crate) const fn draw_stride(expanded: bool) -> u32 {
@@ -310,6 +331,167 @@ void main(uint tid : SV_GroupIndex) {
 }
 "#;
 
+/// Flattened per-run conversion pass (`ei_flat=1`): packs up to 64 records
+/// into ONE `Dispatch(total_groups, 1, 1)` at offset 0, ONE
+/// `DrawIndexed(primitives*3*total_groups, 1, 0, 0, 0)` at offset 16, and the
+/// flat table at offset 256 (`end[64]`, `start[64]`, `cs_ud[R][32]`, `gfx_ud[R][32]`).
+const SOURCE_FLAT: &str = r#"
+#define RS_FLAT "RootConstants(num32BitConstants=16, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7)"
+cbuffer FlatPlan : register(b0) {
+    uint total_records; uint capacity; uint primitives; uint flags;
+    uint cs_ud_dwords; uint gfx_ud_dwords; uint _r6; uint _r7;
+    uint _r8; uint _r9; uint _r10; uint _r11;
+    uint _r12; uint _r13; uint _r14; uint _r15;
+};
+ByteAddressBuffer meta : register(t0);
+RWByteAddressBuffer commands : register(u0);
+RWByteAddressBuffer budget : register(u1);
+RWByteAddressBuffer buf0 : register(u2);
+RWByteAddressBuffer buf1 : register(u3);
+RWByteAddressBuffer buf2 : register(u4);
+RWByteAddressBuffer buf3 : register(u5);
+RWByteAddressBuffer buf4 : register(u6);
+RWByteAddressBuffer buf5 : register(u7);
+static const uint BUDGET = 1u << 27;
+
+uint load_buf(uint slot, uint off) {
+    [branch] switch (slot) {
+        case 0u: return buf0.Load(off);
+        case 1u: return buf1.Load(off);
+        case 2u: return buf2.Load(off);
+        case 3u: return buf3.Load(off);
+        case 4u: return buf4.Load(off);
+        default: return buf5.Load(off);
+    }
+}
+
+groupshared uint gs_g[64];
+groupshared uint gs_charge[64];
+groupshared uint gs_used[64];
+
+[RootSignature(RS_FLAT)]
+[numthreads(64, 1, 1)]
+void main(uint tid : SV_GroupIndex) {
+    uint g = 0u;
+    uint charge = 0u;
+    if (tid < total_records) {
+        uint4 m = meta.Load4(tid * 16u);
+        uint rec_flags = m.x;
+        if ((rec_flags & 32u) == 0u) {
+            if ((rec_flags & 1u) != 0u) {
+                g = m.y;
+            } else {
+                uint args_slot = (rec_flags >> 8u) & 0xffu;
+                uint count_slot = (rec_flags >> 16u) & 0xffu;
+                uint rec_idx = rec_flags >> 24u;
+                bool active = true;
+                if ((rec_flags & 2u) != 0u) {
+                    uint n = min(load_buf(count_slot, m.z), m.w);
+                    active = rec_idx < n;
+                }
+                if (active) {
+                    g = load_buf(args_slot, m.y);
+                    if ((rec_flags & 4u) != 0u) {
+                        uint gy = (rec_flags & 8u) != 0u ? load_buf(args_slot, m.y + 4u) : 1u;
+                        uint gz = (rec_flags & 16u) != 0u ? load_buf(args_slot, m.y + 8u) : 1u;
+                        if (g > 65535u || gy == 0u || gz == 0u) {
+                            g = 0u;
+                        } else {
+                            charge = 1u;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ((flags & 2u) != 0u && g > 1u) {
+        g = 1u;
+    }
+    gs_g[tid] = g;
+    gs_charge[tid] = charge;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid == 0u) {
+        uint has_budget = flags & 1u;
+        uint used = 0u;
+        uint cap_refused = 0u;
+        uint budget_refused = 0u;
+        uint biggest = 0u;
+        uint groups = 0u;
+        for (uint i = 0u; i < total_records; i++) {
+            uint gi = gs_g[i];
+            groups += gi;
+            if (has_budget != 0u && gs_charge[i] != 0u && gi > 0u) {
+                uint cost = gi * 128u;
+                biggest = max(biggest, cost);
+                uint prev = 0u;
+                budget.InterlockedAdd(0, cost, prev);
+                if (prev >= BUDGET || cost > BUDGET - prev) {
+                    budget_refused += 1u;
+                    gi = 0u;
+                }
+            }
+            if (gi > capacity - used) {
+                if (gi > 0u) {
+                    cap_refused += 1u;
+                }
+                gi = 0u;
+            }
+            gs_used[i] = used;
+            gs_g[i] = gi;
+            used += gi;
+        }
+        // Single Dispatch(total_groups, 1, 1) at offset 0.
+        commands.Store3(0u, uint3(used, 1u, 1u));
+        // Single DrawIndexed(primitives * 3 * total_groups, 1, 0, 0, 0) at offset 16.
+        commands.Store4(16u, uint4(primitives * 3u * used, 1u, 0u, 0u));
+        commands.Store(32u, 0u);
+        if (has_budget != 0u) {
+            uint told;
+            if (cap_refused > 0u) {
+                budget.InterlockedAdd(20, cap_refused, told);
+            }
+            if (budget_refused > 0u) {
+                budget.InterlockedAdd(12, budget_refused, told);
+            }
+            if (biggest >= (1u << 22)) {
+                budget.InterlockedMax(16, biggest, told);
+            }
+            budget.InterlockedAdd(24, groups, told);
+            budget.InterlockedAdd(28, total_records, told);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Flat table starts at byte offset 256 (`FLAT_TABLE_OFF`):
+    //   +0..+256:    end[0..64]   (padded with 0xFFFFFFFF for tid >= total_records)
+    //   +256..+512:  start[0..64]
+    //   +512..+8704: cs_ud[tid][0..cs_ud_dwords]   (stride 128 bytes)
+    //   +8704..:     gfx_ud[tid][0..gfx_ud_dwords] (stride 128 bytes)
+    uint end_val = tid < total_records ? (gs_used[tid] + gs_g[tid]) : 0xffffffffu;
+    uint start_val = tid < total_records ? gs_used[tid] : 0u;
+    commands.Store(256u + tid * 4u, end_val);
+    commands.Store(512u + tid * 4u, start_val);
+
+    if (tid < total_records) {
+        if (cs_ud_dwords > 0u) {
+            uint cs_meta_base = (total_records * 4u + tid * cs_ud_dwords) * 4u;
+            uint cs_dst_base = 256u + 512u + tid * 128u;
+            for (uint k = 0u; k < cs_ud_dwords; k += 4u) {
+                commands.Store4(cs_dst_base + k * 4u, meta.Load4(cs_meta_base + k * 4u));
+            }
+        }
+        if (gfx_ud_dwords > 0u) {
+            uint gfx_meta_base = (total_records * (4u + cs_ud_dwords) + tid * gfx_ud_dwords) * 4u;
+            uint gfx_dst_base = 256u + 8704u + tid * 128u;
+            for (uint j = 0u; j < gfx_ud_dwords; j += 4u) {
+                commands.Store4(gfx_dst_base + j * 4u, meta.Load4(gfx_meta_base + j * 4u));
+            }
+        }
+    }
+}
+"#;
+
 pub(crate) struct Convert {
     pub(crate) root: ID3D12RootSignature,
     pub(crate) pso: ID3D12PipelineState,
@@ -350,6 +532,66 @@ pub(crate) fn convert_merge() -> Option<&'static Convert> {
                     None
                 }
             }
+        })
+        .as_ref()
+}
+
+/// The flattened-run conversion pass (`ei_flat=1`) on the host device, made once.
+pub(crate) fn convert_flat() -> Option<&'static Convert> {
+    static CONVERT_FLAT: std::sync::OnceLock<Option<Convert>> = std::sync::OnceLock::new();
+    CONVERT_FLAT
+        .get_or_init(|| {
+            let device = &crate::host::host()?.device;
+            match make_source(device, SOURCE_FLAT, s!("mesh_indirect_flat")) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no flat mesh fallback argument pass: ei_flat falls back");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Global rootless command signatures for `ei_flat=1`: one 12-byte `Dispatch`
+/// and one 20-byte `DrawIndexed` with zero per-record root descriptor changes.
+pub(crate) struct FlatSignatures {
+    pub(crate) dispatch: ID3D12CommandSignature,
+    pub(crate) draw_indexed: ID3D12CommandSignature,
+}
+// SAFETY: D3D12 command signatures are free-threaded.
+unsafe impl Send for FlatSignatures {}
+// SAFETY: as above.
+unsafe impl Sync for FlatSignatures {}
+
+pub(crate) fn flat_signatures() -> Option<&'static FlatSignatures> {
+    static FLAT_SIGS: std::sync::OnceLock<Option<FlatSignatures>> = std::sync::OnceLock::new();
+    FLAT_SIGS
+        .get_or_init(|| {
+            let device = &crate::host::host()?.device;
+            let make_one = |kind: D3D12_INDIRECT_ARGUMENT_TYPE, stride: u32| {
+                let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: kind,
+                    ..Default::default()
+                };
+                let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                    ByteStride: stride,
+                    NumArgumentDescs: 1,
+                    pArgumentDescs: &arg,
+                    NodeMask: 0,
+                };
+                let mut sig: Option<ID3D12CommandSignature> = None;
+                // SAFETY: rootless signature with live desc.
+                unsafe { device.CreateCommandSignature(&desc, None, &mut sig).ok()? };
+                sig
+            };
+            Some(FlatSignatures {
+                dispatch: make_one(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?,
+                draw_indexed: make_one(
+                    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+                    DRAW_INDEXED_STRIDE,
+                )?,
+            })
         })
         .as_ref()
 }
@@ -774,6 +1016,71 @@ pub(crate) fn record_merge(
     #[cfg(not(feature = "diagnostics"))]
     let g1 = false;
     constants[13] = u32::from(budget_gpu.is_some()) | (u32::from(g1) << 1);
+    // SAFETY: an open list; our root signature and pipeline, and buffers kept alive on `list`.
+    unsafe {
+        if bind_pso {
+            list.SetComputeRootSignature(&c.root);
+            list.SetPipelineState(&c.pso);
+        }
+        list.SetComputeRoot32BitConstants(0, 16, constants.as_ptr().cast(), 0);
+        list.SetComputeRootShaderResourceView(1, meta_gpu);
+        list.SetComputeRootUnorderedAccessView(2, commands_gpu);
+        list.SetComputeRootUnorderedAccessView(3, budget_gpu.unwrap_or(commands_gpu));
+        for s in 0..MAX_MERGE_BUFS {
+            let addr = buf_gpus.get(s).copied().unwrap_or(commands_gpu);
+            list.SetComputeRootUnorderedAccessView(4 + s as u32, addr);
+        }
+        list.Dispatch(1, 1, 1);
+    }
+}
+
+/// Root constants for [`record_flat`] (`FlatPlan` in `SOURCE_FLAT`).
+pub(crate) fn plan_flat(
+    total_records: u32,
+    layout: &victory_shader::emit::MeshLayout,
+    regions: &Regions,
+    cs_ud_dwords: u32,
+    gfx_ud_dwords: u32,
+) -> [u32; 16] {
+    [
+        total_records,
+        regions.capacity,
+        layout.max_primitives,
+        0,
+        cs_ud_dwords,
+        gfx_ud_dwords,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
+/// Records one flattened-run conversion dispatch (`[numthreads(64, 1, 1)]`)
+/// writing 1 `Dispatch`, 1 `DrawIndexed`, and the per-run flat table (`t3`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_flat(
+    list: &ID3D12GraphicsCommandList,
+    c: &Convert,
+    plan: &[u32; 16],
+    meta_gpu: u64,
+    commands_gpu: u64,
+    budget_gpu: Option<u64>,
+    buf_gpus: &[u64],
+    bind_pso: bool,
+) {
+    let mut constants = *plan;
+    #[cfg(feature = "diagnostics")]
+    let g1 = crate::live::mesh_g1();
+    #[cfg(not(feature = "diagnostics"))]
+    let g1 = false;
+    constants[3] = u32::from(budget_gpu.is_some()) | (u32::from(g1) << 1);
     // SAFETY: an open list; our root signature and pipeline, and buffers kept alive on `list`.
     unsafe {
         if bind_pso {
