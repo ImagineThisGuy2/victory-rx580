@@ -206,13 +206,43 @@ public partial class MainWindow : Window
          (_mainShaderCache.Files == 0 ||
           (_mainPipelineCache.HasKnownPipelines && _mainPipelineCache.WarmDoneCount == 0)));
 
+    private bool? _basicPrepShown;
+    private const double BasicHeight = 430;
+    private const double BasicHeightWithPrep = 530;
+
+    /// The prep card appears only after the async cache scan, so the window must grow
+    /// (or shrink back) then too, not only when the view mode is applied.
+    private void FitBasicHeight(bool showPrep)
+    {
+        if (!IsBasicMode || WindowState != WindowState.Normal || _basicPrepShown == showPrep)
+        {
+            return;
+        }
+
+        _basicPrepShown = showPrep;
+        double target = showPrep ? BasicHeightWithPrep : BasicHeight;
+        double current = double.IsNaN(Height) || Height <= 0 ? ActualHeight : Height;
+        if (Math.Abs(current - target) < 1)
+        {
+            return;
+        }
+
+        Height = target;
+        if (IsLoaded)
+        {
+            Rect work = SystemParameters.WorkArea;
+            Top = Math.Clamp(Top, work.Top, Math.Max(work.Top, work.Bottom - target));
+        }
+    }
+
     private void ApplyViewMode(LauncherViewMode mode, bool animate)
     {
         _activeViewMode = mode;
         bool basic = mode == LauncherViewMode.Basic;
 
         double targetWidth = basic ? 720 : 1000;
-        double targetHeight = basic ? (ShouldShowBasicPrepCard() ? 510 : 430) : 748;
+        _basicPrepShown = basic ? ShouldShowBasicPrepCard() : null;
+        double targetHeight = basic ? (ShouldShowBasicPrepCard() ? BasicHeightWithPrep : BasicHeight) : 748;
         double targetMinWidth = basic ? 640 : 900;
         double targetMinHeight = basic ? 392 : 656;
 
@@ -434,6 +464,7 @@ public partial class MainWindow : Window
         // In Basic mode, show Prepare ONLY when shaders are missing, pipeline warm is pending, or preparation is running.
         bool showBasicPrep = ShouldShowBasicPrepCard();
         BasicShaderPrepCard.Visibility = showBasicPrep ? Visibility.Visible : Visibility.Collapsed;
+        FitBasicHeight(showBasicPrep);
         if (!IsPreparing)
         {
             if (_mainShaderCache.Files == 0)
