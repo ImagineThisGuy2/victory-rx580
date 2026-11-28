@@ -118,7 +118,8 @@ public sealed partial class ProcessSessionService : IDisposable
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
-                CreateNoWindow = plan.LowPriority,
+                // Output goes to the log file; never show an empty console window.
+                CreateNoWindow = true,
             };
 
             // Clear inherited VICTORY_* vars so only the launch plan applies.
