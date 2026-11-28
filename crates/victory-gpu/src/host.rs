@@ -7108,6 +7108,24 @@ impl Meter {
             }
             #[cfg(feature = "diagnostics")]
             {
+                let cap = crate::live::tex_cap();
+                let aux = crate::live::effective_tex_cap_aux();
+                let press = crate::live::tex_cap_pressure();
+                let (n_capped, saved_bytes) = crate::resource::tex_cap_stats();
+                if cap > 0 || n_capped > 0 {
+                    let vram = crate::resource::cached_vram_mb().map_or_else(
+                        || "-/-".to_string(),
+                        |(used, budget)| format!("{:.1}/{:.1}G", used / 1e3, budget / 1e3),
+                    );
+                    tracing::info!(
+                        "tex_cap({cap}/{aux}, pressure={}): {n_capped} capped, saved {:.0} MB, VRAM {vram}",
+                        u8::from(press),
+                        saved_bytes as f64 / (1024.0 * 1024.0),
+                    );
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            {
                 if crate::live::skip_shaders_active() || live_skipped > 0.0 {
                     tracing::info!(
                         "live skip_shaders: {live_skipped:.1} commands/frame ({})",

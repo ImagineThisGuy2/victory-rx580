@@ -29,10 +29,10 @@ const SLOTS: [(&str, &[&str]); 9] = [
     ("gpu_timing", &["0", "1"]),
 ];
 
-const BOX_W: i32 = 420;
+const BOX_W: i32 = 460;
 const LINE_H: i32 = 18;
 const PAD: i32 = 8;
-const LINES: i32 = 30;
+const LINES: i32 = 31;
 const BOX_H: i32 = PAD * 2 + LINES * LINE_H;
 
 const WHITE: u32 = 0x00E8_E8E8;
@@ -519,6 +519,33 @@ fn lines() -> Vec<Vec<(String, u32)>> {
                     sp_b as f64 / 1e6,
                 ),
                 color,
+            ),
+        ]);
+    }
+    {
+        let cap = crate::live::tex_cap();
+        let aux = crate::live::effective_tex_cap_aux();
+        let press = crate::live::tex_cap_pressure();
+        let (n_capped, saved_bytes) = crate::resource::tex_cap_stats();
+        let vram_str = crate::resource::cached_vram_mb().map_or_else(
+            || "-/-".to_string(),
+            |(used, budget)| format!("{:.1}/{:.1}G", used / 1e3, budget / 1e3),
+        );
+        let active = cap > 0 || n_capped > 0;
+        let label = if cap > 0 {
+            let p = if press { "p" } else { "" };
+            format!("tex_cap({cap}/{aux}{p}): ")
+        } else {
+            "tex_cap: ".to_string()
+        };
+        out.push(vec![
+            (label, CYAN),
+            (
+                format!(
+                    "{n_capped} capped, saved {:.0} MB, VRAM {vram_str}",
+                    saved_bytes as f64 / (1024.0 * 1024.0),
+                ),
+                if active { GREEN } else { GRAY },
             ),
         ]);
     }

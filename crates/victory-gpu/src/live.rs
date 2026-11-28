@@ -183,6 +183,15 @@ static COPY_SUB: AtomicBool = AtomicBool::new(false);
 static COPY_LAZY: AtomicBool = AtomicBool::new(false);
 /// Task L part 3: per-frame new-area upload budgets for cold `memory::prepare` + new heap textures (`copy_budget`: 0 off default, 1 on).
 static COPY_BUDGET: AtomicBool = AtomicBool::new(false);
+/// Task M: maximum texture dimension for BC-compressed streamed world textures
+/// (`tex_cap`: `0` off default, or `256` | `512` | `1024`, or any POT `64..=4096`).
+static TEX_CAP: AtomicU32 = AtomicU32::new(0);
+/// Task M: optional tighter cap for BC4/BC5 auxiliary maps (`tex_cap_aux`: `0` = auto `tex_cap / 2`, or POT `64..=4096`).
+static TEX_CAP_AUX: AtomicU32 = AtomicU32::new(0);
+/// Task M: dynamically halve `tex_cap` / `tex_cap_aux` (floor 128) when VRAM >= 90% of budget (`tex_cap_pressure`: 0 off default, 1 on).
+static TEX_CAP_PRESSURE: AtomicBool = AtomicBool::new(false);
+/// Monotonically bumped whenever `tex_cap`, `tex_cap_aux`, or `tex_cap_pressure` changes live.
+static TEX_CAP_GEN: AtomicU64 = AtomicU64::new(1);
 /// Task K: 64-shard cache-aligned 2 MiB `GUARDS` + zero-lock-across-`VirtualProtect`/`save`
 /// + lock-free `BUSY_RANGES` fast path (`guards_shard`: 0 off default, 1 on).
 static GUARDS_SHARD: AtomicBool = AtomicBool::new(false);
@@ -460,6 +469,22 @@ pub(crate) fn init() {
         let copy_budget = std::env::var("VICTORY_COPY_BUDGET")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         COPY_BUDGET.store(copy_budget, Relaxed);
+        let tex_cap = std::env::var("VICTORY_TEX_CAP")
+            .or_else(|_| std::env::var("VICTORY_TEXTURE_MAX_DIM"))
+            .ok()
+            .and_then(|v| parse_tex_cap(&v))
+            .unwrap_or(0);
+        TEX_CAP.store(tex_cap, Relaxed);
+        let tex_cap_aux = std::env::var("VICTORY_TEX_CAP_AUX")
+            .or_else(|_| std::env::var("VICTORY_TEXTURE_MAX_DIM_AUX"))
+            .ok()
+            .and_then(|v| parse_tex_cap_aux(&v))
+            .unwrap_or(0);
+        TEX_CAP_AUX.store(tex_cap_aux, Relaxed);
+        let tex_cap_pressure = std::env::var("VICTORY_TEX_CAP_PRESSURE")
+            .or_else(|_| std::env::var("VICTORY_TEXTURE_PRESSURE_CAP"))
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        TEX_CAP_PRESSURE.store(tex_cap_pressure, Relaxed);
         let guards_shard = std::env::var("VICTORY_GUARDS_SHARD")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         GUARDS_SHARD.store(guards_shard, Relaxed);
@@ -903,6 +928,70 @@ pub(crate) fn copy_lazy() -> bool {
 pub(crate) fn copy_budget() -> bool {
     init();
     COPY_BUDGET.load(Relaxed) || COPY_FAST.load(Relaxed)
+}
+
+/// Task M: primary BC texture dimension cap (`0` = off; e.g. `256`, `512`, `1024`).
+#[inline]
+pub(crate) fn tex_cap() -> u32 {
+    init();
+    TEX_CAP.load(Relaxed)
+}
+
+/// Task M: raw BC4/BC5 auxiliary texture cap (`0` = auto `tex_cap / 2`).
+#[inline]
+pub(crate) fn tex_cap_aux() -> u32 {
+    init();
+    TEX_CAP_AUX.load(Relaxed)
+}
+
+/// Task M: effective BC4/BC5 auxiliary cap (`tex_cap_aux` if explicitly set, else
+/// `(tex_cap / 2).max(64)` when `tex_cap > 0`, else `0`).
+#[inline]
+pub(crate) fn effective_tex_cap_aux() -> u32 {
+    init();
+    let aux = TEX_CAP_AUX.load(Relaxed);
+    if aux > 0 {
+        aux
+    } else {
+        let cap = TEX_CAP.load(Relaxed);
+        if cap > 0 { (cap / 2).max(64) } else { 0 }
+    }
+}
+
+/// Task M: step down `tex_cap` / `tex_cap_aux` further when VRAM >= 90% of budget.
+#[inline]
+pub(crate) fn tex_cap_pressure() -> bool {
+    init();
+    TEX_CAP_PRESSURE.load(Relaxed)
+}
+
+/// Monotonic generation bumped whenever any `tex_cap*` switch changes live.
+#[inline]
+pub(crate) fn tex_cap_gen() -> u64 {
+    init();
+    TEX_CAP_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn parse_tex_cap(val: &str) -> Option<u32> {
+    let t = val.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "0" | "off" | "false" | "no" | "none" => Some(0),
+        _ => t
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| (64..=4096).contains(&n) && n.is_power_of_two()),
+    }
+}
+
+fn parse_tex_cap_aux(val: &str) -> Option<u32> {
+    let t = val.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "0" | "off" | "false" | "no" | "auto" => Some(0),
+        _ => t
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| (64..=4096).contains(&n) && n.is_power_of_two()),
+    }
 }
 
 #[inline]
@@ -1774,6 +1863,39 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid copy_budget ignored");
                 }
             }
+            "tex_cap" => {
+                if let Some(next) = parse_tex_cap(val) {
+                    let prev = TEX_CAP.swap(next, Relaxed);
+                    if prev != next {
+                        TEX_CAP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        tracing::info!("live: tex_cap={next} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid tex_cap ignored (expect 0|256|512|1024 or POT 64..=4096)");
+                }
+            }
+            "tex_cap_aux" => {
+                if let Some(next) = parse_tex_cap_aux(val) {
+                    let prev = TEX_CAP_AUX.swap(next, Relaxed);
+                    if prev != next {
+                        TEX_CAP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        tracing::info!("live: tex_cap_aux={next} applied");
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid tex_cap_aux ignored (expect 0/auto or POT 64..=4096)");
+                }
+            }
+            "tex_cap_pressure" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = TEX_CAP_PRESSURE.swap(next, Relaxed);
+                    if prev != next {
+                        TEX_CAP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        tracing::info!("live: tex_cap_pressure={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid tex_cap_pressure ignored");
+                }
+            }
             "guards_shard" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = GUARDS_SHARD.swap(next, Relaxed);
@@ -2352,5 +2474,37 @@ mod tests {
         assert!(copy_fast() && copy_sub() && copy_lazy() && copy_budget());
         apply_text("copy_fast=0\n");
         assert!(!copy_fast() && !copy_sub() && !copy_lazy() && !copy_budget());
+    }
+
+    #[test]
+    fn taskm_tex_cap_switches_default_off_and_toggle_live() {
+        assert_eq!(tex_cap(), 0);
+        assert_eq!(tex_cap_aux(), 0);
+        assert_eq!(effective_tex_cap_aux(), 0);
+        assert!(!tex_cap_pressure());
+        let g0 = tex_cap_gen();
+        apply_text("tex_cap=512\n");
+        assert_eq!(tex_cap(), 512);
+        assert_eq!(tex_cap_aux(), 0);
+        assert_eq!(effective_tex_cap_aux(), 256);
+        let g1 = tex_cap_gen();
+        assert!(g1 > g0);
+        apply_text("tex_cap_aux=128\ntex_cap_pressure=1\n");
+        assert_eq!(tex_cap_aux(), 128);
+        assert_eq!(effective_tex_cap_aux(), 128);
+        assert!(tex_cap_pressure());
+        assert!(tex_cap_gen() > g1);
+        apply_text("tex_cap=1024\ntex_cap_aux=auto\n");
+        assert_eq!(tex_cap(), 1024);
+        assert_eq!(tex_cap_aux(), 0);
+        assert_eq!(effective_tex_cap_aux(), 512);
+        // Invalid non-POT values are ignored without changing state.
+        apply_text("tex_cap=300\ntex_cap_aux=99\n");
+        assert_eq!(tex_cap(), 1024);
+        assert_eq!(tex_cap_aux(), 0);
+        apply_text("tex_cap=0\ntex_cap_aux=0\ntex_cap_pressure=0\n");
+        assert_eq!(tex_cap(), 0);
+        assert_eq!(effective_tex_cap_aux(), 0);
+        assert!(!tex_cap_pressure());
     }
 }

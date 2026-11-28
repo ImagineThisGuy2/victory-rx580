@@ -913,6 +913,8 @@ pub(crate) struct HostTexture {
     pub(crate) title_mips: u16,
     /// Number of top console mips omitted when creating `texture`.
     pub(crate) mip_drop: u16,
+    /// Estimated VRAM bytes saved by `mip_drop` (uncapped allocation minus `bytes`).
+    saved_bytes: u64,
     /// Its uploads from title memory (`crate::texture`), made on first use.
     pub(crate) staging: std::sync::Mutex<Option<std::sync::Arc<crate::texture::Staging>>>,
     /// Dense `watch::clean_bit` index of `staging`'s tracker once created
@@ -964,6 +966,7 @@ impl HostTexture {
             uploaded: false.into(),
             title_mips: td.MipLevels,
             mip_drop: 0,
+            saved_bytes: 0,
             staging: std::sync::Mutex::new(None),
             staging_clean_bit: std::sync::atomic::AtomicU32::new(u32::MAX),
             twin: std::sync::OnceLock::new(),
@@ -1035,10 +1038,17 @@ impl HostTexture {
         castable: Vec<u32>,
         title_mips: u16,
         mip_drop: u16,
+        uncapped_bytes: u64,
     ) -> Self {
         let mut h = Self::new(texture, state, castable);
         h.title_mips = title_mips;
         h.mip_drop = mip_drop;
+        if mip_drop > 0 {
+            let saved = uncapped_bytes.saturating_sub(h.bytes);
+            h.saved_bytes = saved;
+            TEX_CAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            TEX_CAP_SAVED_BYTES.fetch_add(saved, std::sync::atomic::Ordering::Relaxed);
+        }
         h
     }
 
@@ -1083,6 +1093,19 @@ static SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// uses, a format it cannot be viewed in): a new one replaced it.
 #[cfg(windows)]
 static REPLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Currently live host textures created with `mip_drop > 0` and the VRAM bytes
+/// saved relative to their uncapped allocations (Task M).
+#[cfg(windows)]
+static TEX_CAP_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static TEX_CAP_SAVED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Live `(capped_texture_count, saved_vram_bytes)` for the overlay and 5 s log.
+#[cfg(windows)]
+pub(crate) fn tex_cap_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (TEX_CAP_COUNT.load(Relaxed), TEX_CAP_SAVED_BYTES.load(Relaxed))
+}
 
 /// Host textures alive, their bytes and the bytes of those lists used,
 /// title textures that shared one (and the bytes that saved), those that
@@ -1119,6 +1142,10 @@ impl Drop for HostTexture {
         }
         TEXTURES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         TEXTURE_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        if self.mip_drop > 0 {
+            TEX_CAP_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            TEX_CAP_SAVED_BYTES.fetch_sub(self.saved_bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         if *self.used.get_mut() {
             USED.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1272,17 +1299,229 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     resource(this).host()
 }
 
-/// Computes the number of mips to drop for this texture under the current
-/// mip drop setting. Pure sampled textures with sufficient mips and size
-/// are scaled down to reduce VRAM consumption on low-VRAM GPUs.
+/// Whether `format` is a BC1–BC7 block-compressed texture (world/material/ped
+/// textures; excludes uncompressed UI/HUD/loading/font/LUT surfaces).
+/// Ported from `vix0e0e/VIctory-LITE` (`e66dcc25`, GPL-3).
+pub(crate) fn is_bc_format(format: u32) -> bool {
+    matches!(pc_format(format), 70..=84 | 94..=99)
+}
+
+/// Whether `format` is a BC4 or BC5 auxiliary material map (normal, roughness,
+/// AO, mask — never primary RGB albedo/UI).
+/// Ported from `vix0e0e/VIctory-LITE` (`e66dcc25`, GPL-3).
+pub(crate) fn is_bc_aux_format(format: u32) -> bool {
+    matches!(pc_format(format), 79..=84)
+}
+
+/// Cached local VRAM `(used_mb, budget_mb)`, refreshed every ~250 ms for
+/// pressure-based texture cap step-down and the overlay row.
 #[cfg(windows)]
-pub(crate) fn compute_mip_drop(desc: &ResourceDesc) -> u32 {
-    let drop = crate::texture::texture_mip_drop();
-    if drop == 0 {
+pub(crate) fn cached_vram_mb() -> Option<(f64, f64)> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST_SLOT: AtomicU64 = AtomicU64::new(0);
+    static LAST_USED_BITS: AtomicU64 = AtomicU64::new(0);
+    static LAST_BUDGET_BITS: AtomicU64 = AtomicU64::new(0);
+    let slot = now_ms() / 250 + 1;
+    if LAST_SLOT.load(Relaxed) != slot {
+        LAST_SLOT.store(slot, Relaxed);
+        if let Some([(used, budget), _]) = crate::host::video_memory() {
+            LAST_USED_BITS.store(used.to_bits(), Relaxed);
+            LAST_BUDGET_BITS.store(budget.to_bits(), Relaxed);
+        }
+    }
+    let budget = f64::from_bits(LAST_BUDGET_BITS.load(Relaxed));
+    if budget > 0.0 {
+        Some((f64::from_bits(LAST_USED_BITS.load(Relaxed)), budget))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn cached_vram_percent() -> u64 {
+    cached_vram_mb().map_or(0, |(used, budget)| {
+        if budget > 0.0 {
+            ((used * 100.0) / budget).max(0.0) as u64
+        } else {
+            0
+        }
+    })
+}
+
+#[cfg(windows)]
+fn tex_cap_setting() -> u32 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::tex_cap()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *CAP.get_or_init(|| {
+            std::env::var("VICTORY_TEX_CAP")
+                .or_else(|_| std::env::var("VICTORY_TEXTURE_MAX_DIM"))
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&n| (64..=4096).contains(&n) && n.is_power_of_two())
+                .unwrap_or(0)
+        })
+    }
+}
+
+#[cfg(windows)]
+fn tex_cap_aux_setting() -> u32 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::tex_cap_aux()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static AUX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *AUX.get_or_init(|| {
+            std::env::var("VICTORY_TEX_CAP_AUX")
+                .or_else(|_| std::env::var("VICTORY_TEXTURE_MAX_DIM_AUX"))
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&n| (64..=4096).contains(&n) && n.is_power_of_two())
+                .unwrap_or(0)
+        })
+    }
+}
+
+#[cfg(windows)]
+fn tex_cap_pressure_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::tex_cap_pressure()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("VICTORY_TEX_CAP_PRESSURE")
+                .or_else(|_| std::env::var("VICTORY_TEXTURE_PRESSURE_CAP"))
+                .is_ok_and(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+        })
+    }
+}
+
+#[cfg(windows)]
+fn tex_cap_gen() -> u64 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::tex_cap_gen()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        1
+    }
+}
+
+/// Computes top mips to drop for `tex_cap` / `tex_cap_aux` / `tex_cap_pressure`
+/// (Task M, ported from `vix0e0e/VIctory-LITE` `e66dcc25`, GPL-3).
+///
+/// Strictly NEVER caps:
+/// - `allow_cap == false` (D3D12 heap-placed / memory-aliased textures),
+/// - non-BC formats (uncompressed UI / HUD / fonts / LUTs),
+/// - non-power-of-two dimensions (banners / loading screens / 16:9 UI),
+/// - buffers, 3D textures, MSAA, render targets / depth / UAVs (`flags & 0x7 != 0`),
+/// - stand-in formats (`target_format(pc) != pc`),
+/// - short mip chains (`total_mips < 4`, typical of UI/splash cards),
+/// - textures where dropping would leave `< 2` host mips or break 4×4 BC alignment.
+pub(crate) fn compute_tex_cap_drop_explicit(
+    desc: &ResourceDesc,
+    cap: u32,
+    aux_cap: u32,
+    pressure: bool,
+    vram_pct: u64,
+    allow_cap: bool,
+) -> u32 {
+    if !allow_cap || !is_bc_format(desc.format) {
         return 0;
     }
-    let min_size = crate::texture::texture_mip_drop_min_size();
-    compute_mip_drop_explicit(desc, drop, min_size)
+    let mut eff_cap = if is_bc_aux_format(desc.format) {
+        if aux_cap > 0 {
+            aux_cap
+        } else if cap > 0 {
+            (cap / 2).max(64)
+        } else {
+            0
+        }
+    } else {
+        cap
+    };
+    if eff_cap == 0 {
+        return 0;
+    }
+    if pressure && vram_pct >= 90 {
+        eff_cap = (eff_cap / 2).max(128);
+    }
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    if desc.dimension == BUFFER
+        || desc.dimension == TEXTURE_3D
+        || desc.flags & TARGET_DEPTH_UNORDERED != 0
+        || desc.sample_count > 1
+        || target_format(pc_format(desc.format)) != pc_format(desc.format)
+        || !desc.width.is_power_of_two()
+        || !desc.height.is_power_of_two()
+    {
+        return 0;
+    }
+    let total_mips = mip_count(desc);
+    if total_mips < 4 {
+        return 0;
+    }
+    let largest = desc.width.max(u64::from(desc.height));
+    if largest <= u64::from(eff_cap) {
+        return 0;
+    }
+    let mut k = (0..total_mips.min(32))
+        .find(|&level| (largest >> level).max(1) <= u64::from(eff_cap))
+        .unwrap_or_else(|| total_mips.saturating_sub(1));
+    let block = element(pc_format(desc.format)).map_or(4, |(_, b)| b.max(4));
+    while k > 0 {
+        let w = desc.width >> k;
+        let h = u64::from(desc.height) >> k;
+        if total_mips > (k + 1)
+            && w >= block
+            && h >= block
+            && w.is_multiple_of(block)
+            && h.is_multiple_of(block)
+        {
+            return k;
+        }
+        k -= 1;
+    }
+    0
+}
+
+/// Computes the number of mips to drop for this texture under the current
+/// `tex_cap` and legacy `VICTORY_TEXTURE_MIP_DROP` settings.
+#[cfg(windows)]
+pub(crate) fn compute_mip_drop(desc: &ResourceDesc) -> u32 {
+    compute_mip_drop_for(desc, true)
+}
+
+#[cfg(windows)]
+fn compute_mip_drop_for(desc: &ResourceDesc, allow_tex_cap: bool) -> u32 {
+    let legacy = {
+        let drop = crate::texture::texture_mip_drop();
+        if drop == 0 {
+            0
+        } else {
+            compute_mip_drop_explicit(desc, drop, crate::texture::texture_mip_drop_min_size())
+        }
+    };
+    let cap = tex_cap_setting();
+    let aux = tex_cap_aux_setting();
+    let capped = if allow_tex_cap && (cap > 0 || aux > 0) {
+        let pressure = tex_cap_pressure_on();
+        let vram_pct = if pressure { cached_vram_percent() } else { 0 };
+        compute_tex_cap_drop_explicit(desc, cap, aux, pressure, vram_pct, true)
+    } else {
+        0
+    };
+    legacy.max(capped)
 }
 
 pub(crate) fn compute_mip_drop_explicit(desc: &ResourceDesc, drop: u32, min_size: u64) -> u32 {
@@ -1341,9 +1580,9 @@ pub(crate) fn compute_mip_drop_explicit(desc: &ResourceDesc, drop: u32, min_size
 /// Applies mip drop to host description `d` when eligible, returning
 /// `(title_mips, mip_drop)`.
 #[cfg(windows)]
-fn apply_mip_drop(d: &mut ResourceDesc, orig: &ResourceDesc) -> (u16, u16) {
+fn apply_mip_drop_for(d: &mut ResourceDesc, orig: &ResourceDesc, allow_tex_cap: bool) -> (u16, u16) {
     let total_mips = mip_count(orig);
-    let drop = compute_mip_drop(orig);
+    let drop = compute_mip_drop_for(orig, allow_tex_cap);
     if drop > 0 {
         d.width = (d.width >> drop).max(1);
         d.height = d.height.checked_shr(drop).unwrap_or(0).max(1);
@@ -1462,6 +1701,40 @@ static MEMORY: std::sync::Mutex<
     Option<std::collections::HashMap<MemoryKey, std::sync::Weak<HostTexture>>>,
 > = std::sync::Mutex::new(None);
 
+/// Inspects peer title textures registered at `address`, returning
+/// `(merged_uses_flags, aliased_or_placed_or_written)`.
+/// `aliased_or_placed_or_written` is `true` whenever `address` shares memory
+/// with any GPU-writable texture (`WRITTEN_TEXTURES_AT`), any D3D12
+/// heap-placed resource (`Backing::Placed`), or any peer with a different
+/// [`MemoryKey`] — such textures are never capped by `tex_cap`.
+#[cfg(windows)]
+fn inspect_peers_at(address: u64, key: Option<MemoryKey>, read_only: bool) -> (u32, bool) {
+    let mut aliased = WRITTEN_TEXTURES_AT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&address);
+    let mut uses = 0u32;
+    let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
+    for r in at
+        .get(&address)
+        .into_iter()
+        .flatten()
+        .map(|&r| resource(r as This))
+    {
+        if matches!(r.backing, Backing::Placed { .. }) || r.desc.flags & USES != 0 {
+            aliased = true;
+        }
+        if key.is_some() && memory_key(address, &r.desc) == key {
+            if !read_only {
+                uses |= host_desc(&r.desc).map_or(0, |h| h.flags & USES);
+            }
+        } else {
+            aliased = true;
+        }
+    }
+    (uses, aliased)
+}
+
 /// The host texture of the memory at `address` that `desc` describes: the
 /// live one if it takes `desc` (its uses, a format it can be viewed in),
 /// else a new one, which becomes the memory's.
@@ -1471,20 +1744,21 @@ fn shared_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
+    is_heap_placed: bool,
 ) -> Option<std::sync::Arc<HostTexture>> {
     let mut d = host_desc(desc)?;
     let key = memory_key(address, desc);
+    // Merge peer uses and detect aliasing BEFORE computing `mip_drop` so
+    // aliased, heap-placed, or GPU-writable textures are never capped.
+    let read_only = target_format(d.format) != d.format;
+    let (peer_uses, aliased) = inspect_peers_at(address, key, read_only);
+    d.flags |= peer_uses;
+    let allow_tex_cap = !is_heap_placed && !aliased && (d.flags & USES == 0);
+    let uncapped_d = d;
     let mut map = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(Default::default);
     let live = key.and_then(|k| map.get(&k)?.upgrade());
-    let (title_mips, mip_drop) = if let Some(t) = &live
-        && t.mip_drop == 0
-        && takes(t, &d)
-    {
-        (0, 0)
-    } else {
-        apply_mip_drop(&mut d, desc)
-    };
+    let (title_mips, mip_drop) = apply_mip_drop_for(&mut d, desc, allow_tex_cap);
     if let Some(t) = &live
         && takes(t, &d)
     {
@@ -1496,25 +1770,26 @@ fn shared_texture(
         }
         return live;
     }
-    // Host textures are made on first use, in any order: the new one takes
-    // the uses of every title texture of the memory, so none replaces it.
-    // A texture in a format the host only reads (R9G9B9E5 on GCN, see
-    // `target_format`) cannot take others' target or unordered uses.
-    let read_only = target_format(d.format) != d.format;
-    if let Some(k) = key
-        && !read_only
-    {
-        let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
-        for r in at.get(&address).into_iter().flatten().map(|&r| resource(r as This)) {
-            if memory_key(address, &r.desc) == Some(k) {
-                d.flags |= host_desc(&r.desc).map_or(0, |h| h.flags & USES);
+    let uncapped_bytes = if mip_drop > 0 {
+        crate::host::host().map_or(0, |host| {
+            // SAFETY: a plain query on a host description (same layout).
+            unsafe {
+                host.device.GetResourceAllocationInfo(
+                    0,
+                    &[std::ptr::from_ref(&uncapped_d)
+                        .cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>()
+                        .read_unaligned()],
+                )
             }
-        }
-    }
+            .SizeInBytes
+        })
+    } else {
+        0
+    };
     // shortcut: title textures of a replaced host texture keep it (placed
     // views move to the new one, `texture_at`); copies (`alias_source`)
     // bridge the two where the shapes allow.
-    let mut t = make_texture(&d, state, clear, title_mips, mip_drop)?;
+    let mut t = make_texture(&d, state, clear, title_mips, mip_drop, uncapped_bytes)?;
     t.key = key;
     let t = std::sync::Arc::new(t);
     if let Some(k) = key {
@@ -1573,6 +1848,7 @@ fn make_texture(
     clear: *const c_void,
     title_mips: u16,
     mip_drop: u16,
+    uncapped_bytes: u64,
 ) -> Option<HostTexture> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -1712,6 +1988,7 @@ fn make_texture(
         castable_formats,
         title_mips,
         mip_drop,
+        uncapped_bytes,
     );
     t.placement = placement;
     Some(t)
@@ -1782,7 +2059,13 @@ impl Resource {
         // maps, which `evict` holds while it takes this lock).
         let (state, clear) = self.made_with;
         let clear = clear.as_ref().map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast());
-        let made = shared_texture(self.data() as u64, &self.desc, state, clear);
+        let made = shared_texture(
+            self.data() as u64,
+            &self.desc,
+            state,
+            clear,
+            matches!(self.backing, Backing::Placed { .. }),
+        );
         // A texture made meanwhile by another thread is the memory's too.
         self.host.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(made).clone()
     }
@@ -1951,11 +2234,112 @@ fn evict_throttle_on() -> bool {
     }
 }
 
+/// Evicts live title-written BC textures whose current `mip_drop` disagrees
+/// with the new live `tex_cap` / `tex_cap_aux` / `tex_cap_pressure` setting
+/// so a live toggle visibly drops (or restores) VRAM without walking away.
+/// Only evicts textures whose backing title memory is still committed in RAM.
+#[cfg(windows)]
+fn evict_mismatched_tex_cap(frame: u64, pressure_active: bool) -> (u64, u64) {
+    let cap = tex_cap_setting();
+    let aux = tex_cap_aux_setting();
+    let vram_pct = if pressure_active { 100 } else { 0 };
+    let legacy_drop = crate::texture::texture_mip_drop();
+    let legacy_min = crate::texture::texture_mip_drop_min_size();
+    let cands = candidates();
+    if cands.is_empty() {
+        return (0, 0);
+    }
+    let mut mismatched: Vec<Owned> = Vec::new();
+    {
+        let wmap = WRITTEN_TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
+        let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
+        let live: std::collections::HashSet<usize> = at.values().flatten().copied().collect();
+        for (t, owners) in cands {
+            let live_owners: Vec<usize> = owners.into_iter().filter(|r| live.contains(r)).collect();
+            let Some(&first) = live_owners.first() else {
+                continue;
+            };
+            let r0 = resource(first as This);
+            let addr = r0.data() as u64;
+            let key = memory_key(addr, &r0.desc);
+            let any_placed_or_written = live_owners.iter().any(|&ptr| {
+                let r = resource(ptr as This);
+                matches!(r.backing, Backing::Placed { .. }) || r.desc.flags & USES != 0
+            });
+            let mut aliased = any_placed_or_written || wmap.contains_key(&addr);
+            if !aliased {
+                for r in at
+                    .get(&addr)
+                    .into_iter()
+                    .flatten()
+                    .map(|&ptr| resource(ptr as This))
+                {
+                    if matches!(r.backing, Backing::Placed { .. })
+                        || r.desc.flags & USES != 0
+                        || key.is_none()
+                        || memory_key(addr, &r.desc) != key
+                    {
+                        aliased = true;
+                        break;
+                    }
+                }
+            }
+            let allow_cap = !aliased;
+            let legacy = if legacy_drop == 0 {
+                0
+            } else {
+                compute_mip_drop_explicit(&r0.desc, legacy_drop, legacy_min)
+            };
+            let capped = compute_tex_cap_drop_explicit(
+                &r0.desc,
+                cap,
+                aux,
+                pressure_active,
+                vram_pct,
+                allow_cap,
+            );
+            let desired = legacy.max(capped);
+            if u32::from(t.mip_drop) != desired
+                && crate::texture::committed(r0.data().cast_const(), 1)
+            {
+                mismatched.push((t, live_owners));
+            }
+        }
+    }
+    if mismatched.is_empty() {
+        return (0, 0);
+    }
+    // Remove evicted keys from `MEMORY` so the very next draw creates a fresh
+    // host texture at the new cap even if an in-flight list still holds the old `Arc`.
+    {
+        let mut map = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = map.as_mut() {
+            for (t, _) in &mismatched {
+                if let Some(k) = t.key {
+                    map.remove(&k);
+                }
+            }
+        }
+    }
+    let res = give_up_inner(&mismatched, frame, false);
+    crate::placement::sweep(0);
+    tracing::info!(
+        evicted = res.0,
+        mib = res.1 >> 20,
+        tex_cap = cap,
+        tex_cap_aux = aux,
+        pressure = pressure_active,
+        "tex_cap live change: evicted mismatched textures for re-upload"
+    );
+    res
+}
+
 #[cfg(windows)]
 pub(crate) fn evict_unused() {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     static LAST_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    static LAST_TEX_CAP: std::sync::Mutex<(u64, bool)> = std::sync::Mutex::new((0, false));
     let frame = crate::queue::presented();
     if LAST.swap(frame, Relaxed) == frame {
         return;
@@ -1976,7 +2360,34 @@ pub(crate) fn evict_unused() {
         let used = used - crate::placement::free_bytes() as f64 / 1e6;
         if used > BUDGET_HIGH * budget { ((used - BUDGET_LOW * budget) * 1e6) as u64 } else { 0 }
     });
-    if evict_throttle_on() && over == 0 && !high_vram && vram_pct < 0.82 {
+    // Live re-eviction when `tex_cap` / `tex_cap_aux` / `tex_cap_pressure` changes
+    // (or when `tex_cap_pressure=1` crosses the 90% / 82% hysteresis band).
+    let cap_reconcile = {
+        let cap_gen = tex_cap_gen();
+        let cap_active = tex_cap_setting() > 0 || tex_cap_aux_setting() > 0;
+        let press_on = cap_active && tex_cap_pressure_on();
+        let mut st = LAST_TEX_CAP.lock().unwrap_or_else(|e| e.into_inner());
+        let next_press = if !press_on {
+            false
+        } else if st.1 {
+            vram_pct >= 0.82
+        } else {
+            vram_pct >= 0.90
+        };
+        if st.0 == 0 {
+            *st = (cap_gen, next_press);
+            None
+        } else if st.0 != cap_gen || st.1 != next_press {
+            *st = (cap_gen, next_press);
+            Some(next_press)
+        } else {
+            None
+        }
+    };
+    if let Some(pressure_active) = cap_reconcile {
+        evict_mismatched_tex_cap(frame, pressure_active);
+    }
+    if evict_throttle_on() && over == 0 && !high_vram && vram_pct < 0.82 && cap_reconcile.is_none() {
         let prev = LAST_RAN.load(Relaxed);
         if prev != u64::MAX && frame.saturating_sub(prev) < 16 {
             EVICT_THROTTLE_STATS[0].fetch_add(1, Relaxed);
@@ -2120,6 +2531,11 @@ fn choose_with_floor(
 /// gives up only textures unused for a while, or the least recently used.
 #[cfg(windows)]
 fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
+    give_up_inner(gone, frame, true)
+}
+
+#[cfg(windows)]
+fn give_up_inner(gone: &[Owned], frame: u64, record_stats: bool) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     if gone.is_empty() {
         return (0, 0);
@@ -2131,27 +2547,38 @@ fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
     }
     let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
     let live: std::collections::HashSet<usize> = at.values().flatten().copied().collect();
-    let mut given = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
-    let given = given.get_or_insert_with(Default::default);
-    given.retain(|_, &mut f| frame.saturating_sub(f) <= SOON_FRAMES);
     let bytes = gone.iter().map(|(t, _)| t.bytes).sum();
-    for (t, owners) in gone {
-        for &r in owners.iter().filter(|r| live.contains(r)) {
-            let mut h = resource(r as This).host.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*h, Some(Some(x)) if std::sync::Arc::ptr_eq(x, t)) {
-                *h = None;
+    if record_stats {
+        let mut given = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+        let given = given.get_or_insert_with(Default::default);
+        given.retain(|_, &mut f| frame.saturating_sub(f) <= SOON_FRAMES);
+        for (t, owners) in gone {
+            for &r in owners.iter().filter(|r| live.contains(r)) {
+                let mut h = resource(r as This).host.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(&*h, Some(Some(x)) if std::sync::Arc::ptr_eq(x, t)) {
+                    *h = None;
+                }
+            }
+            if let Some(k) = t.key {
+                given.insert(k, frame);
             }
         }
-        if let Some(k) = t.key {
-            given.insert(k, frame);
+        EVICTIONS[0].fetch_add(gone.len() as u64, Relaxed);
+        EVICTIONS[1].fetch_add(bytes, Relaxed);
+        EVICTIONS_LOG[0].fetch_add(gone.len() as u64, Relaxed);
+        EVICTIONS_LOG[1].fetch_add(bytes, Relaxed);
+        EVICTIONS_BOX[0].fetch_add(gone.len() as u64, Relaxed);
+        EVICTIONS_BOX[1].fetch_add(bytes, Relaxed);
+    } else {
+        for (t, owners) in gone {
+            for &r in owners.iter().filter(|r| live.contains(r)) {
+                let mut h = resource(r as This).host.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(&*h, Some(Some(x)) if std::sync::Arc::ptr_eq(x, t)) {
+                    *h = None;
+                }
+            }
         }
     }
-    EVICTIONS[0].fetch_add(gone.len() as u64, Relaxed);
-    EVICTIONS[1].fetch_add(bytes, Relaxed);
-    EVICTIONS_LOG[0].fetch_add(gone.len() as u64, Relaxed);
-    EVICTIONS_LOG[1].fetch_add(bytes, Relaxed);
-    EVICTIONS_BOX[0].fetch_add(gone.len() as u64, Relaxed);
-    EVICTIONS_BOX[1].fetch_add(bytes, Relaxed);
     (gone.len() as u64, bytes)
 }
 
@@ -3758,5 +4185,61 @@ mod tests {
         assert_eq!(map_subresource(10, GUEST_MIPS, DROP), Some(6));
         assert_eq!(map_subresource(15, GUEST_MIPS, DROP), Some(11));
         assert_eq!(map_subresource(5, GUEST_MIPS, 0), Some(5));
+    }
+
+    #[test]
+    fn taskm_tex_cap_bc_aux_pressure_and_exclusions() {
+        // Format classification: BC1 (71), BC3 (77), BC6H (95), BC7 (98); BC4 (80), BC5 (83) aux; RGBA8 (28) non-BC.
+        assert!(is_bc_format(71) && is_bc_format(77) && is_bc_format(80) && is_bc_format(83) && is_bc_format(95) && is_bc_format(98));
+        assert!(!is_bc_format(28) && !is_bc_format(10) && !is_bc_format(87));
+        assert!(is_bc_aux_format(80) && is_bc_aux_format(83));
+        assert!(!is_bc_aux_format(71) && !is_bc_aux_format(98));
+
+        // 2048x2048 BC7 (12 mips): cap=0 off, cap=1024 -> drop 1, cap=512 -> drop 2, cap=256 -> drop 3.
+        let bc7_2k = texture(2048, 2048, 98, 12);
+        assert_eq!(compute_tex_cap_drop_explicit(&bc7_2k, 0, 0, false, 0, true), 0);
+        assert_eq!(compute_tex_cap_drop_explicit(&bc7_2k, 1024, 0, false, 0, true), 1);
+        assert_eq!(compute_tex_cap_drop_explicit(&bc7_2k, 512, 0, false, 0, true), 2);
+        assert_eq!(compute_tex_cap_drop_explicit(&bc7_2k, 256, 0, false, 0, true), 3);
+
+        // BC4/BC5 auxiliary maps default to `tex_cap / 2` when `aux_cap == 0`, or explicit `aux_cap`.
+        let bc5_2k = texture(2048, 2048, 83, 12);
+        assert_eq!(compute_tex_cap_drop_explicit(&bc5_2k, 512, 0, false, 0, true), 3); // 2048 -> 256
+        assert_eq!(compute_tex_cap_drop_explicit(&bc5_2k, 1024, 0, false, 0, true), 2); // 2048 -> 512
+        assert_eq!(compute_tex_cap_drop_explicit(&bc5_2k, 512, 128, false, 0, true), 4); // 2048 -> 128
+
+        // Pressure step-down (>=90% VRAM halves effective cap, floor 128).
+        assert_eq!(compute_tex_cap_drop_explicit(&bc7_2k, 512, 0, true, 85, true), 2); // <90% -> 512
+        assert_eq!(compute_tex_cap_drop_explicit(&bc7_2k, 512, 0, true, 92, true), 3); // >=90% -> 256
+        assert_eq!(compute_tex_cap_drop_explicit(&bc5_2k, 512, 0, true, 92, true), 4); // 256/2 = 128
+        assert_eq!(compute_tex_cap_drop_explicit(&bc5_2k, 256, 0, true, 95, true), 4); // 128/2 clamped to 128
+
+        // Non-square POT (2048x1024 BC7): capped by largest dimension (2048 -> 512 drops 2 -> 512x256).
+        let rect_bc7 = texture(2048, 1024, 98, 12);
+        assert_eq!(compute_tex_cap_drop_explicit(&rect_bc7, 512, 0, false, 0, true), 2);
+
+        // Strict exclusions — NEVER capped:
+        // 1) Non-BC (UI/HUD/uncompressed RGBA8)
+        assert_eq!(compute_tex_cap_drop_explicit(&texture(2048, 2048, 28, 12), 512, 0, false, 0, true), 0);
+        // 2) Non-power-of-two (1920x1080 banners / loading screens)
+        assert_eq!(compute_tex_cap_drop_explicit(&texture(1920, 1080, 98, 11), 512, 0, false, 0, true), 0);
+        // 3) Placed / aliased (`allow_cap == false`)
+        assert_eq!(compute_tex_cap_drop_explicit(&bc7_2k, 512, 0, false, 0, false), 0);
+        // 4) Title/GPU-written: render target, depth, UAV (`flags & 0x7 != 0`)
+        for flag in [1u32, 2, 4] {
+            let mut written = bc7_2k;
+            written.flags = flag;
+            assert_eq!(compute_tex_cap_drop_explicit(&written, 512, 0, false, 0, true), 0);
+        }
+        // 5) 3D texture, MSAA, buffer, short mip chain (<4 mips), already <= cap
+        let mut tex3d = bc7_2k;
+        tex3d.dimension = TEXTURE_3D;
+        assert_eq!(compute_tex_cap_drop_explicit(&tex3d, 512, 0, false, 0, true), 0);
+        let mut msaa = bc7_2k;
+        msaa.sample_count = 4;
+        assert_eq!(compute_tex_cap_drop_explicit(&msaa, 512, 0, false, 0, true), 0);
+        assert_eq!(compute_tex_cap_drop_explicit(&buffer(4096), 512, 0, false, 0, true), 0);
+        assert_eq!(compute_tex_cap_drop_explicit(&texture(2048, 2048, 98, 3), 512, 0, false, 0, true), 0);
+        assert_eq!(compute_tex_cap_drop_explicit(&texture(512, 512, 98, 10), 512, 0, false, 0, true), 0);
     }
 }
