@@ -17,7 +17,8 @@ public sealed record SessionStatusEvent(
     int? WarmBadDelta,
     string? WarmProgressLine,
     int? ExitCode,
-    string? WatchdogReason);
+    string? WatchdogReason,
+    double? ShaderProgressPercent = null);
 
 public sealed partial class ProcessSessionService : IDisposable
 {
@@ -81,6 +82,10 @@ public sealed partial class ProcessSessionService : IDisposable
 
     [GeneratedRegex(@"(?<count>\d[\d,]*)\s+shaders in the cache", RegexOptions.IgnoreCase)]
     private static partial Regex ShadersCacheRegex();
+
+    // main-fps `translate --cache` progress (stderr): "<file>: 1200 of 25000 containers (4%), 60 s"
+    [GeneratedRegex(@"(?<file>[^\\/]+?):\s+(?<done>\d+)\s+of\s+(?<total>\d+)\s+containers\s+\((?<pct>\d+)%\)", RegexOptions.IgnoreCase)]
+    private static partial Regex TranslateProgressRegex();
 
     [GeneratedRegex(@"(?<known>\d+)\s+pipelines known,\s+(?<before>\d+)\s+made before.*?,\s+(?<bad>\d+)\s+bad;\s+(?<todo>\d+)\s+to make", RegexOptions.IgnoreCase)]
     private static partial Regex WarmHeaderRegex();
@@ -234,9 +239,10 @@ public sealed partial class ProcessSessionService : IDisposable
         var warmProgressMatch = WarmProgressRegex().Match(line.Trim());
         var warmBadMatch = WarmBadLineRegex().Match(line.Trim());
         var warmFinishedMatch = WarmFinishedRegex().Match(line.Trim());
+        var translateMatch = TranslateProgressRegex().Match(line);
 
         if (fpsMatch.Success || makingMatch.Success || cacheMatch.Success ||
-            warmHeaderMatch.Success || warmProgressMatch.Success || warmBadMatch.Success || warmFinishedMatch.Success ||
+            warmHeaderMatch.Success || warmProgressMatch.Success || warmBadMatch.Success || warmFinishedMatch.Success || translateMatch.Success ||
             line.Contains("device removed", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("crashed", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("panicked", StringComparison.OrdinalIgnoreCase))
@@ -287,8 +293,15 @@ public sealed partial class ProcessSessionService : IDisposable
                 warmProgressLine = line.Trim();
             }
 
+            double? shaderPct = null;
             string? headline = null;
-            if (fps is not null)
+            if (translateMatch.Success && int.TryParse(translateMatch.Groups["pct"].Value, out int pct))
+            {
+                shaderPct = pct;
+                headline = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                    $"Step 1 · {translateMatch.Groups["file"].Value} {translateMatch.Groups["done"].Value} / {translateMatch.Groups["total"].Value} ({pct}%)");
+            }
+            else if (fps is not null)
             {
                 headline = making is > 0
                     ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Running · {fps:0.0} fps ({ms:0.0} ms) · {making} pipelines building")
@@ -318,7 +331,8 @@ public sealed partial class ProcessSessionService : IDisposable
                 warmBadDelta,
                 warmProgressLine,
                 null,
-                null));
+                null,
+                shaderPct));
         }
     }
 

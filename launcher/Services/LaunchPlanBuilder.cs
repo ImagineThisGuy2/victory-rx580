@@ -244,15 +244,26 @@ public static class LaunchPlanBuilder
             env["VICTORY_CONFIG"] = victoryToml;
         }
 
-        var args = new List<string>
+        List<string> args;
+        if (build.Id == BuildProfileId.Rx580Av)
         {
-            "shaders",
-            settings.GameFolder,
-            "--jobs",
-            jobs.ToString(),
-            "--list",
-            $"{logFile}.refused.txt",
-        };
+            args =
+            [
+                "shaders",
+                settings.GameFolder,
+                "--jobs",
+                jobs.ToString(),
+                "--list",
+                $"{logFile}.refused.txt",
+            ];
+        }
+        else
+        {
+            // Mirrors boot\victory_warm_main.ps1: main-fps has no `shaders`/`warm` commands;
+            // `translate --cache` fills the shader cache `run` reads (same cache keys as Play).
+            env.Remove("VICTORY_MESH_FALLBACK");
+            args = ["translate", "--cache", "--jobs", jobs.ToString(), settings.GameFolder];
+        }
 
         return new LaunchPlan(
             ModeLabel: $"Step 1/2: Prepare Shaders ({build.DisplayName})",

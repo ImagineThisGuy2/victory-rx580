@@ -798,7 +798,22 @@ public partial class MainWindow : Window
             SetStatusHeadline(ev.Headline, brush, ev.Headline, brush, ev.Headline, animate: false);
         }
 
-        if (_prepareStage == PrepareStage.Shaders && ev.CachedShadersCount is int count)
+        if (_prepareStage == PrepareStage.Shaders && ev.ShaderProgressPercent is double shaderPct)
+        {
+            double pct = Math.Clamp(shaderPct, 1.0, 99.0);
+            string text = ev.Headline ?? string.Create(CultureInfo.InvariantCulture, $"Preparing shaders · {shaderPct:0}%");
+
+            SetPrepareLoaderVisual(active: true, badgeText: "Step 1", progressPercent: pct, indeterminate: false);
+            ShaderCacheStatusText.Text = text;
+
+            BasicShaderPrepCard.Visibility = Visibility.Visible;
+            BasicShaderProgressBar.Visibility = Visibility.Visible;
+            BasicShaderProgressBar.IsIndeterminate = false;
+            BasicShaderProgressBar.Value = pct;
+            BasicShaderStatusText.Text = text;
+            BasicOneLineStatusText.Text = text;
+        }
+        else if (_prepareStage == PrepareStage.Shaders && ev.CachedShadersCount is int count)
         {
             double pct = Math.Clamp(count * 100.0 / EstimatedTotalShadersForProgress, 2.0, 99.0);
             string text = string.Create(CultureInfo.InvariantCulture, $"1. Shaders  ·  {count:N0} shaders in cache");
@@ -868,6 +883,19 @@ public partial class MainWindow : Window
         if (completedStage == PrepareStage.Shaders && exitCode == 0 && string.IsNullOrEmpty(watchdogReason) && !userStopped && prepBuild is not null)
         {
             var pipeInfo = RuntimeBuilds.InspectPipelineCache(prepBuild.CacheDirectory);
+            if (prepBuild.Id != BuildProfileId.Rx580Av)
+            {
+                // main-fps has one step: the game makes its pipelines itself while playing.
+                _prepareStage = PrepareStage.None;
+                _prepareBuild = null;
+                HidePrepareProgressBars();
+                AppendOutput("Shaders prepared. Press Play.");
+                SetStatusHeadline("Shaders prepared · ready to play", "StatusOkBrush",
+                    "Shaders prepared", "StatusOkBrush", "Shaders prepared. Press Play.");
+                RefreshAfterSession();
+                return;
+            }
+
             if (!pipeInfo.HasKnownPipelines)
             {
                 _prepareStage = PrepareStage.None;
