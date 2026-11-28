@@ -226,6 +226,8 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    // `sync_back` may be waiting for the stream to drain.
+                    self.moved.notify_all();
                     return;
                 };
                 if inner.back == 0 {
@@ -358,6 +360,38 @@ pub(crate) fn take_submitted(l: This) -> Option<Arc<Recording>> {
     front.recording.clone()
 }
 
+/// For host work recorded straight into a title list from outside the call
+/// table (the FidelityFX upscaler / frame generation via `external`): when
+/// `l` is recording thin, hands over what was written, waits until the
+/// workers translated all of it onto the backing list, and returns that
+/// backing list, so the host work lands on the list that is submitted and
+/// after the title's earlier calls. `l` itself for direct lists.
+pub(crate) fn sync_back(l: This) -> This {
+    if l.is_null() {
+        return l;
+    }
+    let f = front(l);
+    let Some(recording) = f.recording.clone() else {
+        return l;
+    };
+    if f.closed {
+        return l;
+    }
+    f.hand_over();
+    let mut inner = held(&recording.inner);
+    while inner.scheduled || !inner.chunks.is_empty() {
+        inner = recording.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+    }
+    if inner.back == 0 {
+        inner.back = back_list(recording.kind) as usize;
+    }
+    SYNCS.fetch_add(1, Relaxed);
+    inner.back as This
+}
+
+/// `sync_back` calls since the last log line.
+static SYNCS: AtomicU64 = AtomicU64::new(0);
+
 /// Extracts and detaches all host segments from a finished [`Recording`],
 /// attaching its backing `uploads` + `draw::State` to the last segment so
 /// backing lists return clean to [`BACKS`] and segments recycle with refcount 1.
@@ -376,16 +410,18 @@ pub(crate) fn line(frames: f64) {
     let lists = STATS[2].swap(0, Relaxed);
     let abandoned = STATS[3].swap(0, Relaxed);
     let chunks = CHUNKS.swap(0, Relaxed);
+    let syncs = SYNCS.swap(0, Relaxed);
     if calls == 0 && lists == 0 && !wanted() {
         return;
     }
     tracing::info!(
-        "thin: {:.0} calls/f in {:.1} ms (all threads), {:.1} lists/f, {:.1} chunks/f, abandoned {:.2}/f",
+        "thin: {:.0} calls/f in {:.1} ms (all threads), {:.1} lists/f, {:.1} chunks/f, abandoned {:.2}/f, host syncs {:.2}/f",
         calls as f64 / frames,
         us as f64 / 1000.0 / frames,
         lists as f64 / frames,
         chunks as f64 / frames,
         abandoned as f64 / frames,
+        syncs as f64 / frames,
     );
 }
 

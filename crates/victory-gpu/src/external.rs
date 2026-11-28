@@ -24,6 +24,7 @@ pub fn host_texture(
     resource: *const Object,
     state: u32,
 ) -> Option<(ID3D12Resource, u32)> {
+    let list = crate::list::thin::sync_back(list);
     let host = crate::list::host_list(list)?;
     let texture = crate::resource::host_resource(resource)?.clone();
     crate::list::ensure_state(host, resource, state);
@@ -198,6 +199,7 @@ pub fn frame_generation_inputs(
     if !crate::framegen::enabled() {
         return;
     }
+    let list = crate::list::thin::sync_back(list);
     let (Some(host), Some(depth), Some(motion)) = (
         crate::list::host_list(list),
         crate::resource::host_copy(depth),
@@ -217,6 +219,7 @@ pub fn record<R>(
     f: impl FnOnce(&ID3D12GraphicsCommandList) -> R,
 ) -> Option<R> {
     let mut out = None;
+    let list = crate::list::thin::sync_back(list);
     crate::list::with_state(list, |host, state| {
         state.flush_mesh_batch(host);
         out = Some(f(&host.list));
