@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Bound, RangeBounds};
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,21 @@ use std::time::{Duration, Instant};
 /// made the checks of the world's big buffers cost more than the copies
 /// they saved.
 pub(crate) const PAGE: usize = 64 << 10;
+
+/// Hardware page size used to size stack buffers for `GetWriteWatch` (PR #3615).
+const HW_PAGE: usize = 4096;
+
+/// Consecutive write faults on a guarded `MEM_WRITE_WATCH` page before it is
+/// promoted to hardware write-watch tracking (`write_watch=1`, PR #3615).
+const HOT_THRESHOLD: u8 = 3;
+
+/// Consecutive takes with no CPU writes before a hot write-watched page cools
+/// down and returns to a `PAGE_READONLY` guard (PR #3615).
+const COOL_TAKES: u8 = 2;
+
+/// Maximum contiguous 64 KiB pages polled in a single `GetWriteWatch` call
+/// (64 × 16 = 1,024 hardware 4 KiB pages = 4 MiB per syscall, PR #3615).
+const WATCH_BATCH_PAGES: usize = 64;
 
 /// A set of 64 KiB page numbers backed by atomic bit words in 4 GiB pieces
 /// (main33 / avatarmanz Port 6): O(1) lookup, insert, remove and word-at-a-time
@@ -391,6 +406,45 @@ pub(crate) fn copy_budget() -> bool {
     }
 }
 
+/// Task N (upstream PR #3615): promote hot `MEM_WRITE_WATCH` buffer pages to
+/// batched `GetWriteWatch` polling instead of `PAGE_READONLY` guard faults
+/// (`write_watch=1` or `VICTORY_WRITE_WATCH=1`, default OFF).
+pub(crate) fn write_watch() -> bool {
+    #[cfg(test)]
+    if let Some(v) = WRITE_WATCH_IN_TEST.get() {
+        return v;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::live::write_watch()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_WATCH").is_some_and(|v| v == "1"))
+    }
+}
+
+/// Live count of pages currently tracked through hardware `MEM_WRITE_WATCH`
+/// (`WATCHED_SET`), so `Tracked::arm` and `demote_all_watched` fast-skip when 0.
+static WATCHED_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// Per-present overlay box counters for Task N: `[gww_calls, guard_faults, protect_us]`.
+static WW_BOX: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Per-5s log counters for Task N: `[gww_calls, guard_faults, protect_us]`.
+static WW_LOG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Snapshot and reset per-frame Task N counters for the in-game overlay:
+/// `(promoted_pages, gww_calls, guard_faults, protect_us)`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_write_watch_box() -> (usize, u64, u64, u64) {
+    (
+        WATCHED_PAGES.load(Ordering::Relaxed),
+        WW_BOX[0].swap(0, Ordering::Relaxed),
+        WW_BOX[1].swap(0, Ordering::Relaxed),
+        WW_BOX[2].swap(0, Ordering::Relaxed),
+    )
+}
+
 /// Monotonic frame counter bumped in `frame_done()` for `hot_frames`.
 static CURRENT_FRAME: AtomicU64 = AtomicU64::new(0);
 
@@ -406,6 +460,7 @@ enum GuardRole {
     BatchLand,
     RemapAlias,
     Retake,
+    WriteWatch,
 }
 
 /// Task F: fast watch path (`VICTORY_WATCH_FAST`, live `watch_fast` / `fast_guards`, default OFF).
@@ -539,8 +594,21 @@ pub(crate) fn watch_intervals() -> bool {
 pub(crate) fn log_guard_line(frames: f64) {
     let f = frames.max(1.0);
     let s: [u64; 9] = std::array::from_fn(|i| G1_STATS[i].swap(0, Ordering::Relaxed));
+    let ww: [u64; 3] = std::array::from_fn(|i| WW_LOG[i].swap(0, Ordering::Relaxed));
+    let promoted = WATCHED_PAGES.load(Ordering::Relaxed);
+    let ww_on = write_watch();
     let pg = port_guard();
     let wi = watch_intervals();
+    if ww_on || promoted > 0 || ww[0] > 0 || ww[1] > 0 || ww[2] > 0 {
+        tracing::info!(
+            "write_watch: on={} promoted={} gww={:.1}/f guard_faults={:.1}/f protect={:.2}ms/f",
+            u8::from(ww_on),
+            promoted,
+            ww[0] as f64 / f,
+            ww[1] as f64 / f,
+            ww[2] as f64 / 1e3 / f,
+        );
+    }
     if !pg && !wi && s.iter().all(|&v| v == 0) {
         return;
     }
@@ -681,6 +749,7 @@ thread_local! {
     static COPY_SUB_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static COPY_LAZY_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static COPY_BUDGET_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static WRITE_WATCH_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether a write fault opens only the faulting view and leaves alias views
@@ -708,9 +777,10 @@ fn open_one_view() -> bool {
 }
 
 /// The pages a tracker has not taken since they changed, what it saves of
-/// pages it armed, its bit in [`DIRTY`] (none: always taken as dirty), and
-/// whether it is a host buffer copy's (the only trackers [`retake`] marks).
-struct Changed(Mutex<BTreeSet<usize>>, Mutex<Saved>, Option<u32>, bool);
+/// pages it armed, its bit in [`DIRTY`] (none: always taken as dirty),
+/// whether it is a host buffer copy's (the only trackers [`retake`] marks),
+/// and how many of its pages are currently in [`WATCHED_SET`] (PR #3615).
+struct Changed(Mutex<BTreeSet<usize>>, Mutex<Saved>, Option<u32>, bool, AtomicU32);
 
 /// A bit per tracker, set while it holds changed pages: set and cleared
 /// under the tracker's lock, read without one ([`Tracked::clean`]). Dense,
@@ -778,6 +848,17 @@ impl Changed {
         }
     }
 
+    /// Whether `page` is currently armed for pre-write saving.
+    fn is_armed(&self, page: usize) -> bool {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).armed.contains(&page)
+    }
+
+    /// Updates this tracker's [`DIRTY`] bit: stays set while either changed
+    /// pages remain or any of its pages are polled via hardware write-watch.
+    fn update_dirty(&self, changed_empty: bool) {
+        set_dirty(self.2, !changed_empty || self.4.load(Ordering::Acquire) > 0);
+    }
+
     /// Page `page` is about to change for the first time since it was
     /// taken: its bytes now, if armed for it.
     fn save(&self, page: usize) {
@@ -824,11 +905,21 @@ struct ShardData {
     alias_of: BTreeMap<usize, Vec<usize>>,
 }
 
+#[derive(Default)]
+struct WatchState {
+    /// Consecutive write faults per guarded page toward [`HOT_THRESHOLD`].
+    hot_streak: HashMap<usize, u8>,
+    /// Consecutive clean `GetWriteWatch` polls per watched page toward [`COOL_TAKES`].
+    quiet_takes: HashMap<usize, u8>,
+}
+
 #[repr(align(64))]
 struct GuardShard {
     inner: RwLock<ShardData>,
     /// Pages opened by a write fault in this shard: `(opened_at, hot_until_frame)`.
     opened: Mutex<Option<HashMap<usize, (Instant, u64)>>>,
+    /// Per-shard `MEM_WRITE_WATCH` hot-streak & cool-down state (Task N / PR #3615).
+    watch_state: Mutex<Option<WatchState>>,
 }
 
 impl GuardShard {
@@ -839,6 +930,7 @@ impl GuardShard {
                 alias_of: BTreeMap::new(),
             }),
             opened: Mutex::new(None),
+            watch_state: Mutex::new(None),
         }
     }
 }
@@ -846,6 +938,9 @@ impl GuardShard {
 static SHARDS: [GuardShard; GUARD_SHARDS] = [const { GuardShard::new() }; GUARD_SHARDS];
 /// Blocks (pages) we made read-only (already lock-free `AtomicBits`).
 static PROTECTED_SET: Blocks = Blocks::new();
+/// Hot `MEM_WRITE_WATCH` pages left read-write and polled through batched
+/// `GetWriteWatch` instead of faulting into VEH (`write_watch=1`, PR #3615).
+static WATCHED_SET: Blocks = Blocks::new();
 /// Active `Writing` / `BatchWriting` ranges `[first, last)` with an O(1) lock-free
 /// empty fast path (`BUSY_RANGE_COUNT == 0`).
 static BUSY_RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
@@ -1366,21 +1461,47 @@ fn track_from_pages(start: usize, end: usize, pages: Vec<usize>, copy: bool) -> 
     // A tracker with untracked parts is never clean: no bit.
     let bit = if untracked.is_empty() { dirty_bit() } else { None };
     set_dirty(bit, true);
-    let changed = Arc::new(Changed(Mutex::new(pages.iter().copied().collect()), Mutex::default(), bit, copy));
+    let changed = Arc::new(Changed(
+        Mutex::new(pages.iter().copied().collect()),
+        Mutex::default(),
+        bit,
+        copy,
+        AtomicU32::new(0),
+    ));
     let sharded = guards_shard();
     let _global = (!sharded).then(|| guards_global(GuardRole::TrackAdd, pages.len()));
     let mut by_shard: [Vec<usize>; GUARD_SHARDS] = [const { Vec::new() }; GUARD_SHARDS];
     for &page in &pages {
         by_shard[shard_idx(page)].push(page);
     }
+    // Texture stagings and descriptor heaps (`copy == false`) rely on
+    // `PAGE_READONLY` guards rather than per-submission write-watch polling.
+    if !copy && WATCHED_PAGES.load(Ordering::Acquire) > 0 {
+        for &page in &pages {
+            if WATCHED_SET.contains(page) {
+                demote_watched_page_inner(page, true, sharded);
+            }
+        }
+    }
+    let mut late_demote = Vec::new();
     for (s, list) in by_shard.iter().enumerate() {
         if list.is_empty() {
             continue;
         }
         let mut g = shard_write(s, GuardRole::TrackAdd, list.len(), sharded);
         for &page in list {
+            if WATCHED_SET.contains(page) {
+                if copy {
+                    changed.4.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    late_demote.push(page);
+                }
+            }
             g.holders.entry(page).or_default().push(changed.clone());
         }
+    }
+    for page in late_demote {
+        demote_watched_page_inner(page, true, sharded);
     }
     drop(_global);
     Some(Tracked {
@@ -1461,10 +1582,19 @@ impl Drop for Tracked {
             }
             let mut g = shard_write(s, GuardRole::TrackDrop, list.len(), sharded);
             for &page in list {
+                let watched = WATCHED_SET.contains(page);
                 if let Some(holders) = g.holders.get_mut(&page) {
+                    let before = holders.len();
                     holders.retain(|c| !Arc::ptr_eq(c, &self.changed));
+                    if watched && holders.len() < before {
+                        self.changed.4.fetch_sub(1, Ordering::AcqRel);
+                    }
                     if holders.is_empty() {
                         g.holders.remove(&page);
+                        if WATCHED_SET.remove(page) {
+                            WATCHED_PAGES.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        clear_watch_meta(page);
                         let aliases = g.alias_of.get(&page).cloned().unwrap_or_default();
                         free.push((page, aliases));
                     }
@@ -1641,6 +1771,311 @@ fn open_pages(pages: &[usize]) -> usize {
     count
 }
 
+/// Resets Windows hardware write-watch bits for `page`. Returns `true` only if
+/// `page` is a valid `MEM_WRITE_WATCH` allocation (PR #3615).
+fn reset_write_watch(page: usize) -> bool {
+    use windows_sys::Win32::System::Memory::ResetWriteWatch;
+    // SAFETY: queries and clears write-watch bits without dereferencing.
+    unsafe { ResetWriteWatch((page * PAGE) as *const _, PAGE) == 0 }
+}
+
+/// Non-resetting check whether any 4 KiB subpage of `page` has its Windows
+/// write-watch dirty bit set. Conservatively returns `true` if `GetWriteWatch`
+/// fails (e.g. remapped/unmapped).
+fn peek_write_watch(page: usize) -> bool {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    WW_BOX[0].fetch_add(1, Ordering::Relaxed);
+    WW_LOG[0].fetch_add(1, Ordering::Relaxed);
+    let mut found = [0usize; 1];
+    let mut count = found.len();
+    let mut granularity = 0u32;
+    // SAFETY: stack buffer of `count` entries; flags = 0 performs no reset.
+    let rc = unsafe {
+        GetWriteWatch(
+            0,
+            (page * PAGE) as *const _,
+            PAGE,
+            found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    };
+    rc != 0 || count > 0
+}
+
+/// Queries and atomically resets Windows hardware write-watch bits across a
+/// contiguous run of `count_pages` (`1..=WATCH_BATCH_PAGES`) 64 KiB pages
+/// starting at `first_page`. Returns a `u64` bitmask of which pages in the run
+/// were written (`bit k` = `first_page + k`), or `Err(())` if any page in the
+/// run is no longer a valid `MEM_WRITE_WATCH` region (PR #3615).
+fn poll_write_watch_run(first_page: usize, count_pages: usize) -> Result<u64, ()> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    debug_assert!((1..=WATCH_BATCH_PAGES).contains(&count_pages));
+    WW_BOX[0].fetch_add(1, Ordering::Relaxed);
+    WW_LOG[0].fetch_add(1, Ordering::Relaxed);
+    let mut found = [0usize; WATCH_BATCH_PAGES * (PAGE / HW_PAGE)];
+    let mut count = found.len();
+    let mut granularity = 0u32;
+    // SAFETY: stack buffer holds every 4 KiB subpage in `count_pages * PAGE`,
+    // guaranteeing `WRITE_WATCH_FLAG_RESET` resets the entire run in one call.
+    let rc = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            (first_page * PAGE) as *const _,
+            count_pages * PAGE,
+            found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    };
+    if rc != 0 {
+        return Err(());
+    }
+    let mut mask = 0u64;
+    for &addr in &found[..count] {
+        let idx = (addr / PAGE).wrapping_sub(first_page);
+        if idx < count_pages {
+            mask |= 1u64 << idx;
+        }
+    }
+    Ok(mask)
+}
+
+/// Queries and atomically resets Windows hardware write-watch bits across all
+/// 4 KiB subpages of a single `page`.
+fn poll_write_watch(page: usize) -> Result<bool, ()> {
+    poll_write_watch_run(page, 1).map(|mask| mask != 0)
+}
+
+/// Records a guard write fault for Task N metrics and increments `page`'s hot
+/// streak toward [`HOT_THRESHOLD`] when `write_watch=1`.
+fn note_guard_fault_streak(page: usize) {
+    WW_BOX[1].fetch_add(1, Ordering::Relaxed);
+    WW_LOG[1].fetch_add(1, Ordering::Relaxed);
+    if !write_watch() {
+        return;
+    }
+    let shard = &SHARDS[shard_idx(page)];
+    let mut ws = shard.watch_state.lock().unwrap_or_else(|e| e.into_inner());
+    let state = ws.get_or_insert_with(WatchState::default);
+    let streak = state.hot_streak.entry(page).or_insert(0);
+    *streak = streak.saturating_add(1).min(HOT_THRESHOLD);
+}
+
+#[inline]
+fn hot_streak_ready(page: usize) -> bool {
+    let shard = &SHARDS[shard_idx(page)];
+    let ws = shard.watch_state.lock().unwrap_or_else(|e| e.into_inner());
+    ws.as_ref()
+        .and_then(|s| s.hot_streak.get(&page).copied())
+        .unwrap_or(0)
+        >= HOT_THRESHOLD
+}
+
+fn clear_watch_meta(page: usize) {
+    let shard = &SHARDS[shard_idx(page)];
+    let mut ws = shard.watch_state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = ws.as_mut() {
+        s.hot_streak.remove(&page);
+        s.quiet_takes.remove(&page);
+    }
+}
+
+fn clear_quiet_take(page: usize) {
+    let shard = &SHARDS[shard_idx(page)];
+    let mut ws = shard.watch_state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = ws.as_mut() {
+        s.quiet_takes.remove(&page);
+    }
+}
+
+fn bump_quiet_take(page: usize) -> u8 {
+    let shard = &SHARDS[shard_idx(page)];
+    let mut ws = shard.watch_state.lock().unwrap_or_else(|e| e.into_inner());
+    let state = ws.get_or_insert_with(WatchState::default);
+    let q = state.quiet_takes.entry(page).or_insert(0);
+    *q = q.saturating_add(1);
+    *q
+}
+
+/// Attempts to promote `page` into [`WATCHED_SET`] (caller holds `Claims[page]`
+/// or `GUARDS_GLOBAL`). Returns `true` iff `page` is now tracked via hardware
+/// `MEM_WRITE_WATCH`.
+///
+/// Dekker-safe with [`Tracked::arm`]: publishes `WATCHED_SET` + `WATCHED_PAGES`
+/// with `SeqCst` BEFORE checking `c.is_armed(page)`, and rolls back if any
+/// holder is armed or if `ResetWriteWatch` rejects the page.
+fn can_watch_and_promote(page: usize, sharded: bool) -> bool {
+    if !write_watch() || !hot_streak_ready(page) {
+        return false;
+    }
+    let g = shard_read(shard_idx(page), GuardRole::WriteWatch, 1, sharded);
+    if g.alias_of.contains_key(&page) {
+        return false;
+    }
+    let Some(holders) = g.holders.get(&page) else {
+        return false;
+    };
+    if holders.is_empty() || !holders.iter().all(|c| c.3) {
+        return false;
+    }
+    // Publish `WATCHED_SET` + `WATCHED_PAGES` BEFORE checking `is_armed` so a
+    // concurrent `Tracked::arm` either sees us here or we see its armed bit.
+    let inserted = WATCHED_SET.insert(page);
+    if !inserted {
+        return true;
+    }
+    WATCHED_PAGES.fetch_add(1, Ordering::SeqCst);
+    let armed_any = holders.iter().any(|c| c.is_armed(page));
+    if armed_any || !reset_write_watch(page) {
+        WATCHED_SET.remove(page);
+        WATCHED_PAGES.fetch_sub(1, Ordering::SeqCst);
+        if !armed_any {
+            // Not a `MEM_WRITE_WATCH` allocation (e.g. section view): clear streak.
+            clear_watch_meta(page);
+        }
+        return false;
+    }
+    for c in holders {
+        c.4.fetch_add(1, Ordering::AcqRel);
+        set_dirty(c.2, true);
+    }
+    drop(g);
+    clear_quiet_take(page);
+    RESTING.clear(page);
+    true
+}
+
+/// Removes `page` from [`WATCHED_SET`] and updates every holder's watched count
+/// and dirty bit. Caller holds `Claims[page]` or `GUARDS_GLOBAL`.
+fn remove_watched_claimed(page: usize, skip_dirty_update: Option<&Arc<Changed>>, sharded: bool) {
+    let g = shard_read(shard_idx(page), GuardRole::WriteWatch, 1, sharded);
+    if !WATCHED_SET.remove(page) {
+        return;
+    }
+    WATCHED_PAGES.fetch_sub(1, Ordering::SeqCst);
+    clear_watch_meta(page);
+    if let Some(holders) = g.holders.get(&page) {
+        for c in holders {
+            c.4.fetch_sub(1, Ordering::AcqRel);
+            if skip_dirty_update.is_none_or(|skip| !Arc::ptr_eq(c, skip)) {
+                let empty = c.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                c.update_dirty(empty);
+            }
+        }
+    }
+}
+
+/// Demotes `page` out of [`WATCHED_SET`] (caller holds `Claims[page]` or
+/// `GUARDS_GLOBAL`). When `re_guard` is true, installs `PAGE_READONLY` *before*
+/// the final `GetWriteWatch` poll so no CPU write can slip through the window.
+fn demote_watched_claimed(page: usize, re_guard: bool, sharded: bool) {
+    if !WATCHED_SET.contains(page) {
+        return;
+    }
+    if re_guard {
+        let _ = protect_noting_at(
+            &[page],
+            Duration::ZERO,
+            Duration::ZERO,
+            0,
+            Instant::now(),
+            0,
+            sharded,
+            false,
+            &mut Vec::new(),
+        );
+    }
+    let dirty = poll_write_watch(page).unwrap_or(true);
+    let g = shard_read(shard_idx(page), GuardRole::WriteWatch, 1, sharded);
+    if !WATCHED_SET.remove(page) {
+        return;
+    }
+    WATCHED_PAGES.fetch_sub(1, Ordering::SeqCst);
+    clear_watch_meta(page);
+    if let Some(holders) = g.holders.get(&page) {
+        for c in holders {
+            c.4.fetch_sub(1, Ordering::AcqRel);
+            if dirty {
+                let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
+                set.insert(page);
+                set_dirty(c.2, true);
+            } else {
+                let empty = c.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                c.update_dirty(empty);
+            }
+        }
+    }
+}
+
+/// Demotes `page` when the caller may already hold `GUARDS_GLOBAL` (when `!sharded`).
+fn demote_watched_page_inner(page: usize, re_guard: bool, sharded: bool) {
+    if !WATCHED_SET.contains(page) {
+        return;
+    }
+    if sharded || port_guard() {
+        let _claims = Claims::wait_for(&[page]);
+        demote_watched_claimed(page, re_guard, sharded);
+    } else {
+        demote_watched_claimed(page, re_guard, false);
+    }
+}
+
+/// Demotes `page` acquiring `GUARDS_GLOBAL` or `Claims[page]` as needed.
+fn demote_watched_page(page: usize, re_guard: bool) {
+    if !WATCHED_SET.contains(page) {
+        return;
+    }
+    let sharded = guards_shard();
+    if sharded {
+        let _claims = Claims::wait_for(&[page]);
+        demote_watched_claimed(page, re_guard, true);
+    } else if port_guard() {
+        let _g = guards_global_shared(GuardRole::WriteWatch, 1);
+        let _claims = Claims::wait_for(&[page]);
+        demote_watched_claimed(page, re_guard, false);
+    } else {
+        let _g = guards_global(GuardRole::WriteWatch, 1);
+        demote_watched_claimed(page, re_guard, false);
+    }
+}
+
+/// Demotes every currently hardware-watched page back to `PAGE_READONLY` guards
+/// with zero missed writes (called immediately when live `write_watch` flips `1 -> 0`).
+pub(crate) fn demote_all_watched() {
+    if WATCHED_PAGES.load(Ordering::Acquire) != 0 {
+        let all: Vec<usize> = WATCHED_SET.range(..).collect();
+        let sharded = guards_shard();
+        for chunk in all.chunks(64) {
+            if sharded {
+                let _claims = Claims::wait_for(chunk);
+                for &p in chunk {
+                    demote_watched_claimed(p, true, true);
+                }
+            } else if port_guard() {
+                let _g = guards_global_shared(GuardRole::WriteWatch, chunk.len());
+                let _claims = Claims::wait_for(chunk);
+                for &p in chunk {
+                    demote_watched_claimed(p, true, false);
+                }
+            } else {
+                let _g = guards_global(GuardRole::WriteWatch, chunk.len());
+                for &p in chunk {
+                    demote_watched_claimed(p, true, false);
+                }
+            }
+        }
+    }
+    for shard in &SHARDS {
+        let mut ws = shard.watch_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = ws.as_mut() {
+            s.hot_streak.clear();
+            s.quiet_takes.clear();
+        }
+    }
+}
+
 impl Tracked {
     /// Takes the changed pages of `[from, to)`: guards them (writes from
     /// now on mark them again) and returns the byte ranges to copy, cut to
@@ -1668,22 +2103,33 @@ impl Tracked {
         if from >= to {
             return (Vec::new(), Vec::new());
         }
-        let pages: Vec<usize> = {
+        let first_page = from / PAGE;
+        let last_page = to.div_ceil(PAGE);
+        let mut pages: Vec<usize> = {
             #[cfg(feature = "diagnostics")]
             let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
             let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
             drop(waited);
-            changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
+            changed.range(first_page..last_page).copied().collect()
         };
-        if pages.is_empty() {
+        let mut has_watched = self.changed.4.load(Ordering::Acquire) > 0;
+        if pages.is_empty() && !has_watched {
             return (Vec::new(), Vec::new());
         }
-        let whole: Vec<usize> = pages
-            .iter()
-            .copied()
-            .filter(|&p| (p * PAGE).max(self.start) >= from && ((p + 1) * PAGE).min(self.end) <= to)
-            .collect();
+        let ww_on = write_watch();
+        if has_watched && !ww_on {
+            // Live switch flipped `1 -> 0` (or test toggled off): re-guard all
+            // promoted pages immediately and re-read `pages` in `[first_page, last_page)`.
+            demote_all_watched();
+            has_watched = self.changed.4.load(Ordering::Acquire) > 0;
+            let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+            pages = changed.range(first_page..last_page).copied().collect();
+            if pages.is_empty() && !has_watched {
+                return (Vec::new(), Vec::new());
+            }
+        }
+        let is_whole = |p: usize| (p * PAGE).max(self.start) >= from && ((p + 1) * PAGE).min(self.end) <= to;
         // Every address showing the same pages is guarded too. A write in
         // between marks them changed again; the copy, made after, has it.
         // Release `GUARDS` every chunk so faulting title threads do not stall
@@ -1695,6 +2141,198 @@ impl Tracked {
         let pg = port_guard();
         let wi = watch_intervals();
         let wf = watch_fast();
+        let mut unmapped = Vec::new();
+        let t_guard = Instant::now();
+        // Poll any hot `MEM_WRITE_WATCH` pages in `[first_page, last_page)` in
+        // contiguous runs up to `WATCH_BATCH_PAGES` (4 MiB per `GetWriteWatch`
+        // syscall): dirty pages are returned directly without `VirtualProtect`
+        // or a VEH fault; quiet pages cool back down into `PAGE_READONLY` guards.
+        if has_watched {
+            let mut watched_in_range: Vec<usize> = Vec::new();
+            for p in WATCHED_SET.range(first_page..last_page) {
+                let g = shard_read(shard_idx(p), GuardRole::TakeSplit, 1, sharded);
+                if g.holders
+                    .get(&p)
+                    .is_some_and(|h| h.iter().any(|c| Arc::ptr_eq(c, &self.changed)))
+                {
+                    watched_in_range.push(p);
+                }
+            }
+            let mut cooled: Vec<usize> = Vec::new();
+            let mut i = 0;
+            while i < watched_in_range.len() {
+                let run_first = watched_in_range[i];
+                let mut run_end = i;
+                while run_end + 1 < watched_in_range.len()
+                    && watched_in_range[run_end + 1] == watched_in_range[run_end] + 1
+                    && (run_end + 1 - i) < WATCH_BATCH_PAGES
+                {
+                    run_end += 1;
+                }
+                let run = &watched_in_range[i..=run_end];
+                i = run_end + 1;
+                let _g_excl = (!sharded && !pg).then(|| guards_global(GuardRole::TakeSplit, run.len()));
+                let _g_shared = (!sharded && pg).then(|| guards_global_shared(GuardRole::TakeSplit, run.len()));
+                let _claims = (sharded || pg).then(|| Claims::wait_for(run));
+                let batch_mask = poll_write_watch_run(run_first, run.len());
+                for (offset, &p) in run.iter().enumerate() {
+                    if !WATCHED_SET.contains(p) {
+                        continue;
+                    }
+                    let whole_page = is_whole(p);
+                    let polled = match batch_mask {
+                        Ok(mask) => Ok((mask >> offset) & 1 != 0),
+                        Err(()) => poll_write_watch(p),
+                    };
+                    match polled {
+                        Ok(true) => {
+                            clear_quiet_take(p);
+                            let other_holders: Vec<Arc<Changed>> = {
+                                let g = shard_read(shard_idx(p), GuardRole::TakeSplit, 1, sharded);
+                                g.holders
+                                    .get(&p)
+                                    .map(|h| {
+                                        h.iter()
+                                            .filter(|c| !Arc::ptr_eq(c, &self.changed))
+                                            .cloned()
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            for c in other_holders {
+                                let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
+                                set.insert(p);
+                                set_dirty(c.2, true);
+                            }
+                            pages.push(p);
+                            let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                            if whole_page {
+                                changed.remove(&p);
+                                self.changed.taken(p);
+                            } else {
+                                changed.insert(p);
+                            }
+                        }
+                        Ok(false) => {
+                            let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                            if changed.contains(&p) {
+                                pages.push(p);
+                                if whole_page {
+                                    changed.remove(&p);
+                                    self.changed.taken(p);
+                                }
+                            } else {
+                                drop(changed);
+                                if bump_quiet_take(p) >= COOL_TAKES {
+                                    cooled.push(p);
+                                }
+                            }
+                        }
+                        Err(()) => {
+                            remove_watched_claimed(p, Some(&self.changed), sharded);
+                            pages.push(p);
+                        }
+                    }
+                }
+            }
+            if !cooled.is_empty() {
+                cooled.sort_unstable();
+                cooled.dedup();
+                let mut ci = 0;
+                while ci < cooled.len() {
+                    let run_first = cooled[ci];
+                    let mut run_end = ci;
+                    while run_end + 1 < cooled.len()
+                        && cooled[run_end + 1] == cooled[run_end] + 1
+                        && (run_end + 1 - ci) < WATCH_BATCH_PAGES
+                    {
+                        run_end += 1;
+                    }
+                    let run = &cooled[ci..=run_end];
+                    ci = run_end + 1;
+                    let _g_excl = (!sharded && !pg).then(|| guards_global(GuardRole::TakeSplit, run.len()));
+                    let _g_shared = (!sharded && pg).then(|| guards_global_shared(GuardRole::TakeSplit, run.len()));
+                    let mut claims = (sharded || pg).then(|| Claims::wait_for(run));
+                    let active_run: Vec<usize> = run
+                        .iter()
+                        .copied()
+                        .filter(|&p| WATCHED_SET.contains(p))
+                        .collect();
+                    if active_run.is_empty() {
+                        continue;
+                    }
+                    let others = aliases_of_pages(&active_run, GuardRole::TakeSplit, sharded);
+                    let skipped_src = if !others.is_empty() {
+                        guard_aliases(&others, Duration::ZERO, claims.as_mut())
+                    } else {
+                        Vec::new()
+                    };
+                    let guard_targets: Vec<usize> = active_run
+                        .iter()
+                        .copied()
+                        .filter(|p| !skipped_src.contains(p))
+                        .collect();
+                    let _ = protect_noting_at(
+                        &guard_targets,
+                        Duration::ZERO,
+                        Duration::ZERO,
+                        0,
+                        Instant::now(),
+                        0,
+                        sharded || wf,
+                        false,
+                        &mut unmapped,
+                    );
+                    // Final write-watch poll AFTER `VirtualProtect(PAGE_READONLY)`:
+                    // catches any CPU write that landed before the guard took effect.
+                    let batch_mask = poll_write_watch_run(run_first, run.len());
+                    for (offset, &p) in run.iter().enumerate() {
+                        if !WATCHED_SET.contains(p) {
+                            continue;
+                        }
+                        let dirty = match batch_mask {
+                            Ok(mask) => (mask >> offset) & 1 != 0,
+                            Err(()) => poll_write_watch(p).unwrap_or(true),
+                        };
+                        if dirty {
+                            if !is_whole(p) {
+                                self.changed.0.lock().unwrap_or_else(|e| e.into_inner()).insert(p);
+                            }
+                            let other_holders: Vec<Arc<Changed>> = {
+                                let g = shard_read(shard_idx(p), GuardRole::TakeSplit, 1, sharded);
+                                g.holders
+                                    .get(&p)
+                                    .map(|h| {
+                                        h.iter()
+                                            .filter(|c| !Arc::ptr_eq(c, &self.changed))
+                                            .cloned()
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            for c in other_holders {
+                                let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
+                                set.insert(p);
+                                set_dirty(c.2, true);
+                            }
+                            pages.push(p);
+                        }
+                        if PROTECTED_SET.contains(p) || unmapped.contains(&p) {
+                            remove_watched_claimed(p, Some(&self.changed), sharded);
+                        }
+                    }
+                }
+            }
+            pages.sort_unstable();
+            pages.dedup();
+            let empty = self.changed.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            self.changed.update_dirty(empty);
+        }
+        let whole: Vec<usize> = pages
+            .iter()
+            .copied()
+            .filter(|&p| is_whole(p) && !WATCHED_SET.contains(p))
+            .collect();
         let chunk_size = if sharded {
             // Task K: ZERO `RwLock` held across `VirtualProtect`, so batch large
             // contiguous runs into fewer `VirtualProtect` syscalls!
@@ -1709,8 +2347,6 @@ impl Tracked {
         } else {
             16
         };
-        let mut unmapped = Vec::new();
-        let t_guard = Instant::now();
         for chunk in whole.chunks(chunk_size) {
             if sharded {
                 G1_STATS[G1_SHARED_TAKES].fetch_add(1, Ordering::Relaxed);
@@ -1728,7 +2364,11 @@ impl Tracked {
                 let mut done = Vec::with_capacity(chunk.len());
                 let mut need: Vec<(usize, bool)> = Vec::new();
                 for &p in chunk {
-                    if is_busy_page(p) || rests_at_page(p, rest, hot, hf, now, cur_frame, true) {
+                    if is_busy_page(p) {
+                        continue;
+                    }
+                    let promo_ready = ww_on && !has_aliases && hot_streak_ready(p);
+                    if !promo_ready && rests_at_page(p, rest, hot, hf, now, cur_frame, true) {
                         continue;
                     }
                     if has_aliases
@@ -1788,7 +2428,11 @@ impl Tracked {
                             continue;
                         }
                         // Dekker symmetry with `writing()`: re-check busy/rest AFTER claiming `BUSY[p]`.
-                        if is_busy_page(p) || rests_at_page(p, rest, hot, hf, now, cur_frame, true) {
+                        if is_busy_page(p) {
+                            continue;
+                        }
+                        let promo_ready = ww_on && !has_aliases && hot_streak_ready(p);
+                        if !promo_ready && rests_at_page(p, rest, hot, hf, now, cur_frame, true) {
                             continue;
                         }
                         eligible.push(p);
@@ -1801,6 +2445,7 @@ impl Tracked {
                         now,
                         cur_frame,
                         true,
+                        ww_on,
                         &mut unmapped,
                     ));
                 }
@@ -1812,7 +2457,7 @@ impl Tracked {
                         changed.remove(&page);
                         self.changed.taken(page);
                     }
-                    set_dirty(self.changed.2, !changed.is_empty());
+                    self.changed.update_dirty(changed.is_empty());
                 }
             } else if pg {
                 #[cfg(feature = "diagnostics")]
@@ -1830,8 +2475,9 @@ impl Tracked {
                     let mut done = Vec::with_capacity(chunk.len());
                     let mut need: Vec<(usize, bool)> = Vec::new();
                     for &p in chunk {
+                        let promo_ready = ww_on && !has_aliases && hot_streak_ready(p);
                         if is_busy_page(p)
-                            || rests_at_page(p, rest, hot, hf, now, cur_frame, true)
+                            || (!promo_ready && rests_at_page(p, rest, hot, hf, now, cur_frame, true))
                             || (has_aliases
                                 && chunk_aliases
                                     .iter()
@@ -1898,6 +2544,7 @@ impl Tracked {
                             now,
                             cur_frame,
                             true,
+                            ww_on,
                             &mut unmapped,
                         ));
                     }
@@ -1913,8 +2560,9 @@ impl Tracked {
                         .iter()
                         .copied()
                         .filter(|&p| {
+                            let promo_ready = ww_on && hot_streak_ready(p);
                             !is_busy_page(p)
-                                && !rests_at_page(p, rest, hot, hf, now, cur_frame, false)
+                                && (promo_ready || !rests_at_page(p, rest, hot, hf, now, cur_frame, false))
                                 && !alias_open_at_page(
                                     p,
                                     rest,
@@ -1930,7 +2578,7 @@ impl Tracked {
                                 && claims.try_one(p)
                         })
                         .collect();
-                    protect_noting_at(&eligible, rest, hot, hf, now, cur_frame, false, &mut unmapped)
+                    protect_noting_at(&eligible, rest, hot, hf, now, cur_frame, false, ww_on, &mut unmapped)
                 };
                 if !protected.is_empty() {
                     let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1938,7 +2586,7 @@ impl Tracked {
                         changed.remove(&page);
                         self.changed.taken(page);
                     }
-                    set_dirty(self.changed.2, !changed.is_empty());
+                    self.changed.update_dirty(changed.is_empty());
                 }
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -1959,8 +2607,9 @@ impl Tracked {
                     .iter()
                     .copied()
                     .filter(|&p| {
+                        let promo_ready = ww_on && hot_streak_ready(p);
                         !is_busy_page(p)
-                            && !rests_at_page(p, rest, hot, hf, now, cur_frame, wf)
+                            && (promo_ready || !rests_at_page(p, rest, hot, hf, now, cur_frame, wf))
                             && !alias_open_at_page(
                                 p,
                                 rest,
@@ -1974,11 +2623,11 @@ impl Tracked {
                             )
                     })
                     .collect();
-                for page in protect_noting_at(&eligible, rest, hot, hf, now, cur_frame, wf, &mut unmapped) {
+                for page in protect_noting_at(&eligible, rest, hot, hf, now, cur_frame, wf, ww_on, &mut unmapped) {
                     changed.remove(&page);
                     self.changed.taken(page);
                 }
-                set_dirty(self.changed.2, !changed.is_empty());
+                self.changed.update_dirty(changed.is_empty());
             }
         }
         G1_STATS[G1_GUARD_US].fetch_add(t_guard.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1996,11 +2645,19 @@ impl Tracked {
 
     /// Whether page `page` (a page number) changed since it was taken.
     pub(crate) fn changed(&self, page: usize) -> bool {
-        self.changed
+        if self
+            .changed
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&page)
+        {
+            return true;
+        }
+        if self.changed.4.load(Ordering::Acquire) > 0 && WATCHED_SET.contains(page) {
+            return peek_write_watch(page);
+        }
+        false
     }
 
     /// Number of dirty 64 KiB pages currently tracked (O(1) lock-free when clean).
@@ -2008,7 +2665,8 @@ impl Tracked {
         if self.clean() {
             return 0;
         }
-        self.changed.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+        let n = self.changed.0.lock().unwrap_or_else(|e| e.into_inner()).len();
+        n + self.changed.4.load(Ordering::Acquire) as usize
     }
 
     /// Byte range `[from, to)` covering up to `max_pages` dirty pages of this tracker.
@@ -2017,11 +2675,22 @@ impl Tracked {
             return None;
         }
         let set = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-        let first = *set.iter().next()?;
-        let last = *set.iter().take(max_pages).last()?;
-        let from = (first * PAGE).max(self.start);
-        let to = ((last + 1) * PAGE).min(self.end);
-        (from < to).then_some((from, to))
+        if let Some(&first) = set.iter().next() {
+            let last = *set.iter().take(max_pages).last()?;
+            let from = (first * PAGE).max(self.start);
+            let to = ((last + 1) * PAGE).min(self.end);
+            return (from < to).then_some((from, to));
+        }
+        drop(set);
+        if self.changed.4.load(Ordering::Acquire) > 0 {
+            let mut it = WATCHED_SET.range(self.start / PAGE..self.end.div_ceil(PAGE));
+            let first = it.next()?;
+            let last = it.take(max_pages - 1).last().unwrap_or(first);
+            let from = (first * PAGE).max(self.start);
+            let to = ((last + 1) * PAGE).min(self.end);
+            return (from < to).then_some((from, to));
+        }
+        None
     }
 
     /// Whether any tracked page in byte range `[from, to)` changed since it was
@@ -2039,13 +2708,26 @@ impl Tracked {
         if self.clean() {
             return false;
         }
-        self.changed
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        if self
+            .changed
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .range(from / PAGE..to.div_ceil(PAGE))
+            .range(first..last)
             .next()
             .is_some()
+        {
+            return true;
+        }
+        if self.changed.4.load(Ordering::Acquire) > 0 {
+            for p in WATCHED_SET.range(first..last) {
+                if peek_write_watch(p) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The caller made pages (page numbers) of its copy equal to title
@@ -2070,9 +2752,17 @@ impl Tracked {
                 .iter()
                 .copied()
                 .filter(|&p| {
-                    !skipped_src.contains(&p)
-                        && claims.try_one(p)
-                        && !is_busy_page(p)
+                    if skipped_src.contains(&p) || !claims.try_one(p) {
+                        return false;
+                    }
+                    // A page written back by the GPU is not CPU-only hot: demote it
+                    // back to a guard so future writes are caught by the handler.
+                    if WATCHED_SET.contains(p) {
+                        remove_watched_claimed(p, Some(&self.changed), sharded);
+                    } else {
+                        clear_watch_meta(p);
+                    }
+                    !is_busy_page(p)
                         && !rests_at_page(p, rest, hot, hf, now, cur_frame, fast)
                         && !alias_open_at_page(
                             p,
@@ -2095,6 +2785,7 @@ impl Tracked {
                 now,
                 cur_frame,
                 fast,
+                false,
                 &mut Vec::new(),
             );
             if !protected.is_empty() {
@@ -2103,11 +2794,21 @@ impl Tracked {
                     changed.remove(&page);
                     self.changed.taken(page);
                 }
-                set_dirty(self.changed.2, !changed.is_empty());
+                self.changed.update_dirty(changed.is_empty());
+            } else {
+                let empty = self.changed.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                self.changed.update_dirty(empty);
             }
             return;
         }
         let _g = guards_global(GuardRole::Taken, pages.len());
+        for &page in pages {
+            if WATCHED_SET.contains(page) {
+                remove_watched_claimed(page, Some(&self.changed), false);
+            } else {
+                clear_watch_meta(page);
+            }
+        }
         let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
         let others = aliases_of_pages(pages, GuardRole::Taken, false);
         let _ = guard_aliases(&others, rest, None);
@@ -2139,12 +2840,13 @@ impl Tracked {
             now,
             cur_frame,
             fast,
+            false,
             &mut Vec::new(),
         ) {
             changed.remove(&page);
             self.changed.taken(page);
         }
-        set_dirty(self.changed.2, !changed.is_empty());
+        self.changed.update_dirty(changed.is_empty());
     }
 
     /// Whether no page changed since it was taken: then [`Tracked::take`]
@@ -2175,8 +2877,26 @@ impl Tracked {
     /// first ([`Tracked::saved`]).
     pub(crate) fn arm(&self, from: usize, to: usize) {
         let (from, to) = (from.max(self.start), to.min(self.end));
-        if from < to {
-            self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).armed.extend(from / PAGE..to.div_ceil(PAGE));
+        if from >= to {
+            return;
+        }
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        // Publish armed pages BEFORE checking `WATCHED_PAGES` (Dekker symmetry
+        // with `can_watch_and_promote`, zero lock-order cycle between `Saved`
+        // and `Claims`/`SHARDS`).
+        self.changed
+            .1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .armed
+            .extend(first..last);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if WATCHED_PAGES.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let to_demote: Vec<usize> = WATCHED_SET.range(first..last).collect();
+        for page in to_demote {
+            demote_watched_page(page, true);
         }
     }
 
@@ -2220,6 +2940,7 @@ fn protect(pages: &[usize], rest: Duration) -> Vec<usize> {
         Instant::now(),
         CURRENT_FRAME.load(Ordering::Relaxed),
         watch_fast() || guards_shard(),
+        false,
         &mut Vec::new(),
     )
 }
@@ -2228,6 +2949,7 @@ fn protect(pages: &[usize], rest: Duration) -> Vec<usize> {
 /// is mapped there. With `VICTORY_WATCH_INTERVALS=1`, skips cached placeholder
 /// holes with zero syscalls and falls back region-by-region via `VirtualQuery`
 /// instead of page-by-page when a run hits a hole or region boundary.
+#[allow(clippy::too_many_arguments)]
 fn protect_noting_at(
     pages: &[usize],
     rest: Duration,
@@ -2236,6 +2958,7 @@ fn protect_noting_at(
     now: Instant,
     cur_frame: u64,
     fast: bool,
+    allow_promote: bool,
     unmapped_pages: &mut Vec<usize>,
 ) -> Vec<usize> {
     #[cfg(feature = "diagnostics")]
@@ -2246,8 +2969,7 @@ fn protect_noting_at(
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualProtect, VirtualQuery,
     };
-    #[cfg(feature = "diagnostics")]
-    let _timed = Timed(std::time::Instant::now(), crate::copystat::C::ProtectUs);
+    let t_protect = Instant::now();
     let wi = watch_intervals();
     let set = |from: usize, to: usize| {
         if wi {
@@ -2276,11 +2998,35 @@ fn protect_noting_at(
         query_region(page * PAGE).is_none_or(|info| info.State != MEM_COMMIT)
     };
     let mut taken = Vec::with_capacity(pages.len());
-    let pages: Vec<usize> = pages
-        .iter()
-        .copied()
-        .filter(|&p| !is_busy_page(p) && !rests_at_page(p, rest, hot, hf, now, cur_frame, fast))
-        .collect();
+    let mut to_guard = Vec::with_capacity(pages.len());
+    for &p in pages {
+        if is_busy_page(p) {
+            continue;
+        }
+        if PROTECTED_SET.contains(p) {
+            taken.push(p);
+            continue;
+        }
+        if WATCHED_SET.contains(p) {
+            if allow_promote {
+                taken.push(p);
+                continue;
+            }
+            // Cooling/demotion (`allow_promote == false`): fall through to real
+            // `PAGE_READONLY` guard while write-watch stays active for the final poll.
+            to_guard.push(p);
+            continue;
+        }
+        if allow_promote && can_watch_and_promote(p, fast) {
+            taken.push(p);
+            continue;
+        }
+        if rests_at_page(p, rest, hot, hf, now, cur_frame, fast) {
+            continue;
+        }
+        to_guard.push(p);
+    }
+    let pages = to_guard;
     let mut i = 0;
     while i < pages.len() {
         if PROTECTED_SET.contains(pages[i]) {
@@ -2388,6 +3134,11 @@ fn protect_noting_at(
             }
         }
     }
+    let protect_us = t_protect.elapsed().as_micros() as u64;
+    WW_BOX[2].fetch_add(protect_us, Ordering::Relaxed);
+    WW_LOG[2].fetch_add(protect_us, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::ProtectUs, protect_us);
     taken
 }
 
@@ -2713,6 +3464,11 @@ pub(crate) fn finish_landed_batch(mut writing: BatchWriting, synced: &[(&Tracked
             if sharded && (skipped_src.contains(&p) || !claims.try_one(p)) {
                 return false;
             }
+            if WATCHED_SET.contains(p) {
+                remove_watched_claimed(p, None, sharded);
+            } else {
+                clear_watch_meta(p);
+            }
             !is_busy_page(p)
                 && !rests_at_page(p, rest, hot, hf, now, cur_frame, fast)
                 && !alias_open_at_page(
@@ -2736,6 +3492,7 @@ pub(crate) fn finish_landed_batch(mut writing: BatchWriting, synced: &[(&Tracked
         now,
         cur_frame,
         fast,
+        false,
         &mut Vec::new(),
     );
     if protected.is_empty() {
@@ -2761,7 +3518,7 @@ pub(crate) fn finish_landed_batch(mut writing: BatchWriting, synced: &[(&Tracked
             set.remove(&page);
             t.changed.taken(page);
         }
-        set_dirty(t.changed.2, !set.is_empty());
+        t.changed.update_dirty(set.is_empty());
     }
 }
 
@@ -2818,6 +3575,25 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     HOLES.clear_range(first, last);
     let sharded = guards_shard();
     let _g = (!sharded).then(|| guards_global(GuardRole::RemapAlias, last.saturating_sub(first)));
+    // Remapped memory may no longer be a `MEM_WRITE_WATCH` pool: clear any
+    // hot write-watch state for `[first, last)` before marking it changed.
+    if WATCHED_PAGES.load(Ordering::Acquire) > 0 {
+        let watched: Vec<usize> = WATCHED_SET.range(first..last).collect();
+        for chunk in watched.chunks(64) {
+            let _claims = (sharded || port_guard()).then(|| Claims::wait_for(chunk));
+            for &page in chunk {
+                remove_watched_claimed(page, None, sharded);
+            }
+        }
+    }
+    let (rshards, rn) = range_shards(first, last);
+    for &s in &rshards[..rn] {
+        let mut ws = SHARDS[s].watch_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = ws.as_mut() {
+            st.hot_streak.retain(|&p, _| !(first..last).contains(&p));
+            st.quiet_takes.retain(|&p, _| !(first..last).contains(&p));
+        }
+    }
     // What it showed is gone already: nothing to keep.
     if sharded {
         changed_range_sharded(first, last, false, false, GuardRole::RemapAlias);
@@ -2931,6 +3707,19 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
     let sharded = guards_shard();
     let _g = (!sharded).then(|| guards_global(GuardRole::RemapAlias, others.len() + 1));
     let page = at / PAGE;
+    // Aliased pages can be written through any mapping; demote any watched
+    // page involved back to `PAGE_READONLY` guards so writes through any alias
+    // mark every mapping.
+    if WATCHED_PAGES.load(Ordering::Acquire) > 0 {
+        demote_watched_page_inner(page, true, sharded);
+        for &other in others {
+            demote_watched_page_inner(other / PAGE, true, sharded);
+        }
+    }
+    clear_watch_meta(page);
+    for &other in others {
+        clear_watch_meta(other / PAGE);
+    }
     // Group link insertions by shard so we never hold two shard locks at once.
     let mut by_shard: [Vec<(usize, usize)>; GUARD_SHARDS] = [const { Vec::new() }; GUARD_SHARDS];
     for &other in others {
@@ -3051,6 +3840,7 @@ pub(crate) fn install() {
                     )
                 {
                     note_opened_page(page);
+                    note_guard_fault_streak(page);
                     drop(_claims);
                     G1_STATS[G1_SHARED_FAULTS].fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
@@ -3109,6 +3899,7 @@ pub(crate) fn install() {
                     )
                 {
                     note_opened_page(page);
+                    note_guard_fault_streak(page);
                     drop(_claims);
                     drop(_g);
                     G1_STATS[G1_SHARED_FAULTS].fetch_add(1, Ordering::Relaxed);
@@ -3122,6 +3913,7 @@ pub(crate) fn install() {
                 let _g = guards_global(GuardRole::OnWrite, 1);
                 if changed(page, page + 1, true, true, GuardRole::OnWrite, false) {
                     note_opened_page(page);
+                    note_guard_fault_streak(page);
                     drop(_g);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
@@ -3839,5 +4631,247 @@ pub(crate) mod tests {
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         free(p);
+    }
+
+    fn page_protection(at: usize) -> u32 {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: plain data filled in by VirtualQuery.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid pointer.
+        unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        info.Protect
+    }
+
+    #[test]
+    fn taskn_hot_write_watch_pages_promote_and_cool_without_faulting() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        for sharded in [false, true] {
+            GUARDS_SHARD_IN_TEST.set(Some(sharded));
+            WRITE_WATCH_IN_TEST.set(Some(false));
+            let p = pool(2);
+            let t = track_copy(p, 2 * PAGE, true).expect("pool memory is tracked");
+            assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+            assert_eq!(page_protection(p), PAGE_READONLY);
+
+            // When write_watch=0 (default), repeated faults never promote.
+            for k in 1..=u32::from(HOT_THRESHOLD) + 1 {
+                // SAFETY: page 0 of our write-watched pool.
+                unsafe { (p as *mut u32).write_volatile(k) };
+                assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)]);
+                assert!(!WATCHED_SET.contains(p / PAGE));
+                assert_eq!(page_protection(p), PAGE_READONLY);
+            }
+
+            // Turn write_watch=1: HOT_THRESHOLD faults promote page 0.
+            WRITE_WATCH_IN_TEST.set(Some(true));
+            for k in 1..=u32::from(HOT_THRESHOLD) {
+                // SAFETY: page 0 of our write-watched pool.
+                unsafe { (p as *mut u32).write_volatile(10 + k) };
+                assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)]);
+            }
+            assert_eq!(page_protection(p), PAGE_READWRITE);
+            assert_eq!(page_protection(p + PAGE), PAGE_READONLY);
+            assert!(WATCHED_SET.contains(p / PAGE));
+            assert!(!t.clean(), "watched tracker stays pollable");
+
+            // Subsequent writes land without faulting and are still reported.
+            for k in 20..25u32 {
+                // SAFETY: page 0 is read-write (no fault).
+                unsafe { ((p + 128) as *mut u32).write_volatile(k) };
+                assert_eq!(page_protection(p), PAGE_READWRITE);
+                assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)]);
+                assert_eq!(page_protection(p), PAGE_READWRITE);
+            }
+
+            // Quiet takes return nothing and cool the page back to a guard.
+            for _ in 0..COOL_TAKES {
+                assert!(t.take(p, p + 2 * PAGE).is_empty());
+            }
+            assert!(!WATCHED_SET.contains(p / PAGE));
+            assert_eq!(page_protection(p), PAGE_READONLY);
+            assert!(t.clean(), "cooled tracker returns to zero-syscall clean()");
+
+            drop(t);
+            free(p);
+            WRITE_WATCH_IN_TEST.set(None);
+            GUARDS_SHARD_IN_TEST.set(None);
+        }
+    }
+
+    #[test]
+    fn taskn_hot_write_watch_shared_arm_changed_and_live_disable() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        GUARDS_SHARD_IN_TEST.set(Some(true));
+        WRITE_WATCH_IN_TEST.set(Some(true));
+
+        let p = pool(2);
+        let a = track_copy(p, 2 * PAGE, true).expect("pool memory is tracked");
+        let b = track_copy(p, 2 * PAGE, true).expect("pool memory is tracked");
+        assert_eq!(a.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        assert_eq!(b.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+
+        for k in 1..=u32::from(HOT_THRESHOLD) {
+            // SAFETY: pages 0 and 1 of our pool.
+            unsafe {
+                (p as *mut u32).write_volatile(k);
+                ((p + PAGE) as *mut u32).write_volatile(k);
+            }
+            assert_eq!(a.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+            assert_eq!(b.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        }
+        assert!(WATCHED_SET.contains(p / PAGE));
+        assert!(WATCHED_SET.contains(p / PAGE + 1));
+
+        // 1) Shared copy notification + changed() + has_dirty_in()
+        assert!(!a.changed(p / PAGE));
+        assert!(!a.has_dirty_in(p, p + PAGE));
+        // SAFETY: write page 0 without faulting.
+        unsafe { ((p + 4096) as *mut u32).write_volatile(0xCAFE_BABE) };
+        assert!(a.changed(p / PAGE));
+        assert!(a.has_dirty_in(p, p + PAGE));
+        assert_eq!(a.take(p, p + PAGE), [(p, p + PAGE)]);
+        assert_eq!(b.take(p, p + PAGE), [(p, p + PAGE)]);
+        assert!(!a.changed(p / PAGE));
+
+        // 2) Arming page 0 demotes it immediately and saves pre-write bytes.
+        // SAFETY: write known value and take it.
+        unsafe { (p as *mut u32).write_volatile(0xAAAA_5555) };
+        assert_eq!(a.take(p, p + PAGE), [(p, p + PAGE)]);
+        assert_eq!(b.take(p, p + PAGE), [(p, p + PAGE)]);
+        a.arm(p, p + PAGE);
+        assert!(!WATCHED_SET.contains(p / PAGE));
+        assert_eq!(page_protection(p), PAGE_READONLY);
+        // SAFETY: guarded page 0 faults and saves 0xAAAA_5555.
+        unsafe { (p as *mut u32).write_volatile(0xDEAD_BEEF) };
+        let saved = a.saved(p / PAGE).expect("pre-write bytes saved");
+        assert_eq!(u32::from_le_bytes(saved[..4].try_into().unwrap()), 0xAAAA_5555);
+        a.disarm();
+
+        // 3) Live disable (`write_watch=0` -> `demote_all_watched`) preserves
+        //    pending writes on page 1 and re-guards it to PAGE_READONLY.
+        assert!(WATCHED_SET.contains(p / PAGE + 1));
+        // SAFETY: write to still-watched page 1 right before disabling.
+        unsafe { ((p + PAGE + 64) as *mut u32).write_volatile(0x1234_5678) };
+        WRITE_WATCH_IN_TEST.set(Some(false));
+        demote_all_watched();
+        assert!(!WATCHED_SET.contains(p / PAGE + 1));
+        assert_eq!(page_protection(p + PAGE), PAGE_READONLY);
+        assert_eq!(a.take(p + PAGE, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
+        assert_eq!(b.take(p + PAGE, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
+
+        drop((a, b));
+        free(p);
+        WRITE_WATCH_IN_TEST.set(None);
+        GUARDS_SHARD_IN_TEST.set(None);
+    }
+
+    #[test]
+    fn taskn_non_copy_taken_remap_open_writer_and_concurrent_churn() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        GUARDS_SHARD_IN_TEST.set(Some(true));
+        WRITE_WATCH_IN_TEST.set(Some(true));
+
+        // Non-copy tracker, taken(), and remap demote watched pages.
+        let p = pool(2);
+        let copy = track_copy(p, 2 * PAGE, true).expect("pool memory is tracked");
+        assert_eq!(copy.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        for k in 1..=u32::from(HOT_THRESHOLD) {
+            // SAFETY: pages 0 and 1 of our pool.
+            unsafe {
+                (p as *mut u32).write_volatile(k);
+                ((p + PAGE) as *mut u32).write_volatile(k);
+            }
+            assert_eq!(copy.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        }
+        assert!(WATCHED_SET.contains(p / PAGE) && WATCHED_SET.contains(p / PAGE + 1));
+        copy.taken(&[p / PAGE]);
+        assert!(!WATCHED_SET.contains(p / PAGE));
+        assert_eq!(page_protection(p), PAGE_READONLY);
+        let tex = track(p + PAGE, PAGE, true).expect("pool memory is tracked");
+        assert!(!WATCHED_SET.contains(p / PAGE + 1));
+        drop(tex);
+
+        // Re-promote page 0 and verify open writer keeps it visible across cooling.
+        for k in 1..=u32::from(HOT_THRESHOLD) {
+            // SAFETY: page 0 of our pool.
+            unsafe { (p as *mut u32).write_volatile(100 + k) };
+            assert_eq!(copy.take(p, p + PAGE), [(p, p + PAGE)]);
+        }
+        assert!(WATCHED_SET.contains(p / PAGE));
+        let writer = writing(p, PAGE);
+        let _ = copy.take(p, p + PAGE);
+        for _ in 0..COOL_TAKES {
+            let _ = copy.take(p, p + 4);
+        }
+        let end_word = p + PAGE - 4;
+        // SAFETY: last aligned word in page held open by writer.
+        unsafe { (end_word as *mut u32).write_volatile(99) };
+        assert_eq!(copy.take(end_word, p + PAGE), [(end_word, p + PAGE)]);
+        drop(writer);
+        title_memory_remapped(p, PAGE);
+        assert!(!WATCHED_SET.contains(p / PAGE));
+        drop(copy);
+        free(p);
+
+        // Multi-threaded 32-page churn under BOTH sharded and legacy modes loses zero writes.
+        for sharded in [true, false] {
+            GUARDS_SHARD_IN_TEST.set(Some(sharded));
+            WRITE_WATCH_IN_TEST.set(Some(true));
+            const PAGES: usize = 32;
+            const ROUNDS: u32 = 80;
+            let q = pool(PAGES);
+            let t = track_copy(q, PAGES * PAGE, true).expect("pool memory is tracked");
+            assert_eq!(t.take(q, q + PAGES * PAGE), [(q, q + PAGES * PAGE)]);
+            for r in 1..=u32::from(HOT_THRESHOLD) {
+                for k in 0..PAGES {
+                    // SAFETY: page `k` of our pool.
+                    unsafe { ((q + k * PAGE) as *mut u32).write_volatile(r) };
+                }
+                assert_eq!(t.take(q, q + PAGES * PAGE), [(q, q + PAGES * PAGE)]);
+            }
+            for k in 0..PAGES {
+                assert!(WATCHED_SET.contains(q / PAGE + k));
+            }
+            let writer = std::thread::spawn(move || {
+                GUARDS_SHARD_IN_TEST.set(Some(sharded));
+                WRITE_WATCH_IN_TEST.set(Some(true));
+                for r in 1..=ROUNDS {
+                    for k in 0..PAGES {
+                        // SAFETY: page `k` of our pool, valid until thread joins.
+                        unsafe { ((q + k * PAGE) as *mut u32).write_volatile(r) };
+                    }
+                    std::hint::spin_loop();
+                }
+                WRITE_WATCH_IN_TEST.set(None);
+                GUARDS_SHARD_IN_TEST.set(None);
+            });
+            let mut shadow = vec![0u32; PAGES];
+            while !writer.is_finished() {
+                for (a, b) in t.take(q, q + PAGES * PAGE) {
+                    for page in a / PAGE..b.div_ceil(PAGE) {
+                        let k = page - q / PAGE;
+                        // SAFETY: page `k` of our pool.
+                        shadow[k] = unsafe { ((q + k * PAGE) as *const u32).read_volatile() };
+                    }
+                }
+            }
+            writer.join().unwrap();
+            for (a, b) in t.take(q, q + PAGES * PAGE) {
+                for page in a / PAGE..b.div_ceil(PAGE) {
+                    let k = page - q / PAGE;
+                    // SAFETY: page `k` of our pool.
+                    shadow[k] = unsafe { ((q + k * PAGE) as *const u32).read_volatile() };
+                }
+            }
+            assert_eq!(
+                shadow,
+                vec![ROUNDS; PAGES],
+                "every page must hold the final write (sharded={sharded})"
+            );
+            drop(t);
+            free(q);
+        }
+        WRITE_WATCH_IN_TEST.set(None);
+        GUARDS_SHARD_IN_TEST.set(None);
     }
 }

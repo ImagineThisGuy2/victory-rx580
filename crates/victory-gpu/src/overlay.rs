@@ -32,7 +32,7 @@ const SLOTS: [(&str, &[&str]); 9] = [
 const BOX_W: i32 = 460;
 const LINE_H: i32 = 18;
 const PAD: i32 = 8;
-const LINES: i32 = 31;
+const LINES: i32 = 32;
 const BOX_H: i32 = PAD * 2 + LINES * LINE_H;
 
 const WHITE: u32 = 0x00E8_E8E8;
@@ -544,6 +544,28 @@ fn lines() -> Vec<Vec<(String, u32)>> {
                 format!(
                     "{n_capped} capped, saved {:.0} MB, VRAM {vram_str}",
                     saved_bytes as f64 / (1024.0 * 1024.0),
+                ),
+                if active { GREEN } else { GRAY },
+            ),
+        ]);
+    }
+    {
+        let on = crate::live::write_watch();
+        let (promoted, gww, flt, vp_us) = crate::watch::take_write_watch_box();
+        let active = on || promoted > 0 || gww > 0;
+        out.push(vec![
+            (
+                if on {
+                    "write_watch(1): ".to_string()
+                } else {
+                    "write_watch: ".to_string()
+                },
+                CYAN,
+            ),
+            (
+                format!(
+                    "{promoted}p  gww {gww}/f  flt {flt}/f  vp {:.1}ms",
+                    vp_us as f64 / 1e3,
                 ),
                 if active { GREEN } else { GRAY },
             ),

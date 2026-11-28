@@ -192,6 +192,9 @@ static TEX_CAP_AUX: AtomicU32 = AtomicU32::new(0);
 static TEX_CAP_PRESSURE: AtomicBool = AtomicBool::new(false);
 /// Monotonically bumped whenever `tex_cap`, `tex_cap_aux`, or `tex_cap_pressure` changes live.
 static TEX_CAP_GEN: AtomicU64 = AtomicU64::new(1);
+/// Task N (PR #3615): promote hot `MEM_WRITE_WATCH` buffer pages to batched
+/// `GetWriteWatch` polling instead of `PAGE_READONLY` guard faults (`write_watch`: 0 off default, 1 on).
+static WRITE_WATCH: AtomicBool = AtomicBool::new(false);
 /// Task K: 64-shard cache-aligned 2 MiB `GUARDS` + zero-lock-across-`VirtualProtect`/`save`
 /// + lock-free `BUSY_RANGES` fast path (`guards_shard`: 0 off default, 1 on).
 static GUARDS_SHARD: AtomicBool = AtomicBool::new(false);
@@ -485,6 +488,9 @@ pub(crate) fn init() {
             .or_else(|_| std::env::var("VICTORY_TEXTURE_PRESSURE_CAP"))
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         TEX_CAP_PRESSURE.store(tex_cap_pressure, Relaxed);
+        let write_watch = std::env::var("VICTORY_WRITE_WATCH")
+            .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
+        WRITE_WATCH.store(write_watch, Relaxed);
         let guards_shard = std::env::var("VICTORY_GUARDS_SHARD")
             .is_ok_and(|v| parse_bool(&v).unwrap_or(false));
         GUARDS_SHARD.store(guards_shard, Relaxed);
@@ -970,6 +976,13 @@ pub(crate) fn tex_cap_pressure() -> bool {
 pub(crate) fn tex_cap_gen() -> u64 {
     init();
     TEX_CAP_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Task N (PR #3615): hot `MEM_WRITE_WATCH` buffer page promotion (`0` off default, `1` on).
+#[inline]
+pub(crate) fn write_watch() -> bool {
+    init();
+    WRITE_WATCH.load(Relaxed)
 }
 
 fn parse_tex_cap(val: &str) -> Option<u32> {
@@ -1896,6 +1909,20 @@ fn apply_text(text: &str) -> bool {
                     tracing::warn!(value = val, "live: invalid tex_cap_pressure ignored");
                 }
             }
+            "write_watch" => {
+                if let Some(next) = parse_bool(val) {
+                    let prev = WRITE_WATCH.swap(next, Relaxed);
+                    if prev != next {
+                        #[cfg(windows)]
+                        if prev && !next {
+                            crate::watch::demote_all_watched();
+                        }
+                        tracing::info!("live: write_watch={} applied", u8::from(next));
+                    }
+                } else {
+                    tracing::warn!(value = val, "live: invalid write_watch ignored");
+                }
+            }
             "guards_shard" => {
                 if let Some(next) = parse_bool(val) {
                     let prev = GUARDS_SHARD.swap(next, Relaxed);
@@ -2506,5 +2533,14 @@ mod tests {
         assert_eq!(tex_cap(), 0);
         assert_eq!(effective_tex_cap_aux(), 0);
         assert!(!tex_cap_pressure());
+    }
+
+    #[test]
+    fn taskn_write_watch_defaults_off_and_toggles_live() {
+        assert!(!write_watch());
+        apply_text("write_watch=1\n");
+        assert!(write_watch());
+        apply_text("write_watch=0\n");
+        assert!(!write_watch());
     }
 }
