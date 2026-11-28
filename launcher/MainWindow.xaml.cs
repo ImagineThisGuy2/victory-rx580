@@ -203,7 +203,7 @@ public partial class MainWindow : Window
     private bool ShouldShowBasicPrepCard() =>
         IsPreparing ||
         (_cacheScanCompleted &&
-         (_mainShaderCache.Files == 0 ||
+         (_mainShaderCache.Files < 10_000 ||
           (_mainPipelineCache.HasKnownPipelines && _mainPipelineCache.WarmDoneCount == 0)));
 
     private bool? _basicPrepShown;
@@ -467,7 +467,7 @@ public partial class MainWindow : Window
         FitBasicHeight(showBasicPrep);
         if (!IsPreparing)
         {
-            if (_mainShaderCache.Files == 0)
+            if (_mainShaderCache.Files < 10_000)
             {
                 BasicShaderStatusText.Text = "Step 1: Translate shaders  ·  Step 2: " + _mainPipelineCache.StatusSummary;
             }
@@ -620,7 +620,7 @@ public partial class MainWindow : Window
             basicDot = "StatusErrBrush";
             basicOneLine = "Switch to Advanced view to inspect build paths.";
         }
-        else if (_cacheScanCompleted && _mainShaderCache.Files == 0)
+        else if (_cacheScanCompleted && _mainShaderCache.Files < 10_000)
         {
             basicHeadline = "Shader preparation recommended";
             basicDot = "StatusWarnBrush";
@@ -1101,6 +1101,36 @@ public partial class MainWindow : Window
         }
 
         var build = EffectiveBuild;
+
+        // Without prepared shaders the first start draws a black world with broken text
+        // for a long time while every pipeline is made on the fly.
+        var (shaderFiles, _) = RuntimeBuilds.InspectShaderCache(build.CacheDirectory);
+        // A prepared cache holds ~25k+ shader files; playing unprepared only adds a few hundred.
+        if (shaderFiles < 10_000)
+        {
+            var answer = MessageBox.Show(
+                this,
+                "Shaders are not prepared yet.\n\n" +
+                "If you play now, the 3D world stays black and text can be broken for a long time " +
+                "while the game builds its shaders.\n\n" +
+                "Yes: prepare shaders now (recommended, takes a while, only once)\n" +
+                "No: play anyway",
+                "Old Wolf",
+                MessageBoxButton.YesNoCancel,
+                MessageBoxImage.Warning,
+                MessageBoxResult.Yes);
+            if (answer == MessageBoxResult.Yes)
+            {
+                PrepareShaders_Click(sender, e);
+                return;
+            }
+
+            if (answer != MessageBoxResult.No)
+            {
+                return;
+            }
+        }
+
         var plan = LaunchPlanBuilder.BuildPlayPlan(_settings, build, basicMode: IsBasicMode);
         _prepareStage = PrepareStage.None;
         _prepareBuild = null;

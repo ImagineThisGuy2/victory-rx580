@@ -58,8 +58,12 @@ pub(crate) fn set_cpu_panel(prep: String, rec: String) {
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LIVE_FILE").is_some()
-            && std::env::var_os("VICTORY_OVERLAY").is_none_or(|v| v != "0")
+        let mode = std::env::var_os("VICTORY_OVERLAY");
+        // `hidden`: available, but starts hidden until Ctrl+Alt+0.
+        if mode.as_ref().is_some_and(|v| v == "hidden") {
+            VISIBLE.store(false, Relaxed);
+        }
+        std::env::var_os("VICTORY_LIVE_FILE").is_some() && mode.is_none_or(|v| v != "0")
     }) && VISIBLE.load(Relaxed)
 }
 

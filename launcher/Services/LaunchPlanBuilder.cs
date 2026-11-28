@@ -134,6 +134,7 @@ public static class LaunchPlanBuilder
             env["VICTORY_ALLOCATOR_RENEW_EVERY"] = "64";
             env["VICTORY_THIN"] = "0";
             env["VICTORY_FRAME_GEN"] = "0";
+            env["VICTORY_OVERLAY"] = "hidden"; // Ctrl+Alt+0 shows the switch box
             env["VICTORY_PATCH"] = DefaultPatchSpec;
             string? live = RuntimeBuilds.SupportFile("live.txt", "live_mainfps.txt");
             if (live is not null)
