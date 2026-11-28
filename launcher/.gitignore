@@ -1,0 +1,7 @@
+bin/
+obj/
+.vs/
+*.user
+settings.json
+screenshots/
+dist/
