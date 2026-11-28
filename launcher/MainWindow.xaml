@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Old Wolf"
-        Width="720" Height="428"
+        Width="720" Height="476"
         MinWidth="640" MinHeight="392"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource BgCanvasBrush}"
@@ -111,7 +111,12 @@
                         BorderBrush="{StaticResource BorderHairlineBrush}"
                         BorderThickness="0,0,0,1"
                         Padding="24,18">
-                    <StackPanel>
+                    <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
                         <TextBlock Text="Old Wolf" Style="{StaticResource TitleText}"/>
                         <TextBlock Text="Old GPUs still hunt."
                                    Style="{StaticResource SecondaryText}"
@@ -145,6 +150,32 @@
                             </Border>
                         </StackPanel>
                     </StackPanel>
+
+                    <!-- Hardware check (filled by HardwareCheck at startup) -->
+                    <Border Grid.Column="1"
+                            x:Name="HardwarePanelBorder"
+                            Background="{StaticResource BgWellBrush}"
+                            BorderBrush="{StaticResource BorderHairlineBrush}"
+                            BorderThickness="1"
+                            CornerRadius="4"
+                            Padding="12,8"
+                            MinWidth="250"
+                            VerticalAlignment="Center"
+                            Margin="16,0,0,0">
+                        <StackPanel>
+                            <TextBlock x:Name="HardwareTitleText" Text="SYSTEM CHECK" FontSize="10" FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4"/>
+                            <StackPanel x:Name="HardwareRows">
+                                <StackPanel Orientation="Horizontal">
+                                    <Ellipse x:Name="HardwareCheckingDot" Width="6" Height="6" Fill="{StaticResource AccentBrush}"
+                                             VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <TextBlock Text="Checking hardware..." FontSize="11"
+                                               Foreground="{StaticResource TextSecondaryBrush}"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                    </Grid>
                 </Border>
 
                 <!-- Minimal Controls Stack -->

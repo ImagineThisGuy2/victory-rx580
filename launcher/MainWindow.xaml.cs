@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
+using Ellipse = System.Windows.Shapes.Ellipse;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using ViRuntimeLauncher.Models;
@@ -158,9 +159,12 @@ public partial class MainWindow : Window
             AboutFlyoutOverlay.Visibility = Visibility.Visible;
         }
 
+        var hardwareTask = RunHardwareCheckAsync();
+
         if (IsScreenshotMode)
         {
             await _cacheScanTask;
+            await hardwareTask;
             if (_autoWarmDryRun)
             {
                 ShowWarmDryRun();
@@ -169,6 +173,97 @@ public partial class MainWindow : Window
             CaptureWindowScreenshot(_screenshotPath!);
             Close();
         }
+    }
+
+    private HardwareReport? _hardware;
+
+    private async Task RunHardwareCheckAsync()
+    {
+        var pulse = new DoubleAnimation(1.0, 0.25, TimeSpan.FromMilliseconds(600))
+        {
+            AutoReverse = true,
+            RepeatBehavior = RepeatBehavior.Forever,
+        };
+        HardwareCheckingDot.BeginAnimation(OpacityProperty, pulse);
+
+        HardwareReport report;
+        try
+        {
+            report = await Task.Run(HardwareCheck.Run);
+        }
+        catch (Exception ex)
+        {
+            report = new HardwareReport([new HardwareItem("Check", "Failed", CheckLevel.Warn, ex.Message)]);
+        }
+
+        _hardware = report;
+        HardwareRows.Children.Clear();
+        foreach (var item in report.Items)
+        {
+            HardwareRows.Children.Add(MakeHardwareRow(item));
+        }
+
+        HardwareTitleText.Text = report.Worst switch
+        {
+            CheckLevel.Block => "SYSTEM CHECK · NOT SUPPORTED",
+            CheckLevel.Warn => "SYSTEM CHECK · SEE WARNINGS",
+            _ => "SYSTEM CHECK · OK",
+        };
+        HardwareTitleText.Foreground = (Brush)FindResource(report.Worst switch
+        {
+            CheckLevel.Block => "StatusErrBrush",
+            CheckLevel.Warn => "StatusWarnBrush",
+            _ => "StatusOkBrush",
+        });
+
+        RefreshReadiness(animate: false);
+    }
+
+    private FrameworkElement MakeHardwareRow(HardwareItem item)
+    {
+        string brush = item.Level switch
+        {
+            CheckLevel.Ok => "StatusOkBrush",
+            CheckLevel.Info => "AccentBrush",
+            CheckLevel.Warn => "StatusWarnBrush",
+            _ => "StatusErrBrush",
+        };
+
+        var row = new Grid { Margin = new Thickness(0, 1, 0, 1), ToolTip = item.Hint, Background = Brushes.Transparent };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var dot = new Ellipse
+        {
+            Width = 6,
+            Height = 6,
+            Fill = (Brush)FindResource(brush),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+        };
+        var label = new TextBlock
+        {
+            Text = item.Label,
+            FontSize = 11,
+            Foreground = (Brush)FindResource("TextMutedBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var value = new TextBlock
+        {
+            Text = item.Value,
+            FontSize = 11,
+            Foreground = (Brush)FindResource(item.Level == CheckLevel.Ok ? "TextPrimaryBrush" : brush),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxWidth = 190,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(label, 1);
+        Grid.SetColumn(value, 2);
+        row.Children.Add(dot);
+        row.Children.Add(label);
+        row.Children.Add(value);
+        return row;
     }
 
     private void HydrateUiFromSettings()
@@ -207,8 +302,8 @@ public partial class MainWindow : Window
           (_mainPipelineCache.HasKnownPipelines && _mainPipelineCache.WarmDoneCount == 0)));
 
     private bool? _basicPrepShown;
-    private const double BasicHeight = 430;
-    private const double BasicHeightWithPrep = 530;
+    private const double BasicHeight = 476;
+    private const double BasicHeightWithPrep = 576;
 
     /// The prep card appears only after the async cache scan, so the window must grow
     /// (or shrink back) then too, not only when the view mode is applied.
@@ -577,12 +672,12 @@ public partial class MainWindow : Window
         PlayButton.Style = (Style)FindResource("PrimaryButton");
         PlayButtonIcon.Text = "\uE768";
         PlayButtonLabel.Text = "Play";
-        PlayButton.IsEnabled = validGame && validAdvExe;
+        PlayButton.IsEnabled = validGame && validAdvExe && !(_hardware?.Blocks ?? false);
 
         BasicPlayButton.Style = (Style)FindResource("PrimaryButton");
         BasicPlayButtonIcon.Text = "\uE768";
         BasicPlayButtonLabel.Text = "Play";
-        BasicPlayButton.IsEnabled = validGame && validBasicExe;
+        BasicPlayButton.IsEnabled = validGame && validBasicExe && !(_hardware?.Blocks ?? false);
 
         // Advanced headline
         string advHeadline;
@@ -1108,24 +1203,14 @@ public partial class MainWindow : Window
         // A prepared cache holds ~25k+ shader files; playing unprepared only adds a few hundred.
         if (shaderFiles < 10_000)
         {
-            var answer = MessageBox.Show(
-                this,
-                "Shaders are not prepared yet.\n\n" +
-                "If you play now, the 3D world stays black and text can be broken for a long time " +
-                "while the game builds its shaders.\n\n" +
-                "Yes: prepare shaders now (recommended, takes a while, only once)\n" +
-                "No: play anyway",
-                "Old Wolf",
-                MessageBoxButton.YesNoCancel,
-                MessageBoxImage.Warning,
-                MessageBoxResult.Yes);
-            if (answer == MessageBoxResult.Yes)
+            var answer = Dialogs.PrepareWarningDialog.Ask(this);
+            if (answer == Dialogs.PrepareWarningChoice.Prepare)
             {
                 PrepareShaders_Click(sender, e);
                 return;
             }
 
-            if (answer != MessageBoxResult.No)
+            if (answer != Dialogs.PrepareWarningChoice.PlayAnyway)
             {
                 return;
             }

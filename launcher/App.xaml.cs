@@ -45,6 +45,32 @@ public partial class App : Application
             {
                 showAbout = true;
             }
+            else if (string.Equals(e.Args[i], "--dialog-screenshot", StringComparison.OrdinalIgnoreCase) && i + 1 < e.Args.Length)
+            {
+                // Renders the prepare warning dialog to a PNG and exits (visual check only).
+                string path = e.Args[++i];
+                var dialog = new Dialogs.PrepareWarningDialog { WindowStartupLocation = WindowStartupLocation.CenterScreen };
+                dialog.ContentRendered += (_, _) => dialog.Dispatcher.BeginInvoke(() =>
+                {
+                    var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(dialog);
+                    var root = (FrameworkElement)dialog.Content;
+                    var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(
+                        (int)Math.Ceiling(root.ActualWidth * dpi.DpiScaleX),
+                        (int)Math.Ceiling(root.ActualHeight * dpi.DpiScaleY),
+                        dpi.PixelsPerInchX, dpi.PixelsPerInchY, System.Windows.Media.PixelFormats.Pbgra32);
+                    rtb.Render(root);
+                    var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                    encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(rtb));
+                    using (var fs = System.IO.File.Create(path))
+                    {
+                        encoder.Save(fs);
+                    }
+
+                    Shutdown();
+                }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                dialog.Show();
+                return;
+            }
         }
 
         var window = new MainWindow(screenshotPath, viewOverride, triggerDryRun, triggerWarmDryRun, showAbout);
