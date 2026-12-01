@@ -10,6 +10,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use smallvec::SmallVec;
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
@@ -336,7 +337,7 @@ fn host_topology(topology: u32) -> u32 {
 /// Captured graphics root argument binding for a queued Polaris batched
 /// CS->GFX emulated mesh draw.
 enum GfxBind {
-    Constants { param: u32, values: Vec<u32> },
+    Constants { param: u32, values: SmallVec<[u32; 64]> },
     Cbv { param: u32, gpu: u64 },
     Srv { param: u32, gpu: u64 },
     Uav { param: u32, gpu: u64 },
@@ -348,7 +349,7 @@ enum GfxBind {
 /// [`State::flush_emu_batch`].
 enum BindTarget<'a> {
     Immediate { dst_compute: bool },
-    Capture(&'a mut Vec<GfxBind>),
+    Capture(&'a mut SmallVec<[GfxBind; 8]>),
 }
 
 /// One emulated indirect mesh draw whose compute stage has already been
@@ -364,7 +365,7 @@ struct PendingEmuDraw {
     draw_sig: ID3D12CommandSignature,
     bounded: ID3D12Resource,
     draw_offset: u64,
-    binds: Vec<GfxBind>,
+    binds: SmallVec<[GfxBind; 8]>,
     depth_read: bool,
     #[cfg(feature = "diagnostics")]
     note: String,
@@ -468,7 +469,7 @@ pub(crate) struct State {
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
-    host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    host_targets: Option<(SmallVec<[TargetKey; 8]>, Option<TargetKey>)>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -1344,8 +1345,8 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
+        let mut views: SmallVec<[_; 8]> = SmallVec::new();
+        let mut keys: SmallVec<[_; 8]> = SmallVec::new();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -1389,15 +1390,17 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        let depth_key = dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key()));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref() == Some(&now)
+            && self.host_targets.as_ref().is_some_and(|(old_keys, old_depth)| {
+                old_keys.as_slice() == keys.as_slice() && old_depth == &depth_key
+            })
         {
             return;
         }
-        self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+        self.host_targets = Some((keys, depth_key));
+        let rtvs: SmallVec<[_; 8]> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -1984,7 +1987,7 @@ impl State {
                 BindTarget::Capture(out) => {
                     out.push(GfxBind::Constants {
                         param,
-                        values: values.to_vec(),
+                        values: SmallVec::from_slice(values),
                     });
                 }
             }
@@ -4980,7 +4983,7 @@ impl State {
                         0
                     };
                     TESTED_DEPTH.set((tested, false));
-                    let mut gfx_binds = Vec::with_capacity(8);
+                    let mut gfx_binds = SmallVec::new();
                     for stage in &p.stages {
                         if !self.bind_stage(
                             list,

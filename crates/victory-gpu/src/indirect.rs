@@ -3698,7 +3698,7 @@ mod bare_cost {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, s};
 
-    use crate::host::{compile, transition};
+    use crate::host::{compile, rec::Rec, transition};
 
     /// Draws in a batch.
     const DRAWS: u32 = 10_000;
@@ -3764,7 +3764,7 @@ void work() {
     struct Rig {
         queue: ID3D12CommandQueue,
         allocator: ID3D12CommandAllocator,
-        list: ID3D12GraphicsCommandList,
+        list: Rec,
         fence: ID3D12Fence,
         submitted: u64,
         event: HANDLE,
@@ -3951,9 +3951,11 @@ void work() {
                     .ok()?;
                 let allocator: ID3D12CommandAllocator =
                     device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-                let list: ID3D12GraphicsCommandList = device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-                    .ok()?;
+                let list = Rec::new(
+                    device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                        .ok()?,
+                );
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
 
@@ -4178,12 +4180,12 @@ void work() {
                             Between::Nothing => {}
                             Between::Pipeline => l.SetPipelineState(&self.pipelines[odd]),
                             Between::BarrierPair => {
-                                l.ResourceBarrier(&[transition(&self.other, target, read)]);
-                                l.ResourceBarrier(&[transition(&self.other, read, target)]);
+                                l.barriers(&[transition(&self.other, target, read)]);
+                                l.barriers(&[transition(&self.other, read, target)]);
                             }
                             Between::DepthMove => {
                                 let (from, to) = if odd == 0 { (written, tested) } else { (tested, written) };
-                                l.ResourceBarrier(&[transition(&self.depth, from, to)]);
+                                l.barriers(&[transition(&self.depth, from, to)]);
                             }
                             Between::Heaps => {
                                 l.SetDescriptorHeaps(&self.heap_pairs[odd]);
@@ -4195,14 +4197,14 @@ void work() {
                             Between::Compute | Between::ComputeWithWaits => {
                                 let waits = between == Between::ComputeWithWaits;
                                 if waits {
-                                    l.ResourceBarrier(&[super::uav_barrier()]);
+                                    l.barriers(&[super::uav_barrier()]);
                                 }
                                 l.SetComputeRootSignature(&self.work_root);
                                 l.SetPipelineState(&self.work);
                                 l.SetComputeRootUnorderedAccessView(0, self.words.GetGPUVirtualAddress());
                                 l.Dispatch(1, 1, 1);
                                 if waits {
-                                    l.ResourceBarrier(&[super::uav_barrier()]);
+                                    l.barriers(&[super::uav_barrier()]);
                                 }
                                 l.SetPipelineState(&self.pipelines[0]);
                             }

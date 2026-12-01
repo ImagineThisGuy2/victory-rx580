@@ -36,9 +36,9 @@ struct Held(Vec<D3D12_RESOURCE_BARRIER>);
 // SAFETY: borrowed interface pointers of free-threaded objects.
 unsafe impl Send for Held {}
 
-/// Since the last frame-rate line: barrier calls asked for while held, and
-/// calls made of them.
-pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Since the last frame-rate line: barrier calls asked for while held,
+/// calls made of them, and transitions joined or removed.
+pub(crate) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
@@ -69,6 +69,11 @@ impl Rec {
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if barriers.len() == 1 && coalesce(&mut held.0, &barriers[0]) {
+            STATS[0].fetch_add(1, Relaxed);
+            STATS[2].fetch_add(1, Relaxed);
+            return;
+        }
         // A resource whose state changes again: what is held goes first, so
         // that no call holds two changes of one resource.
         if barriers.iter().filter_map(named).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
@@ -99,6 +104,49 @@ impl Rec {
     }
 }
 
+/// Joins a transition to the one held immediately before it. With no work
+/// between them, A->B->C is A->C, and A->B->A records nothing.
+fn coalesce(held: &mut Vec<D3D12_RESOURCE_BARRIER>, next: &D3D12_RESOURCE_BARRIER) -> bool {
+    let Some(last) = held.last_mut() else {
+        return false;
+    };
+    let Some(resource) = named(next) else {
+        return false;
+    };
+    if named(last) != Some(resource)
+        || last.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+        || next.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+        || last.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE
+        || next.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE
+    {
+        return false;
+    }
+    // SAFETY: both barriers were just identified as transitions.
+    let joined = unsafe { joined_transition(&last.Anonymous.Transition, &next.Anonymous.Transition) };
+    match joined {
+        Some(None) => {
+            held.pop();
+        }
+        Some(Some(after)) => {
+            // SAFETY: `last` is a transition, checked above.
+            unsafe { (*last.Anonymous.Transition).StateAfter = after };
+        }
+        None => return false,
+    }
+    true
+}
+
+fn joined_transition(
+    old: &D3D12_RESOURCE_TRANSITION_BARRIER,
+    new: &D3D12_RESOURCE_TRANSITION_BARRIER,
+) -> Option<Option<D3D12_RESOURCE_STATES>> {
+    if old.Subresource != new.Subresource || old.StateAfter != new.StateBefore
+    {
+        return None;
+    }
+    Some((old.StateBefore != new.StateAfter).then_some(new.StateAfter))
+}
+
 /// The resource a state change or aliasing names (its interface pointer).
 fn named(b: &D3D12_RESOURCE_BARRIER) -> Option<usize> {
     // SAFETY: the union's member is the one `Type` says; a pointer read.
@@ -126,10 +174,43 @@ impl std::ops::Deref for Rec {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
+    let [asked, made, joined] = [0, 1, 2].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     if asked > 0.0 {
         tracing::info!(
-            "barrier calls per frame (VICTORY_JOIN_BARRIERS): {asked:.0} asked for, {made:.0} made of them"
+            "barrier calls per frame (VICTORY_JOIN_BARRIERS): {asked:.0} asked for, {made:.0} made of them; {joined:.0} transitions joined or removed"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transition(before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_TRANSITION_BARRIER {
+        D3D12_RESOURCE_TRANSITION_BARRIER {
+            StateBefore: before,
+            StateAfter: after,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn adjacent_transitions_join_and_cancel() {
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        assert_eq!(joined_transition(&transition(target, read), &transition(read, unordered)), Some(Some(unordered)));
+        assert_eq!(joined_transition(&transition(target, read), &transition(read, target)), Some(None));
+    }
+
+    #[test]
+    fn only_unbroken_plain_transitions_join() {
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        assert_eq!(joined_transition(&transition(target, read), &transition(unordered, target)), None);
+        let mut subresource = transition(read, target);
+        subresource.Subresource = 1;
+        assert_eq!(joined_transition(&transition(target, read), &subresource), None);
     }
 }

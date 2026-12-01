@@ -3007,6 +3007,7 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    kept_objects: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3045,6 +3046,12 @@ struct Deferred {
 }
 
 impl Deferred {
+    fn keep(&mut self, object: windows::core::IUnknown) {
+        if self.kept_objects.insert(object.as_raw() as usize) {
+            self.kept.push(object);
+        }
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -8892,8 +8899,8 @@ impl HostList {
             if !deferred.bound.insert(pso.as_raw() as usize) {
                 return;
             }
-            deferred.kept.push(pso.clone().into());
-            deferred.kept.push(root.clone().into());
+            deferred.keep(pso.clone().into());
+            deferred.keep(root.clone().into());
         }
         self.used_pipeline(name);
     }
@@ -9317,7 +9324,7 @@ impl HostList {
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
-            self.deferred().kept.push(object);
+            self.deferred().keep(object);
         }
     }
 

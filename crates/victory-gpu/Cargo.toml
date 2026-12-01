@@ -12,6 +12,7 @@ blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+smallvec.workspace = true
 victory-core.workspace = true
 victory-formats.workspace = true
 victory-pipeline.workspace = true
